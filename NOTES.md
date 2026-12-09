@@ -112,14 +112,20 @@ To check the PSP itself, every PERF window logs `RDRAM hash32` on both platforms
 
 **PSP result of the third pass (d4c5eec):** the `RDRAM hash32` of both PSP builds (normal and profiling, 190 s each, nobody touching the controls) matched a Mac run without input in all 37 windows: the PSP computes the game byte for byte like the Mac, assembly stub included. Free memory after loading 5.6 → 7.8 MB. Speed is a wash against 47838a5: summed CPU over the windows VI 1200–6600 is identical (154.3 ms), the light windows are 0.1–0.4 ms faster, the two match windows 1.3–1.7 ms slower (T4 15.0 → 16.5, 12.2 → 13.4), while the profiling build's match got faster (T4 21.1 → 19.0). Not the stub's per-call cost (the windows with the most slow-path accesses, 7500/7800, improved as much as the rest); most likely cache and code-layout effects of the much smaller code. To compare builds precisely, a profile restricted to a fixed VI range (the first match, VI 1650–2250) would be the next tool; hot/cold splitting of the slow paths (`-freorder-blocks-and-partition` with a cold label) the next experiment.
 
+**Fourth pass: stack accesses without the TLB check.** 36.7% of the game code's memory accesses (31,221 of 90,932 in the source) are relative to `$sp`, and the N64 stack is always in KSEG0. `tools/regs_local.py` now rewrites them to `MEM_SW(spb, off)` and friends (`include/recomp.h`): `spb` is the host address of `$sp`, set on entry and whenever `$sp` changes, hidden from GCC by an empty asm (without it GCC folded the frame size into every offset and built one pointer per stack slot, then spilled them). Each such access is now one instruction (`sw t3,3420(s8)`) instead of about six. Every function that uses it checks `$sp` once on entry (`MT_SP_CHECK`: a word-aligned KSEG0 address, else a fatal error naming the caller); functions that set `$sp` to anything but `$sp` plus a constant keep the normal accesses (none in this game). The top function: 8,424 → 5,142 instructions; PSP code 6.64 → ~5.1 MB. `restrict` on `ctx` (to let GCC sink the entry loads of the context) changed nothing and was dropped. Same check: identical RDRAM hashes (scripted input, 36 VIs) and TLB counts.
+
+Not done, measured first: a read-ahead thread for the ROM cache. In the d4c5eec PSP log all Memory Stick reads together took 3.1 s of 190 s (1.6%); read-ahead would save about 40% of that (0.2 ms per frame) and add a second thread reading the Memory Stick. The RDRAM hash32 (56 ms once every 5 s on the PSP, a visible hitch) now runs in four interleaved FNV lanes, so its values differ from older builds.
+
+The profiling build also profiles the first match of the title demo separately (VI 1500–2100, the same game work in every run without input) and counts calls there: `prof_report.py` prints that table with µs per call, and `--compare a.txt a.elf b.txt b.elf` shows two builds side by side.
+
 **Profiling build** (`make psp-prof`, XMB title "Mario Tennis (profiling)"): game code compiled with `-finstrument-functions` keeps a shadow call stack per game thread; a thread above the game samples it every millisecond. `prof.txt` at exit; `tools/prof_report.py prof.txt build/psp-prof/mt.elf` gives self and inclusive time per game function (runtime and libgcc time counts for the game function that called it).
 
 **ROM-inside EBOOT starts 3 s faster:** the CRC32 is computed by `tools/make_psar.py` and stored as DATA.PSAR entry CRC1, so the PSP no longer reads all 16 MiB at every start (also 16 MiB less Memory Stick traffic). A cut-short EBOOT is caught by its size.
 
 ## Next steps
 
-1. **Measure the speed pass on the PSP** (PERF lines, "CPU per game frame" in a match) and read `prof.txt` from the profiling build.
-2. More speed where the profile points: background read-ahead of the next ROM block (simulated: game-thread misses 299 → 175 in 3 minutes), the 2 MiB page table in `tlb.c`, the scheduler cost in call-heavy thread loops.
+1. **Measure the fourth pass on the PSP** (PERF lines, "CPU per game frame" in the match windows; the match-window table of `prof.txt`).
+2. More speed where the profile points: the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`, the scheduler cost in call-heavy thread loops.
 3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

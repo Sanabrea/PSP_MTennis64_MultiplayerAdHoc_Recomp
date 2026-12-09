@@ -141,6 +141,39 @@ static inline gpr mt_xlat_func(gpr address) {
     *(uint32_t*)(MT_RB + (uint32_t)MT_XLAT((reg) + (offset) + 0)) = (uint32_t)((uint64_t)(val) >> 32); \
 }
 
+/* Stack accesses (tools/regs_local.py): the game's stack pointer is always a word-aligned KSEG0
+ * address, checked once on entry to every function that uses it (MT_SP_CHECK), so $sp-relative
+ * loads and stores skip the TLB check. spb is the host address of $sp, set again whenever $sp
+ * changes; the empty asm hides how it was computed, otherwise GCC folds the frame size into every
+ * offset and builds a separate pointer for each stack slot instead of one base register.
+ * Byte and halfword offsets are swizzled on the offset alone: (sp + off) ^ 3 == sp + (off ^ 3) for
+ * a word-aligned sp. */
+#define MT_SP_SET(spb, sp) do { (spb) = MT_RB + (uint32_t)(sp); __asm__("" : "+r"(spb)); } while (0)
+#define MEM_SW(spb, off)  (*(int32_t*)((spb) + (int32_t)(off)))
+#define MEM_SH(spb, off)  (*(int16_t*)((spb) + ((int32_t)(off) ^ 2)))
+#define MEM_SHU(spb, off) (*(uint16_t*)((spb) + ((int32_t)(off) ^ 2)))
+#define MEM_SB(spb, off)  (*(int8_t*)((spb) + ((int32_t)(off) ^ 3)))
+#define MEM_SBU(spb, off) (*(uint8_t*)((spb) + ((int32_t)(off) ^ 3)))
+#define SD_SP(val, off, spb) { \
+    MEM_SW(spb, (off) + 4) = (int32_t)(uint32_t)((uint64_t)(val) >> 0); \
+    MEM_SW(spb, (off) + 0) = (int32_t)(uint32_t)((uint64_t)(val) >> 32); \
+}
+#define LD_SP(off, spb) \
+    ((uint64_t)(uint32_t)MEM_SW(spb, (off) + 4) | ((uint64_t)(uint32_t)MEM_SW(spb, (off) + 0) << 32))
+#ifdef __cplusplus
+extern "C"
+#endif
+void mt_bad_sp(uint32_t sp) __attribute__((noreturn, cold));
+#define MT_SP_CHECK(sp) do { \
+    if (__builtin_expect(((uint32_t)(sp) & 0xE0000003u) != 0x80000000u, 0)) mt_bad_sp((uint32_t)(sp)); \
+} while (0)
+/* After a call: the callee restores $sp (MIPS ABI), so only the host build checks again. */
+#ifdef __psp__
+#define MT_SP_RELOAD(sp) ((void)0)
+#else
+#define MT_SP_RELOAD(sp) MT_SP_CHECK(sp)
+#endif
+
 /* 32-bit division with the N64's results for a zero divisor (lo = -1 or 1, hi = dividend) and for
  * INT32_MIN / -1 (no trap). lo and hi are the function's locals. */
 #define MT_DIV32(a, b) do { \

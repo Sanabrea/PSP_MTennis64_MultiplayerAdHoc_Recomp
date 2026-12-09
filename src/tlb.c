@@ -37,6 +37,12 @@ static void unmap_range(uint32_t vaddr, uint32_t size) {
 
 /* Unmapped KUSEG pages and 0xC0000000 and up (never seen so far). Called by mt_xlat_slow and by
  * src/xlat_psp.S, which has saved every register. */
+/* MT_SP_CHECK (include/recomp.h): $sp-relative accesses rely on the stack being in KSEG0. */
+void mt_bad_sp(uint32_t sp) {
+    rt_fatal("game stack pointer %08X is not a word-aligned KSEG0 address (in the function that called from %p)",
+             (unsigned)sp, __builtin_return_address(0));
+}
+
 gpr mt_xlat_rare(gpr address) {
     uint32_t a = (uint32_t)address;
     LOG_N(32, LV_ERROR, LOG_TLB, "access to unmapped address 0x%08X (redirected to a spare page)", (unsigned)a);

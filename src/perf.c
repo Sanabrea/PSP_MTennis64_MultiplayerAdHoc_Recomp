@@ -62,11 +62,19 @@ void perf_gfx_task(void) {
 
 /* Same on the PSP and the Mac: a PSP log can be checked against a Mac run (first 4 MiB, osMemSize
  * skipped, 32-bit FNV-1a over words: about 10 ms on the PSP, not counted as game CPU time). */
+/* FNV-1a over the first 4 MiB in four interleaved lanes (word i goes to lane i % 4), so the PSP's
+ * multiplies overlap instead of waiting for each other: about 4x faster than one chain (the single
+ * chain, build d4c5eec and older, printed other values). osMemSize (0x318) counts as 0. */
 static uint32_t rdram_hash32(void) {
     const uint32_t* w = (const uint32_t*)g_rdram;
-    uint32_t h = 2166136261u;
-    for (uint32_t i = 0; i < 0x400000u / 4; i++) if (i != 0x318 / 4) h = (h ^ w[i]) * 16777619u;
-    return h;
+    uint32_t h0 = 2166136261u, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
+    for (uint32_t i = 0; i < 0x400000u / 4; i += 4) {
+        uint32_t a = w[i], b = w[i + 1], c = w[i + 2], d = w[i + 3];
+        if (i == 0x318 / 4 - 2) c = 0;
+        h0 = (h0 ^ a) * 16777619u; h1 = (h1 ^ b) * 16777619u;
+        h2 = (h2 ^ c) * 16777619u; h3 = (h3 ^ d) * 16777619u;
+    }
+    return ((h0 * 16777619u ^ h1) * 16777619u ^ h2) * 16777619u ^ h3;
 }
 
 static void report(void) {

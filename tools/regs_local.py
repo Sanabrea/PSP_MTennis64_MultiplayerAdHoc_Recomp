@@ -18,6 +18,9 @@ This rewrite, per function:
   * FPU registers get the same treatment (local `fpr` unions; a register the function only uses as a
     32-bit float or word syncs only its low word). Functions that reach odd FPU registers through
     ctx->f_odd keep theirs in ctx.
+  * Loads and stores relative to $sp skip the TLB check (MEM_SW and friends, include/recomp.h): the
+    game's stack is always in KSEG0. The function checks $sp once on entry (MT_SP_CHECK); functions
+    that set $sp to anything but $sp plus a constant keep the normal accesses.
   * Signed and unsigned 32-bit divisions become plain 32-bit divisions with the N64's results for a
     zero divisor (N64Recomp emits a 64-bit division: a slow libgcc call on the PSP).
 
@@ -49,7 +52,16 @@ FACCESS_RE = re.compile(r'\bf(\d+)\.(\w+)')
 FP = 32                                         # bit of FPU register N in the masks: FP + N
 DECL = ('    uint64_t hi = 0, lo = 0, result = 0;', '    int c1cs = 0;')
 
-stats = {'funcs': 0, 'mode64': 0, 'calls': 0, 'divs': 0, 'stores': 0, 'loads': 0, 'fp_funcs': 0, 'fp_kept': 0}
+SP_ADD_RE = re.compile(r'(?<![>\w.])r29 = ADD32\(r29, -?(?:0[xX][0-9A-Fa-f]+|\d+)\);')
+SP_RELOAD_RE = re.compile(r'(?<![>\w.])r29 = ctx->r29;')
+SP_SET_RE = re.compile(r'(?<![>\w.])r29\s*=(?!=)')
+SP_OK_RE = re.compile(r'(?<![>\w.])r29 = (?:ADD32\(r29, -?(?:0[xX][0-9A-Fa-f]+|\d+)\)|ctx->r29)\s*[;,]')
+OFF = r'-?(?:0[xX][0-9A-Fa-f]+|\d+)'
+SP_MEM_RE = re.compile(r'\bMEM_(W|H|HU|B|BU)\((?:r29, (' + OFF + r')|(' + OFF + r'), r29)\)')
+SP_SD_RE = re.compile(r'\bSD\(([\w.>-]+), (' + OFF + r'), r29\)')
+SP_LD_RE = re.compile(r'\bLD\((?:r29, (' + OFF + r')|(' + OFF + r'), r29)\)')
+
+stats = {'funcs': 0, 'sp_funcs': 0, 'sp_accesses': 0, 'sp_kept': 0, 'mode64': 0, 'calls': 0, 'divs': 0, 'stores': 0, 'loads': 0, 'fp_funcs': 0, 'fp_kept': 0}
 
 
 def transform(name, body):
@@ -267,12 +279,36 @@ def transform(name, body):
     if st:
         out.append('    ' + ' '.join(store(x) for x in st))   # falling off the end
 
+    out = stack_accesses(decl, out)
     stats['funcs'] += 1
     stats['mode64'] += mode64
     text = f'RECOMP_FUNC void {name}(uint8_t* rdram, recomp_context* ctx) {{\n' + '\n'.join(decl + out) + '\n;}\n'
     if mode64:
         text = '#include "mode64_begin.h"\n' + text + '#include "mode64_end.h"\n'
     return text
+
+
+def stack_accesses(decl, out):
+    """$sp-relative loads and stores without the TLB check (see the docstring)."""
+    body = '\n'.join(out)
+    n = len(SP_MEM_RE.findall(body)) + len(SP_SD_RE.findall(body)) + len(SP_LD_RE.findall(body))
+    if not n:
+        return out
+    every = '\n'.join(decl + out)
+    if len(SP_SET_RE.findall(every)) != len(SP_OK_RE.findall(every)):
+        stats['sp_kept'] += 1
+        return out
+    stats['sp_funcs'] += 1
+    stats['sp_accesses'] += n
+    res = ['    uint8_t* spb; MT_SP_CHECK(r29); MT_SP_SET(spb, r29);']
+    for l in out:
+        l = SP_MEM_RE.sub(lambda m: f'MEM_S{m.group(1)}(spb, {m.group(2) or m.group(3)})', l)
+        l = SP_SD_RE.sub(r'SD_SP(\1, \2, spb)', l)
+        l = SP_LD_RE.sub(lambda m: f'LD_SP({m.group(1) or m.group(2)}, spb)', l)
+        l = SP_ADD_RE.sub(r'\g<0> MT_SP_SET(spb, r29);', l)
+        l = SP_RELOAD_RE.sub(r'\g<0> MT_SP_RELOAD(r29); MT_SP_SET(spb, r29);', l)
+        res.append(l)
+    return res
 
 
 def main():

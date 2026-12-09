@@ -228,11 +228,11 @@ void gb_projection(const float m[16]) {
 
 void gb_state(const GbState* s) {
     int first = !cur_valid;
-    if (first || s->tex != cur.tex || s->tw != cur.tw || s->th != cur.th || s->psm != cur.psm) {
+    if (first || s->tex != cur.tex || s->tw != cur.tw || s->th != cur.th || s->psm != cur.psm || s->tbw != cur.tbw) {
         if (s->tex) {
             sceGuEnable(GU_TEXTURE_2D);
             sceGuTexMode(s->psm, 0, 0, 0);
-            sceGuTexImage(0, s->tw, s->th, s->tw, s->tex);
+            sceGuTexImage(0, s->tw, s->th, s->tbw ? s->tbw : s->tw, s->tex);
             sceGuTexFlush();
         } else {
             sceGuDisable(GU_TEXTURE_2D);

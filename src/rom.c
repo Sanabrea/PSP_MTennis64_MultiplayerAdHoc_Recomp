@@ -59,6 +59,7 @@ static int has_rom_ext(const char* name) {
  * PI DMA (stdio buffered), which costs little: the game reads about 1 MB per 5 seconds after boot. */
 static plat_file* rom_f;         /* streaming mode */
 static uint32_t rom_f_off;       /* where the ROM starts in that file */
+static char rom_path[512];       /* to open it again after a failed read */
 static int rom_order;            /* 0 z64, 1 v64, 2 n64 */
 
 /* ROM cache for streaming mode: 16 KiB blocks, least recently used out. Measured on the Mac over
@@ -150,7 +151,11 @@ int rom_load(const char* dir) {
 
     uint64_t t = plat_time_us();
     uint32_t crc = 0;
+#ifdef MT_HOST
+    g_rom = getenv("MT_ROM_STREAM") ? NULL : (uint8_t*)plat_alloc_big(ROM_SIZE, "ROM");   /* MT_ROM_STREAM: as on the PSP */
+#else
     g_rom = (uint8_t*)plat_alloc_big(ROM_SIZE, "ROM");
+#endif
     if (g_rom) {
         fseek(f, off, SEEK_SET);
         size_t got = fread(g_rom, 1, size, f);
@@ -172,6 +177,7 @@ int rom_load(const char* dir) {
         for (uint32_t i = 0; i < MAX_SLOTS; i++) slot_blk[i] = -1;
         rom_f = plat_file_open(file);
         if (!rom_f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
+        snprintf(rom_path, sizeof(rom_path), "%s", file);
         rom_f_off = off;
         /* CRC over the whole ROM, read sequentially in 64 KB pieces into the (still empty) cache.
          * Skipped for a ROM inside the EBOOT: make_psar.py stored its CRC when the EBOOT was built
@@ -202,6 +208,20 @@ int rom_load(const char* dir) {
     return 1;
 }
 
+/* One block from the file: CBLK on success, else what the Memory Stick said. */
+static int rom_read(uint32_t k, uint8_t* p) {
+#ifdef MT_HOST
+    static int fail_blk = -2, fail_n;     /* MT_ROM_FAIL=block:count: that many reads of it fail */
+    if (fail_blk == -2) {
+        const char* e = getenv("MT_ROM_FAIL");
+        fail_blk = e ? atoi(e) : -1;
+        fail_n = e && strchr(e, ':') ? atoi(strchr(e, ':') + 1) : 0;
+    }
+    if ((int)k == fail_blk && fail_n > 0) { fail_n--; return (int)0x80220183u; }
+#endif
+    return plat_file_read_at(rom_f, rom_f_off + k * CBLK, p, CBLK);
+}
+
 /* Block k of the ROM (word-swapped), from the cache or read now from the Memory Stick. */
 static const uint8_t* rom_block(uint32_t k) {
     int s = blk_slot[k];
@@ -214,16 +234,27 @@ static const uint8_t* rom_block(uint32_t k) {
     if (slot_blk[best] >= 0) blk_slot[slot_blk[best]] = -1;
     uint8_t* p = cache + best * CBLK;
     uint64_t t = plat_time_us();
+    /* The Memory Stick can fail a read: try again, then after a pause with the file opened again.
+     * If it still fails, stop with a message: the game run on zeros executes garbage and hangs
+     * (seen on the PSP after error 80220183), and the console then froze on the way out. */
     plat_io_lock();
-    int got = plat_file_read_at(rom_f, rom_f_off + k * CBLK, p, CBLK);
-    if (got != (int)CBLK) got = plat_file_read_at(rom_f, rom_f_off + k * CBLK, p, CBLK);   /* one retry */
+    int got = rom_read(k, p), first = got, tries = 1;
+    for (; got != (int)CBLK && tries < 5 && rom_f; tries++) {
+        if (tries >= 2) {
+            plat_sleep_us(100000u * (uint32_t)tries);
+            plat_file_close(rom_f);
+            rom_f = plat_file_open(rom_path);
+            if (!rom_f) break;
+        }
+        got = rom_read(k, p);
+    }
     plat_io_unlock();
     if (got != (int)CBLK) {
-        LOG_N(10, LV_ERROR, LOG_PI, "ROM read failed at 0x%08X (%d of %u bytes)", (unsigned)(k * CBLK), got, (unsigned)CBLK);
-        memset(p, 0, CBLK);
-        slot_blk[best] = -1;          /* do not keep a bad block */
-        return p;
+        LOGE(LOG_PI, "ROM read failed %d times at 0x%08X (result %08X, first %08X): copy EBOOT.PBP to the Memory Stick again; if it happens again, the Memory Stick has a problem",
+             tries, (unsigned)(k * CBLK), (unsigned)got, (unsigned)first);
+        rt_fatal("Memory Stick read error %08X (ROM 0x%06X)", (unsigned)got, (unsigned)(k * CBLK));
     }
+    if (tries > 1) LOG_N(10, LV_WARN, LOG_PI, "ROM read at 0x%08X failed (result %08X) and worked on try %d", (unsigned)(k * CBLK), (unsigned)first, tries);
     to_wordswapped(p, CBLK);
     slot_blk[best] = (int16_t)k;
     blk_slot[k] = (int16_t)best;

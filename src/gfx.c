@@ -195,7 +195,7 @@ static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x
 static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
-             off_rects, off_px, off_reads, under, under_missed, rb_px;
+             off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills;
     uint64_t us;
 } st;
 
@@ -599,7 +599,28 @@ static uint32_t texel(const Tile* t, uint32_t x, uint32_t y) {
 
 static int npow2(int v) { int p = 8; while (p < v && p < 512) p <<= 1; return p; }
 
-typedef struct { const void* px; int w, h, psm, wrap_s, wrap_t; float su, sv, ou, ov; int dec_w, dec_h; } TexUse;
+typedef struct { const void* px; int w, h, psm, wrap_s, wrap_t; float su, sv, ou, ov; int dec_w, dec_h, tbw, scr; float sx, sy; } TexUse;
+
+/* Rows of another screen copied onto the screen (the replay wipe, the VS screen: whole 384-pixel
+ * lines, every frame). The GE textures them straight from the picture that shows them, and TMEM
+ * gets the texels only if something else needs them (sl_fill): no CPU work per pixel. */
+static struct {
+    int on, ti, lw, lh, stride;
+    uint32_t lo, hi, w0, w1;
+    float x, y;                         /* the N64 screen pixel of the first texel */
+    const uint32_t* px;                 /* the picture (gb_shown) */
+    Tile tile;
+    __typeof__(timg) img;
+} sl;
+static int sl_replay;
+static void sl_fill(void);
+static void sl_written(uint32_t lo, uint32_t hi) {   /* TMEM [lo, hi) is about to be loaded */
+    if (!sl.on) return;
+    int over = (lo < sl.hi && hi > sl.lo) || (hi > 4096 && hi - 4096 > sl.lo);
+    if (!over) return;
+    if (lo <= sl.lo && hi >= sl.hi) { sl.on = 0; return; }   /* all of it replaced: never needed */
+    sl_fill();
+}
 
 /* The GE format a tile's texels are kept in: 16 bits wherever no precision is lost (RGBA16, colour
  * indices into an RGBA16 palette, 4-bit intensities), else 8888. Half the memory and the GE's
@@ -725,6 +746,20 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
     if (dw > 512) dw = 512;
     if (dh > 512) dh = 512;
     int pw = npow2(dw), ph = npow2(dh);
+    if (sl.on) {
+        uint32_t lo = t->tmem * 8, n = t->line * 8 * (uint32_t)h;
+        if (lo < sl.hi && lo + n > sl.lo) {
+            if (for_rect && !white_rgb && t->fmt == 0 && t->siz == 2 && lo == sl.lo && t->line == sl.tile.line &&
+                clamp_s && clamp_t && !mir_s && !mir_t && w <= sl.lw && h <= sl.lh) {
+                u->px = sl.px; u->w = u->h = 512; u->tbw = sl.stride; u->psm = GB_PSM_8888; u->dec_w = u->dec_h = 512;
+                u->wrap_s = u->wrap_t = 0; u->scr = 1; u->sx = sl.x; u->sy = sl.y;
+                u->su = u->sv = 1.0f / 512; u->ou = u->ov = 0;
+                PHASE_END();
+                return 1;
+            }
+            sl_fill();
+        }
+    }
     uint32_t tlut = (om_h >> 14) & 3;
     TexEnt* e = NULL;
     if (tex_memo[ti & 7].gen == tmem_gen && tex_memo[ti & 7].evictions == tex_evictions + tex_epoch && tex_memo[ti & 7].tlut == tlut &&
@@ -797,7 +832,7 @@ found:
         if (tex_frame_bytes > st.tex_frame_peak) st.tex_frame_peak = tex_frame_bytes;
     }
     e->used = gb_frame();
-    u->px = e->px; u->w = e->w; u->h = e->h; u->psm = e->psm; u->dec_w = dw; u->dec_h = dh;
+    u->px = e->px; u->w = e->w; u->h = e->h; u->psm = e->psm; u->dec_w = dw; u->dec_h = dh; u->tbw = 0; u->scr = 0;
     u->wrap_s = !clamp_s; u->wrap_t = !clamp_t;
     /* texel coordinate = (s scaled by the tile's shift) - tile origin; then normalised */
     float fs = t->shifts == 0 ? 1.0f : t->shifts <= 10 ? 1.0f / (float)(1 << t->shifts) : (float)(1 << (16 - t->shifts));
@@ -876,7 +911,7 @@ static void make_state(GbState* s, int rect) {
         if (red.blend_env) s->env = blend_env_color();
     }
     if (cur_tex_on) {
-        s->tex = cur_tex.px; s->tw = cur_tex.w; s->th = cur_tex.h; s->psm = cur_tex.psm;
+        s->tex = cur_tex.px; s->tw = cur_tex.w; s->th = cur_tex.h; s->psm = cur_tex.psm; s->tbw = cur_tex.tbw;
         s->wrap_s = cur_tex.wrap_s; s->wrap_t = cur_tex.wrap_t;
         s->linear = ((om_h >> 12) & 3) == 2 && cyc != CYC_COPY;
         s->su = cur_tex.su; s->sv = cur_tex.sv; s->ou = cur_tex.ou; s->ov = cur_tex.ov;
@@ -1129,6 +1164,7 @@ static void flush_batch(void);
 static const uint32_t* rb_px;           /* the last frame shown, RGBA8888; NULL: no readback for this load */
 static int rb_stride;
 static int rb_begin(uint32_t src) {
+    if (sl_replay) { rb_px = sl.px; rb_stride = sl.stride; return 1; }
     rb_px = NULL;
     if (!is_screen_addr(src & PMASK) || timg.siz != 2) return 0;
     /* only for a draw that will happen: into an image drawn here, or a copy onto the screen */
@@ -1653,6 +1689,7 @@ static int under_mode(void) {
 
 static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
     if (!on_screen) {
+        if (textured) sl_fill();
         if (off_img) off_rect(off_img, x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
         else st.offscreen++;
         return;
@@ -1688,6 +1725,10 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
         col = ge_color(white);
     }
     if (!textured) s.tex = NULL;
+    if (s.tex && cur_tex.scr) {          /* the picture's alpha byte is not the N64's: these texels are opaque */
+        if (s.tex_alpha && s.tfx == GB_TFX_REPLACE) col |= 0xFF000000u;
+        s.tex_alpha = 0;
+    }
     gb_state(&s);
     state_dirty = 1;
     GbVertex v[2];
@@ -1702,6 +1743,10 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
         v[0].u = u0; v[0].v = vv0;
         if (!flip) { v[1].u = u0 + w * dsdx; v[1].v = vv0 + h * dtdy; }
         else { v[1].u = u0 + h * dsdx; v[1].v = vv0 + w * dtdy; }
+        if (cur_tex.scr) {               /* texels of the picture are PSP pixels */
+            v[0].u = map_x(cur_tex.sx + v[0].u); v[1].u = map_x(cur_tex.sx + v[1].u);
+            v[0].v = map_y(cur_tex.sy + v[0].v); v[1].v = map_y(cur_tex.sy + v[1].v);
+        }
     } else {
         v[0].u = v[0].v = v[1].u = v[1].v = 0;
     }
@@ -1739,6 +1784,7 @@ static void load_block(uint32_t w0, uint32_t w1) {
     if (bytes > 4096) bytes = 4096;
     uint32_t src = timg.addr + (((ult * timg.width + uls) << timg.siz) >> 1), dst = t->tmem * 8;
     uint32_t words = (bytes + 7) / 8, acc = 0;     /* acc = i * dxt: odd lines (bit 11) have their words swapped */
+    sl_written(dst, dst + words * 8);
     under_load(dst, dst + words * 8, NULL, 0, 0);
     if (on_screen && timg.addr == cimg.addr && is_screen_addr(src & PMASK)) {
         /* the picture under a rectangle: drawn with GE blending, the RAM copy is never drawn */
@@ -1789,11 +1835,32 @@ static void load_tile(uint32_t w0, uint32_t w1) {
     uint32_t rowbytes = ((x1 - x0 + 1) << siz) >> 1;
     if (rowbytes > 4096) rowbytes = 4096;
     uint32_t first = timg.addr + (((y0 * timg.width + x0) << siz) >> 1), last = timg.addr + (((y1 * timg.width + x0) << siz) >> 1) + rowbytes;
+    if (!sl_replay) sl_written(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride);
     if (on_screen && timg.addr == cimg.addr && is_screen_addr(first & PMASK)) {
         under_load(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, t, x0, y0);   /* as below: GE blending */
         tmem_from_screen = 1; tmem_mark(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, 0); tmem_gen++; PHASE_END(); return;
     }
     int rb = rb_begin(first);
+    if (rb && on_screen && !sl_replay && siz == 2 && rowbytes == ((x1 - x0 + 1) << 1) && t->tmem * 8 + (y1 - y0 + 1) * stride <= 4096) {
+        int sc = scr_slot(first & PMASK & ~1u);
+        if (sc >= 0 && scr_w[sc] == timg.width) {
+            uint32_t k = ((first & PMASK & ~1u) - scr_lo[sc]) >> 1;
+            if (k % scr_w[sc] + (x1 - x0 + 1) <= scr_w[sc]) {
+                sl.on = 1; sl.ti = (int)((w1 >> 24) & 7); sl.lw = (int)(x1 - x0 + 1); sl.lh = (int)(y1 - y0 + 1);
+                sl.lo = t->tmem * 8; sl.hi = sl.lo + (y1 - y0 + 1) * stride; sl.w0 = w0; sl.w1 = w1;
+                sl.x = (float)(k % scr_w[sc]); sl.y = (float)(k / scr_w[sc]);
+                sl.px = rb_px; sl.stride = rb_stride; sl.tile = *t; sl.img = timg;
+                tmem_from_screen = 0;
+                under_load(sl.lo, sl.hi, t, x0, y0);
+                tmem_mark(sl.lo, sl.hi, 1);
+                st.scr_rows += (uint32_t)sl.lh;
+                rb_px = NULL;
+                tmem_gen++;
+                PHASE_END();
+                return;
+            }
+        }
+    }
     int shadow = rb || off_overlaps(first, last - first);
     tmem_from_screen = is_screen_addr(first & PMASK) && !rb;
     under_load(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, t, x0, y0);
@@ -1825,11 +1892,28 @@ static void load_tile(uint32_t w0, uint32_t w1) {
     PHASE_END();
 }
 
+/* The screen load the GE was to draw straight from the picture, now as texels: something reads
+ * that TMEM on the CPU, draws it another way, or the frame ends. Same load, same picture. */
+static void sl_fill(void) {
+    if (!sl.on) return;
+    sl.on = 0;
+    Tile keep = tiles[sl.ti];
+    __typeof__(timg) keep_img = timg;
+    int keep_fs = tmem_from_screen;
+    tiles[sl.ti] = sl.tile; timg = sl.img;
+    sl_replay = 1;
+    load_tile(sl.w0, sl.w1);
+    sl_replay = 0;
+    tiles[sl.ti] = keep; timg = keep_img; tmem_from_screen = keep_fs;
+    st.scr_fills++;
+}
+
 static void load_tlut(uint32_t w0, uint32_t w1) {
     Tile* t = &tiles[(w1 >> 24) & 7];
     uint32_t uls = (w0 >> 14) & 0x3FF, lrs = (w1 >> 14) & 0x3FF;
     if (lrs < uls) return;
     uint32_t n = lrs - uls + 1, src = timg.addr + uls * 2, dst = t->tmem * 8;
+    sl_written(dst, dst + n * 8);
     int shadow = rb_begin(src) || off_overlaps(src, n * 2);
     under_load(dst, dst + n * 8, NULL, 0, 0);
     tmem_mark(dst, dst + n * 8, shadow);
@@ -2136,6 +2220,7 @@ void gfx_run_task(uint32_t task) {
     bad_addr = 0;
     uint32_t tris0 = st.tris, rects0 = st.rects;
     run_dl(dl);
+    sl_fill();                          /* the picture it points to is shown no more after this */
     flush_batch();
     if (bad_addr) LOG_N(10, LV_WARN, LOG_GFX, "read outside RDRAM at 0x%08X (display list 0x%06X, command %08X:%08X, texture image 0x%06X %u wide size %u, drawing into 0x%06X, phase %u)", (unsigned)bad_addr, (unsigned)dl,
                         (unsigned)bad_cmd_w0, (unsigned)bad_cmd_w1, (unsigned)bad_t.addr, (unsigned)bad_t.width, (unsigned)bad_t.siz, (unsigned)cimg.addr, (unsigned)bad_phase);
@@ -2170,6 +2255,8 @@ void gfx_report(void) {
     if (st.under || st.under_missed)
         LOGI(LOG_PERF, "GFX effects that mix the screen under them: %u drawn with GE blending, %u not drawn yet", (unsigned)st.under, (unsigned)st.under_missed);
     if (st.rb_px) LOGI(LOG_PERF, "GFX pixels the game copied from the screen: %u (the GE finished early for it %u times)", (unsigned)st.rb_px, (unsigned)gb_mid_syncs);
+    if (st.scr_rows) LOGI(LOG_PERF, "GFX screen lines copied onto the screen: %u drawn by the GE straight from the picture, %u loads also copied into TMEM for the CPU",
+                          (unsigned)st.scr_rows, (unsigned)st.scr_fills);
     gb_mid_syncs = 0;
     if (st.off_rects || st.offscreen || st.off_reads || st.off_tris)
         LOGI(LOG_PERF, "GFX images the game uses as textures: %u rectangles drawn by the CPU (%u pixels), %u TMEM words read back; %u rectangles not emulated (copies of the screen); 3D drawn into images (shadows): %u triangles not drawn yet",

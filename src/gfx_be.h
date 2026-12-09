@@ -27,6 +27,7 @@ typedef struct {
     int tw, th, psm;              /* GB_PSM_*; 8888 is 0xAABBGGRR */
     int wrap_s, wrap_t;           /* 1 repeat, 0 clamp */
     int linear;
+    int tbw;                      /* texels per row when not tw: a picture (gb_shown), GB_W x GB_H of it valid */
     float su, sv, ou, ov;         /* triangles: texture coordinate = vertex uv * scale + offset (0..1 = the texture) */
     int tfx, tex_alpha;           /* GB_TFX_*, use the texel alpha */
     uint32_t env;                 /* texture environment colour (GB_TFX_BLEND) */

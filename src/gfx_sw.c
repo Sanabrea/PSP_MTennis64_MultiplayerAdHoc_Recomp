@@ -121,6 +121,7 @@ void gb_present(void) {
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static inline uint32_t fetch(int x, int y) {
+    if (S.tbw) return ((const uint32_t*)S.tex)[clampi(y, 0, GB_H - 1) * S.tbw + clampi(x, 0, GB_W - 1)];   /* a picture */
     x = S.wrap_s ? x & (S.tw - 1) : clampi(x, 0, S.tw - 1);
     y = S.wrap_t ? y & (S.th - 1) : clampi(y, 0, S.th - 1);
     if (S.psm == GB_PSM_8888) return ((const uint32_t*)S.tex)[y * S.tw + x];

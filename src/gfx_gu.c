@@ -28,6 +28,7 @@ static uint16_t* index_arena;
 static int index_used, arena_flushed;
 static uint32_t fb_rel[3], z_rel;
 static int draw_buf, inited, in_frame;
+static int synced_at = -1;            /* list size right after the last mid-frame wait */
 static uint32_t frames;
 static GbState cur;
 static int cur_valid;
@@ -38,7 +39,7 @@ static float proj[16] __attribute__((aligned(16)));
 
 /* Statistics for the log (gfx.c prints them). */
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
 
 int gb_init(void) {
     arena = memalign(64, ARENA_VERTS * sizeof(GbVertex));
@@ -101,6 +102,7 @@ static void apply_scissor(void) {
 
 void gb_begin(uint32_t clear) {
     sceGuStart(GU_DIRECT, list);
+    synced_at = -1;
     in_frame = 1;
     sceGuDrawBufferList(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);
     sceGuScissor(0, 0, GB_W, GB_H);
@@ -143,6 +145,26 @@ void gb_present(void) {
     frames++;
 }
 
+/* The GE runs what was sent so far (one wait), then a new list starts: the CPU reads the picture
+ * the game is drawing (it builds small images from it). No wait when nothing was sent since. */
+void gb_wait_gpu(void) {
+    if (!in_frame || sceGuCheckList() == synced_at) return;
+    sceGuFinish();
+    uint64_t t0 = plat_time_us();
+    sceGuSync(0, 0);
+    gb_sync_us += plat_time_us() - t0;
+    sceGuStart(GU_DIRECT, list);
+    synced_at = sceGuCheckList();
+    gb_mid_syncs++;
+}
+
+const uint32_t* gb_drawn(int* stride) {
+    if (!in_frame) return NULL;
+    gb_wait_gpu();
+    *stride = BUF_W;
+    return (const uint32_t*)(0x44000000u + fb_rel[draw_buf]);
+}
+
 const uint32_t* gb_shown(int* stride) {
     if (!frames) return NULL;
     *stride = BUF_W;
@@ -182,10 +204,10 @@ void gb_projection(const float m[16]) {
 
 void gb_state(const GbState* s) {
     int first = !cur_valid;
-    if (first || s->tex != cur.tex || s->tw != cur.tw || s->th != cur.th) {
+    if (first || s->tex != cur.tex || s->tw != cur.tw || s->th != cur.th || s->psm != cur.psm) {
         if (s->tex) {
             sceGuEnable(GU_TEXTURE_2D);
-            sceGuTexMode(GU_PSM_8888, 0, 0, 0);
+            sceGuTexMode(s->psm, 0, 0, 0);
             sceGuTexImage(0, s->tw, s->th, s->tw, s->tex);
             sceGuTexFlush();
         } else {

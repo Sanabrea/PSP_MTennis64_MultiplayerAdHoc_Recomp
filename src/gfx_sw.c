@@ -22,7 +22,7 @@ static float vcx, vcy, vhw, vhh;
 static int sx0, sy0, sx1 = GB_W, sy1 = GB_H;
 static uint32_t frames;
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
 
 static uint32_t shot_list[64];
 static int shot_n, shot_i;
@@ -93,6 +93,8 @@ static void write_png(const char* path) {
 }
 
 static uint32_t shown[GB_W * GB_H];
+const uint32_t* gb_drawn(int* stride) { *stride = GB_W; return fb; }
+void gb_wait_gpu(void) {}
 const uint32_t* gb_shown(int* stride) {
     if (!frames) return NULL;
     *stride = GB_W;
@@ -120,7 +122,13 @@ static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? 
 static inline uint32_t fetch(int x, int y) {
     x = S.wrap_s ? x & (S.tw - 1) : clampi(x, 0, S.tw - 1);
     y = S.wrap_t ? y & (S.th - 1) : clampi(y, 0, S.th - 1);
-    return S.tex[y * S.tw + x];
+    if (S.psm == GB_PSM_8888) return ((const uint32_t*)S.tex)[y * S.tw + x];
+    uint32_t c = ((const uint16_t*)S.tex)[y * S.tw + x];
+    if (S.psm == GB_PSM_5551) {
+        uint32_t r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+        return (r << 3 | r >> 2) | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) << 16 | ((c >> 15) ? 0xFF000000u : 0);
+    }
+    return (c & 15) * 17 | ((c >> 4) & 15) * 17 << 8 | ((c >> 8) & 15) * 17 << 16 | (c >> 12) * 17 << 24;
 }
 /* u, v in texels */
 static uint32_t sample(float u, float v) {

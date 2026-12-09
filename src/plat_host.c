@@ -59,14 +59,14 @@ int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_
 
 void eeprom_flush(void);
 static pthread_mutex_t wlock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t iolock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t iolock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 void plat_io_lock(void) { pthread_mutex_lock(&iolock); }
 void plat_io_unlock(void) { pthread_mutex_unlock(&iolock); }
 static __thread int in_writer;           /* eeprom_flush logs, which kicks the writer again */
 void plat_writer_init(void) {}
 void plat_mem_log(const char* when) { LOGI(LOG_MEM, "%s: (host build, no limit)", when); }
 void* plat_alloc_big(uint32_t size, const char* name) {
-    void* p = getenv("MT_STREAM") && strstr(name, "ROM") ? NULL : calloc(1, size);   /* MT_STREAM: test the fallback */
+    void* p = getenv("MT_STREAM") && !strcmp(name, "ROM") ? NULL : calloc(1, size);   /* MT_STREAM: test the fallback */
     if (p) LOGI(LOG_MEM, "%s: %u KB at %p", name, (unsigned)(size / 1024), p);
     return p;
 }
@@ -101,7 +101,21 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
 }
 
 void plat_sysinfo(void) { LOGI(LOG_BOOT, "host test build, folder %s", dir); }
-void plat_exit(int code) { exit(code); }
+struct plat_file { FILE* f; };
+plat_file* plat_file_open(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    plat_file* p = malloc(sizeof(*p));
+    p->f = f;
+    return p;
+}
+int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
+    if (fseek(f->f, off, SEEK_SET) != 0) return -1;
+    return (int)fread(buf, 1, n, f->f);
+}
+void plat_file_close(plat_file* f) { fclose(f->f); free(f); }
+
+void plat_exit(int code) { rom_close(); exit(code); }
 void plat_wait_exit(const char* msg) { fprintf(stderr, "FATAL: %s\n", msg); exit(1); }
 
 void rt_main(const char* dir);

@@ -6,6 +6,8 @@
 #include <psppower.h>
 #include <psputils.h>
 #include <pspsysmem.h>
+#include <pspiofilemgr.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
@@ -53,23 +55,75 @@ int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_
 /* ---- background writer ---- */
 static SceUID writer_sema = -1;
 static SceUID io_sema = -1;          /* created in main, before anything logs */
+static volatile int exit_holds_io;  /* the exit path holds io_sema from here on */
 void plat_io_lock(void) { if (io_sema >= 0) sceKernelWaitSema(io_sema, 1, NULL); }
 void plat_io_unlock(void) { if (io_sema >= 0) sceKernelSignalSema(io_sema, 1); }
-void eeprom_flush(void);
+
+/* Wakes on a kick (an error, a full log, a save) or once a second; writes at most 4 times a second. */
 static void writer(void* arg) {
     (void)arg;
     for (;;) {
-        sceKernelWaitSema(writer_sema, 1, NULL);
+        SceUInt timeout = 1000000;
+        sceKernelWaitSema(writer_sema, 1, &timeout);
+        if (exit_holds_io) { sceKernelSleepThread(); continue; }
         log_drain();
         eeprom_flush();
+        sceKernelDelayThread(250000);
     }
+}
+
+/* ---- ROM file: direct sceIo, exact sizes (stdio refilled 32 KB for every 4 KB random read) ---- */
+struct plat_file { SceUID fd; };
+plat_file* plat_file_open(const char* path) {
+    SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0) { LOGE(LOG_ROM, "sceIoOpen(%s) failed: %08X", path, (unsigned)fd); return NULL; }
+    plat_file* f = (plat_file*)malloc(sizeof(*f));
+    f->fd = fd;
+    return f;
+}
+int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
+    int pos = sceIoLseek32(f->fd, (int)off, PSP_SEEK_SET);
+    if (pos != (int)off) return pos < 0 ? pos : -1;
+    uint32_t done = 0;
+    while (done < n) {
+        int r = sceIoRead(f->fd, (uint8_t*)buf + done, n - done);
+        if (r <= 0) return done ? (int)done : r;
+        done += (uint32_t)r;
+    }
+    return (int)done;
+}
+void plat_file_close(plat_file* f) { sceIoClose(f->fd); free(f); }
+
+/* Every way out goes through here. It first waits for the Memory Stick operation in progress
+ * (a ROM read, a log or save write) and keeps the others out, then writes the save and the log
+ * and closes the ROM: a thread killed in the middle of Memory Stick I/O can leave the driver
+ * stuck until the PSP is restarted. */
+static void safe_exit(const char* perf_why, const char* log_why) {
+    static volatile int once;
+    if (once++) { for (;;) sceKernelSleepThread(); }
+    SceUInt timeout = 5000000;
+    int locked = io_sema < 0 || sceKernelWaitSema(io_sema, 1, &timeout) >= 0;
+    exit_holds_io = 1;
+    if (perf_why) perf_final(perf_why);
+    if (log_why) log_close(log_why);
+    if (locked) {
+        eeprom_flush_locked();
+        log_drain_locked();
+        rom_close();
+    }
+    sceKernelExitGame();
+    for (;;) sceKernelSleepThread();
 }
 void plat_writer_init(void) {
     writer_sema = sceKernelCreateSema("mt_writer", 0, 0, 1, NULL);
     start_thread("mt_writer", writer, NULL, 32, WRITER_PRIO);
 }
 void plat_writer_kick(void) { if (writer_sema >= 0) sceKernelSignalSema(writer_sema, 1); }
-void plat_writer_sync(void) { log_drain(); eeprom_flush(); }
+void plat_writer_sync(void) {
+    if (exit_holds_io) return;          /* safe_exit writes everything itself */
+    log_drain();
+    eeprom_flush();
+}
 
 const char* plat_dir(void) { return dir; }
 const char* plat_eboot_path(void) { return eboot[0] ? eboot : NULL; }
@@ -130,7 +184,7 @@ void* plat_alloc_big(uint32_t size, const char* name) {
     return p;
 }
 
-void plat_exit(int code) { (void)code; sceKernelExitGame(); for (;;) sceKernelSleepThread(); }
+void plat_exit(int code) { (void)code; safe_exit(NULL, NULL); }
 
 void plat_wait_exit(const char* msg) {
     pspDebugScreenSetTextColor(0xFF6060FF);
@@ -147,9 +201,7 @@ void plat_wait_exit(const char* msg) {
 
 static int exit_cb(int a, int b, void* c) {
     (void)a; (void)b; (void)c;
-    perf_final("HOME -> exit");
-    log_close("the player quit from the HOME menu");
-    sceKernelExitGame();
+    safe_exit("HOME -> exit", "the player quit from the HOME menu");
     return 0;
 }
 static int cb_thread(SceSize args, void* argp) {

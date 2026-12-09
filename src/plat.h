@@ -19,8 +19,8 @@ int  plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack
  * write blocks 100-300 ms on a real PSP). On the host it writes right away. */
 void plat_writer_init(void);
 void plat_writer_kick(void);
-void plat_io_lock(void);                    /* one thread at a time writes log.txt / eeprom.bin */
-void plat_io_unlock(void);
+void plat_io_lock(void);                    /* one Memory Stick operation at a time (ROM reads, log, save); */
+void plat_io_unlock(void);                  /* the exit path takes it so no operation is ever cut off */
 void plat_writer_sync(void);                 /* write everything now (fatal errors, exit) */
 
 const char* plat_dir(void);                  /* folder of the EBOOT (or of the host binary's data) */
@@ -28,6 +28,12 @@ const char* plat_eboot_path(void);           /* NULL on the host */
 void plat_status(int line, const char* text);/* on-screen text line */
 uint32_t plat_pad(int8_t* sx, int8_t* sy);   /* N64 buttons of controller 1 */
 void plat_sysinfo(void);
+
+/* Read-only file with positional reads (the ROM). Callers hold plat_io_lock. */
+typedef struct plat_file plat_file;
+plat_file* plat_file_open(const char* path);
+int  plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n);   /* bytes read, <0 on error */
+void plat_file_close(plat_file* f);
 /* Large zeroed blocks (N64 RAM, ROM) straight from the system, not the C heap. NULL when it does not fit. */
 void* plat_alloc_big(uint32_t size, const char* name);
 void plat_mem_log(const char* when);           /* free memory, for the log */                     /* platform lines for the log header */

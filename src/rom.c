@@ -57,10 +57,21 @@ static int has_rom_ext(const char* name) {
 
 /* The ROM is kept in memory when 16 MiB are free; otherwise it is read from the Memory Stick on each
  * PI DMA (stdio buffered), which costs little: the game reads about 1 MB per 5 seconds after boot. */
-static FILE* rom_f;              /* streaming mode */
+static plat_file* rom_f;         /* streaming mode */
 static uint32_t rom_f_off;       /* where the ROM starts in that file */
 static int rom_order;            /* 0 z64, 1 v64, 2 n64 */
-static uint8_t rom_tmp[0x1000 + 8];
+
+/* ROM cache for streaming mode: 16 KiB blocks, least recently used out. Measured on the Mac over
+ * 3 emulated minutes: 45,000 reads (98% are the audio thread's 1 KB sample reads) touch 3 MB in all;
+ * a 2 MiB cache serves 99.3% of them and reads the Memory Stick about once every 2 s after boot. */
+#define CBLK      0x4000u
+#define NBLK      (ROM_SIZE / CBLK)
+#define MAX_SLOTS 256
+static uint8_t* cache;
+static uint32_t n_slots, use_clock;
+static int16_t blk_slot[NBLK];
+static int16_t slot_blk[MAX_SLOTS];
+static uint32_t slot_used[MAX_SLOTS];
 
 /* Converts n bytes (n % 4 == 0) read from the file to our word-swapped layout. */
 static void to_wordswapped(uint8_t* b, uint32_t n) {
@@ -130,31 +141,35 @@ int rom_load(const char* dir) {
         crc = crc32_buf(g_rom, size, 1);
         LOGI(LOG_ROM, "ROM kept in memory: read and checked in %u ms", (unsigned)((plat_time_us() - t) / 1000));
     } else {
-        LOGW(LOG_ROM, "not enough memory to keep the ROM (16 MiB): reading it from the Memory Stick as the game needs it");
-        static uint8_t buf[0x10000];
+        fclose(f);
+        LOGW(LOG_ROM, "not enough memory to keep the ROM (16 MiB): reading it from the Memory Stick through a cache");
+        static const uint32_t sizes_kb[] = { 2048, 1024, 512, 256 };
+        for (unsigned i = 0; i < sizeof(sizes_kb) / sizeof(sizes_kb[0]) && !cache; i++) {
+            cache = (uint8_t*)plat_alloc_big(sizes_kb[i] * 1024, "ROM cache");
+            if (cache) n_slots = sizes_kb[i] * 1024 / CBLK;
+        }
+        if (!cache) { LOGE(LOG_ROM, "no memory even for a 256 KB ROM cache"); return 0; }
+        for (uint32_t i = 0; i < NBLK; i++) blk_slot[i] = -1;
+        for (uint32_t i = 0; i < MAX_SLOTS; i++) slot_blk[i] = -1;
+        rom_f = plat_file_open(file);
+        if (!rom_f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
+        rom_f_off = off;
+        /* CRC over the whole ROM, read sequentially in 64 KB pieces into the (still empty) cache. */
         static uint32_t table[256];
         for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; }
-        uint32_t c = 0xFFFFFFFFu;
-        fseek(f, off, SEEK_SET);
-        for (uint32_t done = 0; done < size; done += sizeof(buf)) {
-            size_t got = fread(buf, 1, sizeof(buf), f);
-            if (got != sizeof(buf)) {
-                LOGW(LOG_ROM, "%s: short read at 0x%X (%u bytes, eof %d, error %d), retrying", file, (unsigned)done, (unsigned)got, feof(f), ferror(f));
-                clearerr(f);
-                if (fseek(f, off + done, SEEK_SET) != 0 || (got = fread(buf, 1, sizeof(buf), f)) != sizeof(buf)) {
-                    LOGE(LOG_ROM, "%s: read failed at 0x%X (%u bytes)", file, (unsigned)done, (unsigned)got);
-                    fclose(f);
-                    return 0;
-                }
-            }
-            to_wordswapped(buf, sizeof(buf));
-            for (uint32_t i = 0; i < sizeof(buf); i++) c = table[(c ^ buf[i ^ 3]) & 0xFF] ^ (c >> 8);
+        uint32_t c = 0xFFFFFFFFu, piece = 0x10000;
+        if (piece > n_slots * CBLK) piece = n_slots * CBLK;
+        for (uint32_t done = 0; done < size; done += piece) {
+            plat_io_lock();
+            int got = plat_file_read_at(rom_f, off + done, cache, piece);
+            plat_io_unlock();
+            if (got != (int)piece) { LOGE(LOG_ROM, "%s: read failed at 0x%X (%d of %u bytes)", file, (unsigned)done, got, (unsigned)piece); return 0; }
+            to_wordswapped(cache, piece);
+            for (uint32_t i = 0; i < piece; i++) c = table[(c ^ cache[i ^ 3]) & 0xFF] ^ (c >> 8);
         }
         crc = c ^ 0xFFFFFFFFu;
-        rom_f = f;
-        rom_f_off = off;
-        setvbuf(rom_f, NULL, _IOFBF, 32 * 1024);
-        LOGI(LOG_ROM, "ROM streamed from %s: checked in %u ms", file, (unsigned)((plat_time_us() - t) / 1000));
+        LOGI(LOG_ROM, "ROM read from %s as needed, %u KB cache in %u KB blocks; checked in %u ms", file,
+             (unsigned)(n_slots * CBLK / 1024), (unsigned)(CBLK / 1024), (unsigned)((plat_time_us() - t) / 1000));
     }
     g_rom_size = size;
     LOGI(LOG_ROM, "CRC32 %08X", (unsigned)crc);
@@ -163,8 +178,48 @@ int rom_load(const char* dir) {
     return 1;
 }
 
+/* Block k of the ROM (word-swapped), from the cache or read now from the Memory Stick. */
+static const uint8_t* rom_block(uint32_t k) {
+    int s = blk_slot[k];
+    if (s >= 0) { slot_used[s] = ++use_clock; g_perf.rom_hits++; return cache + (uint32_t)s * CBLK; }
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if (slot_blk[i] < 0) { best = i; break; }
+        if (slot_used[i] < slot_used[best]) best = i;
+    }
+    if (slot_blk[best] >= 0) blk_slot[slot_blk[best]] = -1;
+    uint8_t* p = cache + best * CBLK;
+    uint64_t t = plat_time_us();
+    plat_io_lock();
+    int got = plat_file_read_at(rom_f, rom_f_off + k * CBLK, p, CBLK);
+    if (got != (int)CBLK) got = plat_file_read_at(rom_f, rom_f_off + k * CBLK, p, CBLK);   /* one retry */
+    plat_io_unlock();
+    if (got != (int)CBLK) {
+        LOG_N(10, LV_ERROR, LOG_PI, "ROM read failed at 0x%08X (%d of %u bytes)", (unsigned)(k * CBLK), got, (unsigned)CBLK);
+        memset(p, 0, CBLK);
+        slot_blk[best] = -1;          /* do not keep a bad block */
+        return p;
+    }
+    to_wordswapped(p, CBLK);
+    slot_blk[best] = (int16_t)k;
+    blk_slot[k] = (int16_t)best;
+    slot_used[best] = ++use_clock;
+    g_perf.rom_misses++;
+    g_perf.rom_miss_us += plat_time_us() - t;
+    return p;
+}
+
+void rom_close(void) {
+    if (rom_f) { plat_file_close(rom_f); rom_f = NULL; }
+}
+
 /* PI DMA cartridge -> RDRAM. vaddr is a CPU address (KSEG0/KSEG1, a TLB-mapped one, or physical). */
 void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len) {
+#ifdef MT_HOST
+    static FILE* tr;                      /* MT_DMA_TRACE=file: one line per DMA, to size the ROM cache */
+    if (!tr && getenv("MT_DMA_TRACE")) tr = fopen(getenv("MT_DMA_TRACE"), "w");
+    if (tr) fprintf(tr, "%u %u %u %d\n", (unsigned)g_vi_count, (unsigned)rom_off, (unsigned)len, sched_current_id());
+#endif
     if (rom_off >= g_rom_size || len > g_rom_size - rom_off) {
         LOG_N(10, LV_ERROR, LOG_PI, "DMA past the end of the ROM: rom 0x%08X len 0x%X -> 0x%08X", (unsigned)rom_off, (unsigned)len, (unsigned)vaddr);
         len = rom_off < g_rom_size ? g_rom_size - rom_off : 0;
@@ -182,14 +237,10 @@ void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len) {
         const uint8_t* src = g_rom;
         uint32_t base = 0;
         if (!g_rom) {
-            base = rom_off & ~3u;
-            uint32_t n = ((rom_off + chunk + 3) & ~3u) - base;
-            if (fseek(rom_f, rom_f_off + base, SEEK_SET) != 0 || fread(rom_tmp, 1, n, rom_f) != n) {
-                LOG_N(10, LV_ERROR, LOG_PI, "ROM read failed at 0x%08X (0x%X bytes)", (unsigned)base, (unsigned)n);
-                memset(rom_tmp, 0, n);
-            }
-            to_wordswapped(rom_tmp, n);
-            src = rom_tmp;
+            uint32_t k = rom_off / CBLK, left = (k + 1) * CBLK - rom_off;
+            if (chunk > left) chunk = left;      /* never cross a cache block */
+            src = rom_block(k);
+            base = k * CBLK;
         }
         uint32_t i = 0;
         if (((phys ^ rom_off) & 3) == 0) {

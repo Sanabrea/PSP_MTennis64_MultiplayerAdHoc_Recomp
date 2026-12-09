@@ -78,6 +78,9 @@ static void report(void) {
     LOGI(LOG_PERF, "switches %llu, spin yields %llu, TLB slow path %llu, DMA %llu (%llu KB, %llu ms), segment loads %llu (code %llu, %llu ms), dropped events %llu, AI %llu KB, EEPROM r/w %llu/%llu",
          D(switches), D(spins), D(xlat_slow), D(dma_count), D(dma_bytes) / 1024, D(dma_us) / 1000, D(loads), D(code_loads),
          D(load_us) / 1000, D(irq_dropped), D(ai_bytes) / 1024, D(eep_reads), D(eep_writes));
+    if (D(rom_hits) + D(rom_misses))
+        LOGI(LOG_PERF, "ROM cache: %llu hits, %llu Memory Stick reads (%llu KB, %llu ms)", D(rom_hits), D(rom_misses),
+             D(rom_misses) * 16, D(rom_miss_us) / 1000);
 
 #ifdef MT_HOST
     /* Determinism check (host only: 8 MiB costs too much on the PSP): two runs must print the same hashes. */

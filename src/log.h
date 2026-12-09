@@ -23,7 +23,9 @@ enum { LV_INFO, LV_WARN, LV_ERROR };
 
 void log_init(const char* dir);
 void log_write(int cat, int level, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
-void log_drain(void);              /* writer thread: ring -> file */
+void log_drain(void);              /* writer thread: ring -> file (takes plat_io_lock) */
+void log_drain_locked(void);       /* the caller holds plat_io_lock */
+int  log_pending(void);
 void log_close(const char* why);
 uint32_t log_errors(void);
 const char* log_last_error(void);   /* message of the last error line, for the screen */

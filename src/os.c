@@ -232,19 +232,24 @@ void eeprom_load(const char* dir) {
 }
 
 /* Writer thread (plat_writer_*): save a copy if the game changed it. */
-void eeprom_flush(void) {
+void eeprom_flush_locked(void) {
     static uint8_t copy[EEP_SIZE];
     if (!g_eep_dirty) return;
     g_eep_dirty = 0;
     memcpy(copy, eep, EEP_SIZE);
     uint64_t t = plat_time_us();
-    plat_io_lock();
     FILE* f = fopen(eep_path, "wb");
     size_t n = 0;
     if (f) { n = fwrite(copy, 1, EEP_SIZE, f); fclose(f); }
-    plat_io_unlock();
-    if (!f) { LOGE(LOG_SAVE, "cannot write %s", eep_path); return; }
+    if (!f || n != EEP_SIZE) { LOGE(LOG_SAVE, "cannot write %s (%u of %u bytes)", eep_path, (unsigned)n, (unsigned)EEP_SIZE); return; }
     LOGI(LOG_SAVE, "saved %s (%u bytes, %u ms)", eep_path, (unsigned)n, (unsigned)((plat_time_us() - t) / 1000));
+}
+
+void eeprom_flush(void) {
+    if (!g_eep_dirty) return;
+    plat_io_lock();
+    eeprom_flush_locked();
+    plat_io_unlock();
 }
 
 void osEepromProbe_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; LOGI(LOG_EEP, "osEepromProbe: 16K"); ret32(ctx, 2); }

@@ -58,6 +58,7 @@ PERF switches 3900, spin yields 750, TLB slow path 32257, DMA 209 (104 KB, 3 ms)
 - **late VIs** counts retraces that came later than real time allowed (the game is running slow).
 - **CPU by game thread** shows which game thread costs what. T4 is the game logic, T3 audio, T6 controllers, T17–T19 the frame scheduler, T1 idle.
 - **TLB slow path** counts memory accesses outside KSEG0 that went through the software TLB.
+- **ROM cache** (only when the 16 MB ROM doesn't fit in memory, as on a PSP without extended memory): reads served from the 2 MB cache, and reads that had to go to the Memory Stick (16 KB each) with their time. After boot there should be only a few per 5 seconds.
 
 The PSP screen shows the same summary.
 
@@ -71,7 +72,11 @@ The PSP screen shows the same summary.
 
 ## Writing the log without slowing the game
 
-Lines go to a 256 KB RAM ring. A background thread with a higher priority than the game wakes up, copies them out and writes them, then blocks in the Memory Stick I/O while the game runs (a lesson from FrogGBA: writes from the game thread froze the PSP for 100–300 ms). Each batch is appended and the file closed, so the file is valid even if the game crashes later. If the writer falls behind, lines are dropped and counted, never waited for.
+Lines go to a 256 KB RAM ring. A background thread with a higher priority than the game writes them out once a second, or at once for an error, and never more than 4 times a second (a lesson from FrogGBA: writes from the game thread froze the PSP for 100–300 ms). Each batch is appended and the file closed, so the file is valid even if the game crashes later; the last second of ordinary lines can be missing after a crash, errors are not. If the writer falls behind, lines are dropped and counted, never waited for. The end of the log says how many times log.txt was written.
+
+## Memory Stick safety
+
+Only one Memory Stick operation runs at a time: ROM reads, log writes and save writes share one lock. Every way out (HOME → exit, a fatal error) first waits for the operation in progress to finish and keeps the others out, then writes the save and the log, closes the ROM and quits. The first PSP-3000 test quit while the game was reading the ROM constantly and left the Memory Stick unreadable until the PSP was restarted.
 
 ## Ad hoc (planned)
 

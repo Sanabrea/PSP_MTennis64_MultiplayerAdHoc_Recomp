@@ -43,6 +43,7 @@ extern uint8_t* g_rom;          /* word-swapped like RDRAM */
 extern uint32_t g_rom_size;
 int  rom_load(const char* dir);
 void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len);
+void rom_close(void);                     /* exit path, with plat_io_lock held */
 
 /* overlays.c */
 void overlays_init(void);
@@ -81,6 +82,8 @@ void trace_dump(int thread_id, int level);
 /* os.c */
 void vi_on_retrace(void);
 void eeprom_load(const char* dir);
+void eeprom_flush(void);                  /* takes plat_io_lock */
+void eeprom_flush_locked(void);           /* caller holds it */
 void input_poll(void);
 
 /* perf.c */
@@ -91,6 +94,7 @@ typedef struct {
     uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;
     uint64_t sleep_us, late_vis;
     uint64_t eep_reads, eep_writes;
+    uint64_t rom_hits, rom_misses, rom_miss_us;   /* ROM cache (when the ROM is not kept in memory) */
 } Perf;
 extern Perf g_perf;
 void perf_start(void);

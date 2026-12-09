@@ -68,6 +68,7 @@ extern uint32_t g_vi_count;
 extern uint32_t g_vi_mode;          /* last osViSetMode (OSViMode address), 0 before */
 extern float g_vi_xscale, g_vi_yscale; /* osViSetXScale / osViSetYScale, 1 before */
 int vi_is_screen(uint32_t addr, uint32_t bytes);   /* os.c: an image osViSwapBuffer showed (1), not (0), no swap yet (-1) */
+int vi_screens(void);                              /* os.c: how many different images osViSwapBuffer showed (up to 4) */
 uint32_t vi_shown_fb(void);                         /* address of the last osViSwapBuffer (physical) */
 extern uint32_t g_stop_vi;
 void sched_boot(void (*boot)(void));      /* runs boot() as the pre-thread boot context */

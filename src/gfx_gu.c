@@ -204,6 +204,25 @@ void gb_clear_depth(void) {
     cur_valid = 0;
 }
 
+void gb_fill_depth(int x0, int y0, int x1, int y1, float z) {
+    if (!in_frame || x1 <= x0 || y1 <= y0) return;
+    list_check();
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDisable(GU_BLEND);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuEnable(GU_DEPTH_TEST);
+    sceGuDepthFunc(GU_ALWAYS);
+    sceGuDepthMask(GU_FALSE);
+    sceGuPixelMask(0xFFFFFFFFu);                      /* depth only */
+    GbVertex* q = sceGuGetMemory(2 * sizeof(GbVertex));
+    memset(q, 0, 2 * sizeof(GbVertex));
+    q[0].x = (float)x0; q[0].y = (float)y0; q[0].z = z;
+    q[1].x = (float)x1; q[1].y = (float)y1; q[1].z = z;
+    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, 0, q);
+    sceGuPixelMask(0);
+    cur_valid = 0;
+}
+
 static void apply_viewport(void) {
     /* exact floats (sceGuViewport takes ints): x scale, y scale, x centre, y centre */
     sceGuSendCommandf(66, vp[2]);

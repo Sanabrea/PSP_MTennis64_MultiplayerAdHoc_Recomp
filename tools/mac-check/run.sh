@@ -50,6 +50,7 @@ for s in attract exhibition bowser piranha ringshot; do
     n=$(grep -c "wrote its RAM there" "$log"); [ "$n" = 0 ] || bad+=("$n images overwritten by the game")
     n=$(grep -o "[0-9]* not drawn yet" "$log" | awk '{s+=$1} END {print s+0}'); [ "$n" = 0 ] || bad+=("$n effects not drawn")
     n=$(grep -o "bad commands [0-9]*" "$log" | awk '{if ($3>m) m=$3} END {print m+0}'); [ "$n" = 0 ] || bad+=("bad display-list commands")
+    n=$(grep -o "[0-9]* screen triangles that used one" "$log" | awk '{s+=$1} END {print s+0}'); [ "$n" = 0 ] || bad+=("$n screen triangles lost (vertices loaded while drawing an image)")
     rb=$(grep -o "copied from the screen: [0-9]*" "$log" | awk '{if ($5>m) m=$5} END {print m+0}')
     sk=$(grep -o "; [0-9]* rectangles not emulated" "$log" | awk '{if ($2>m) m=$2} END {print m+0}')
     tr=$(grep -o "(shadows): [0-9]* triangles" "$log" | awk '{if ($2>m) m=$2} END {print m+0}')

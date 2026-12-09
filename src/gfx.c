@@ -195,7 +195,7 @@ static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x
 static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
-             off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills;
+             off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped;
     uint64_t us;
 } st;
 
@@ -248,6 +248,10 @@ static void update_lookat(void) {
 typedef struct { float m[4], k[4]; } Aff;
 typedef struct { float shade[4], prim[4], env[4]; } CcIn;
 static float ta_color = 1.0f;     /* texel alpha used in a colour slot: 1, or 0 while working out a DECAL's vertex colour */
+/* TEXEL1 taken as a constant (t1_val) instead of the texture: for combiners that multiply by it,
+ * drawn as two passes (the second multiplies the screen by tile + 1, see two_pass). */
+static int t1_const;
+static float t1_val = 1.0f;
 
 static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, const Aff* comb) {
     /* slot: 0 A, 1 B, 2 C, 3 D. Returns the value for channels 0-2 (colour) or 3 (alpha). */
@@ -256,7 +260,8 @@ static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, cons
     if (!alpha) {
         switch (code) {
         case 0: use_comb = 1; break;
-        case 1: case 2: tex = 1; break;
+        case 2: if (t1_const) { v = t1_val; break; } tex = 1; break;
+        case 1: tex = 1; break;
         case 3: for (int i = 0; i < 3; i++) o->k[i] = in->prim[i]; return;
         case 4: for (int i = 0; i < 3; i++) o->k[i] = in->shade[i]; return;
         case 5: for (int i = 0; i < 3; i++) o->k[i] = in->env[i]; return;
@@ -269,7 +274,8 @@ static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, cons
         default:
             if (slot != 2) { v = 0; break; }
             switch (code) {
-            case 8: case 9: v = ta_color; break;                     /* texel alpha in a colour slot: taken as 1 (but see DECAL) */
+            case 8: v = ta_color; break;                             /* texel alpha in a colour slot: taken as 1 (but see DECAL) */
+            case 9: v = t1_const ? t1_val : ta_color; break;
             case 10: v = in->prim[3]; break;
             case 11: v = in->shade[3]; break;
             case 12: v = in->env[3]; break;
@@ -284,7 +290,8 @@ static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, cons
     if (slot == 2) {                                                 /* alpha C */
         switch (code) {
         case 0: v = 0; break;                                        /* LOD_FRACTION */
-        case 1: case 2: tex = 1; break;
+        case 2: if (t1_const) { v = 1.0f; break; } tex = 1; break;
+        case 1: tex = 1; break;
         case 3: v = in->prim[3]; break;
         case 4: v = in->shade[3]; break;
         case 5: v = in->env[3]; break;
@@ -294,7 +301,8 @@ static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, cons
     } else {
         switch (code) {
         case 0: o->m[ch] = comb->m[3]; o->k[ch] = comb->k[3]; return;
-        case 1: case 2: tex = 1; break;
+        case 2: if (t1_const) { v = 1.0f; break; } tex = 1; break;
+        case 1: tex = 1; break;
         case 3: v = in->prim[3]; break;
         case 4: v = in->shade[3]; break;
         case 5: v = in->env[3]; break;
@@ -343,6 +351,7 @@ static struct {
     uint32_t hi, lo, cyc;
     int tex_rgb, tex_a, tfx, use_k_rgb, use_k_a, blend_env, decal;
     int uses_t1_only;
+    int mul_t1;                   /* the result is (everything else) * TEXEL1: a second pass multiplies by it */
 } red;
 
 static void reduce(void) {
@@ -354,9 +363,26 @@ static void reduce(void) {
         { { .9f, .1f, .5f, .7f }, { .7f, .5f, .3f, .8f }, { .1f, .9f, .4f, .6f } },
         { { .2f, .4f, .6f, .3f }, { .3f, .6f, .9f, .2f }, { .8f, .2f, .7f, .4f } },
     };
-    Aff r[3];
-    for (int p = 0; p < 3; p++) cc_eval(&r[p], &probe[p]);
     const float e = 1e-4f;
+    Aff r[3];
+    /* Both textures (the grass of the intro: a noise tile times a striped colour tile at another
+     * scale, which no single texture can hold): when TEXEL1 = 0 makes the colour 0 everywhere,
+     * the result is TEXEL1 times the rest. */
+    {
+        uint32_t k[8] = { (cc_hi >> 20) & 0xF, (cc_hi >> 15) & 0x1F, (cc_lo >> 28) & 0xF, (cc_lo >> 15) & 7,
+                          (cc_hi >> 5) & 0xF, cc_hi & 0x1F, (cc_lo >> 24) & 0xF, (cc_lo >> 6) & 7 };
+        int n = cyc == CYC_2 ? 8 : 4, u0 = 0, u1 = 0;
+        for (int i = 0; i < n; i++) {
+            int cslot = (i & 3) == 1;
+            if (k[i] == 1 || (cslot && k[i] == 8)) u0 = 1;
+            if (k[i] == 2 || (cslot && k[i] == 9)) u1 = 1;
+        }
+        /* TEXEL1 is then 1 for everything worked out here; whether the rest is a multiple of it
+         * depends on prim and env too (mul_t1_now, when the state is sent). */
+        red.mul_t1 = u0 && u1 && cyc < CYC_COPY;
+        t1_const = red.mul_t1; t1_val = 1.0f;
+    }
+    for (int p = 0; p < 3; p++) cc_eval(&r[p], &probe[p]);
     int tex_rgb = 0, k0 = 1, m1 = 1, top_uni = 1, tex_a = 0;
     for (int p = 0; p < 3; p++) {
         for (int i = 0; i < 3; i++) {
@@ -848,10 +874,35 @@ found:
 
 /* ---------- draw state ---------- */
 
+/* With the current prim and env (any shade), TEXEL1 = 0 gives black: the colour is TEXEL1 times the rest. */
+static int mul_t1_now(void) {
+    static const float sh[2][4] = { { .2f, .4f, .6f, .3f }, { .9f, .1f, .5f, .7f } };
+    int zero = 1;
+    t1_val = 0.0f;
+    for (int p = 0; p < 2 && zero; p++) {
+        CcIn in; Aff r;
+        for (int i = 0; i < 4; i++) { in.shade[i] = sh[p][i]; in.prim[i] = prim_rgba[i] * (1.0f / 255); in.env[i] = env_rgba[i] * (1.0f / 255); }
+        cc_eval(&r, &in);
+        for (int i = 0; i < 3; i++) if (fabsf(r.m[i]) > 1e-4f || fabsf(r.k[i]) > 1e-4f) zero = 0;
+    }
+    t1_val = 1.0f;
+    LOG_N(20, LV_INFO, LOG_GFX, "combiner %06X:%08X with prim %02X%02X%02X env %02X%02X%02X uses both textures: %s",
+          (unsigned)cc_hi, (unsigned)cc_lo, prim_rgba[0], prim_rgba[1], prim_rgba[2], env_rgba[0], env_rgba[1], env_rgba[2],
+          zero ? "drawn as two passes, the second multiplying by tile + 1" : "only the first is drawn");
+    return zero;
+}
+
+/* The second pass of a combiner that multiplies by TEXEL1: the same triangles again with tile + 1,
+ * the screen multiplied by it where they were drawn (depth: nearer or equal, not written). */
+static GbState pass1_s, pass2_s;
+static int pass2_on;
+
 static void flush_batch(void) {
     if (batch_n) {
         PHASE(GPH_GE);
-        gb_draw(batch, batch_n); st.batches++; batch_n = 0;
+        gb_draw(batch, batch_n); st.batches++;
+        if (pass2_on) { gb_state(&pass2_s); gb_draw(batch, batch_n); gb_state(&pass1_s); st.pass2_tris += (uint32_t)batch_n / 3; }
+        batch_n = 0;
         PHASE_END();
     }
 }
@@ -867,11 +918,13 @@ static void blender(int* blend, int* alpha_test, int* alpha_ref) {
     else { p = (l >> 30) & 3; a = (l >> 26) & 3; m = (l >> 22) & 3; b = (l >> 18) & 3; }
     *blend = (l & 0x4000) && p == 0 && m == 1 && b == 0 && a == 0;
     *alpha_test = 0; *alpha_ref = 0;
-    /* Coverage taken from alpha alone (ALPHA_CVG_SEL without CVG_X_ALPHA or FORCE_BL): a pixel
-     * with alpha below one is partly covered, so the antialiasing blender mixes it with the
-     * screen (in * a + mem * mem_a): translucent, like Ring Shot's rings. */
+    /* Coverage taken from alpha alone (ALPHA_CVG_SEL without CVG_X_ALPHA or FORCE_BL): the RDP
+     * blends only where the coverage does not overflow, the edges of a partly covered pixel; over
+     * a drawn screen the surface is written as it is, opaque (the intro's trophy and its table,
+     * Ring Shot's rings: solid in recordings of the console). Alpha below 1/8 is no coverage:
+     * nothing is written. */
     if (!(l & 0x4000) && (l & 0x2000) && !(l & 0x1000) && p == 0 && a == 0 && m == 1 && b <= 1) {
-        *blend = 1; *alpha_test = 1; *alpha_ref = 0x1F;
+        *blend = 0; *alpha_test = 1; *alpha_ref = 0x1F;
         return;
     }
     if ((l & 3) == 1) { *alpha_test = 1; *alpha_ref = blend_rgba[3] ? blend_rgba[3] - 1 : 0; }
@@ -934,6 +987,21 @@ static void prepare_tris(void) {
     g_gfx_phase = GPH_GE;
     gb_state(&s);
     state_dirty = 0;
+    pass2_on = 0;
+    if (red.mul_t1 && cur_tex_on && CYCLE_TYPE() < CYC_COPY) {
+        TexUse u;
+        /* Opaque surfaces only: under blending or an alpha cut-out the screen would be multiplied
+         * where the first pass left it alone. */
+        if (!s.blend && !s.alpha_test && mul_t1_now() && get_texture(texs.tile + 1, 0, 0, &u)) {
+            pass1_s = s; pass2_s = s;
+            pass2_s.tex = u.px; pass2_s.tw = u.w; pass2_s.th = u.h; pass2_s.psm = u.psm; pass2_s.tbw = u.tbw;
+            pass2_s.wrap_s = u.wrap_s; pass2_s.wrap_t = u.wrap_t;
+            pass2_s.su = u.su; pass2_s.sv = u.sv; pass2_s.ou = u.ou; pass2_s.ov = u.ov;
+            pass2_s.tfx = GB_TFX_REPLACE; pass2_s.tex_alpha = 0;
+            pass2_s.blend = GB_BLEND_MUL; pass2_s.alpha_test = 0; pass2_s.depth_write = 0;
+            pass2_on = 1;
+        } else st.pass2_skipped++;
+    }
     PHASE_END();
 }
 
@@ -1032,6 +1100,7 @@ static void tri(int i0, int i1, int i2) {
     if ((unsigned)i0 >= NV || (unsigned)i1 >= NV || (unsigned)i2 >= NV) { st.bad_cmd++; return; }
     V *a = &vb[i0], *b = &vb[i1], *c = &vb[i2];
     if (!on_screen) { off_tri(); st.off_tris++; return; }
+    if ((a->rej | b->rej | c->rej) & 0x80) { st.stale_tris++; return; }
     if (a->rej & b->rej & c->rej) { st.rejected++; return; }
     PHASE(GPH_TRI);
     if ((geom & (G_CULL_FRONT | G_CULL_BACK)) && !((a->rej | b->rej | c->rej) & 64)) {
@@ -1051,6 +1120,14 @@ static void tri(int i0, int i1, int i2) {
 
 static void load_vertices(uint32_t addr, int n, int dest) {
     if (dest < 0 || n < 0 || dest + n > NV) { st.bad_cmd++; return; }
+    /* 3D drawn into an image is not drawn here (off_tri): its vertices (the players' shadows, a
+     * quarter of a match's) are not transformed. Marked (0x80, no plane bit: G_CULLDL keeps the
+     * list); a triangle on the screen that used one would be dropped and counted. */
+    if (!on_screen) {
+        for (int i = 0; i < n; i++) { V* v = &vb[dest + i]; v->rej = 0x80; v->clip = 0; v->ver = 0; }
+        st.vtx += (uint32_t)n; st.vtx_hidden += (uint32_t)n;
+        return;
+    }
     PHASE(GPH_VTX);
     if (mp_dirty) update_mp();
     if (lights_dirty && (geom & G_LIGHTING)) update_lights();
@@ -1118,7 +1195,11 @@ typedef struct {
     uint32_t lo, hi;                   /* game addresses of the drawn rows, [lo, hi); empty when lo >= hi */
     uint32_t sig, checked;             /* hash of the game's RAM under [lo, hi), task it was checked in */
     uint8_t sig_ok, skip, used;        /* skip: drawn in ways not emulated here */
+    uint8_t idle;                      /* drawn for IDLE_TASKS tasks and never read: not drawn until read */
+    uint16_t unread;                   /* tasks it was drawn in since it was last read */
+    uint32_t drawn_task;
 } Off;
+#define IDLE_TASKS 30
 #define OFF_N 32
 /* Their own memory (the texture cache is always full and fragmented: taking it from there failed
  * on the PSP, and an image left to the game's RAM shows whatever was there, static or stripes). */
@@ -1168,7 +1249,7 @@ static int rb_begin(uint32_t src) {
     rb_px = NULL;
     if (!is_screen_addr(src & PMASK) || timg.siz != 2) return 0;
     /* only for a draw that will happen: into an image drawn here, or a copy onto the screen */
-    if (on_screen ? timg.addr == cimg.addr : !off_img || off_img->skip) return 0;
+    if (on_screen ? timg.addr == cimg.addr : !off_img || off_img->skip || off_img->idle) return 0;
     int i = scr_slot(cur_scr);
     if (i >= 0 && (src & PMASK) >= scr_lo[i] && (src & PMASK) < scr_hi[i]) {
         flush_batch();
@@ -1348,7 +1429,12 @@ static Off* off_at(uint32_t a) {
             uint32_t h = ram_sig(o->lo, o->hi);
             if (!o->sig_ok) { o->sig = h; o->sig_ok = 1; }
             else if (h != o->sig) {
-                LOGI(LOG_GFX, "image 0x%06X: the game wrote its RAM there, the CPU's drawing is dropped", (unsigned)o->addr);
+                /* An image last drawn long ago whose memory the game has since used for something
+                 * else (a menu label read again as the match's data): the RAM is the truth. */
+                if (off_task - o->drawn_task > 300)
+                    LOGI(LOG_GFX, "image 0x%06X: not drawn for %u frames, the game reused its memory: the CPU's copy is dropped", (unsigned)o->addr, (unsigned)(off_task - o->drawn_task));
+                else
+                    LOGI(LOG_GFX, "image 0x%06X: the game wrote its RAM there, the CPU's drawing is dropped", (unsigned)o->addr);
                 off_drop(o);
                 continue;
             }
@@ -1363,11 +1449,17 @@ static Off* off_at(uint32_t a) {
 static int off_overlaps(uint32_t a, uint32_t n) {
     a &= PMASK;
     if (a >= off_hi || a + n <= off_lo) return 0;
+    int hit = 0;
     for (int i = 0; i < n_off; i++) {
-        const Off* o = &offs[i];
-        if (o->px && o->lo < o->hi && a < o->hi && a + n > o->lo) return 1;
+        Off* o = &offs[i];
+        if (o->px && o->lo < o->hi && a < o->hi && a + n > o->lo) {
+            hit = 1;
+            if (o == off_img) continue;                /* read while drawing into it: not a use */
+            o->unread = 0;
+            if (o->idle) { o->idle = 0; LOGI(LOG_GFX, "image 0x%06X: read again: drawn again", (unsigned)o->addr); }
+        }
     }
-    return 0;
+    return hit;
 }
 /* TMEM loads where off_overlaps(): the game's RAM or the shadow, word by word */
 /* Past the end of the 4 MB of RAM (the game loads screen lines below its 224-line picture, and the
@@ -1536,6 +1628,17 @@ static inline uint32_t to5551(uint32_t c, uint32_t abit) {
 /* A rectangle into the image (fill, copy, or one or two cycles with the combiner and blender). */
 static void off_rect(Off* o, float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
     if (o->skip) { st.offscreen++; return; }
+    /* An image drawn every frame that nothing reads (a 32x32 sample of the screen during matches:
+     * 129 rectangles and a wait for the GE per frame) stops being drawn until something reads it. */
+    if (o->drawn_task != off_task) {
+        o->drawn_task = off_task;
+        if (o->unread < 0xFFFF) o->unread++;
+        if (!o->idle && o->unread >= IDLE_TASKS) {
+            o->idle = 1;
+            LOGI(LOG_GFX, "image 0x%06X: drawn for %d frames and never read: not drawn until it is", (unsigned)o->addr, IDLE_TASKS);
+        }
+    }
+    if (o->idle) { st.off_idle_rects++; return; }
     /* The depth buffer's memory doubles as a scratch image for small pictures (the Bowser Stage's
      * glows): those are drawn, its clears are not (the GE keeps the real depth). */
     int scratch = o->addr == zimg;
@@ -1688,6 +1791,10 @@ static int under_mode(void) {
 /* ---------- rectangles (2D, screen space) ---------- */
 
 static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
+    /* The RDP draws nothing when the lower right corner is above or left of the upper left one
+     * (a sprite partly off the left or top edge: its corner wraps to 1023). Drawn, it would cover
+     * the screen. */
+    if (x1 <= x0 || y1 <= y0) return;
     if (!on_screen) {
         if (textured) sl_fill();
         if (off_img) off_rect(off_img, x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
@@ -1762,6 +1869,15 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
         float da = (*a1 - *a0) / sx;
         if (v[0].x < l) { *a0 += (l - v[0].x) * da; v[0].x = l; }
         if (v[1].x > r) { *a1 -= (v[1].x - r) * da; v[1].x = r; }
+        /* A picture over the whole width after the 3D (the star that closes the scene, fades): in
+         * wide mode it reaches the screen edges too, its edge texels carried on (clamped), or the
+         * 3D would go on showing in the sides. */
+        if (aspect == ASPECT_WIDE && frame_tris && !layout2d && !flip && !cur_tex.scr && !ub &&
+            x0 <= n64_x0 + 0.5f && x1 >= n64_x0 + n64_w - 0.5f && v[0].x <= l + 0.5f && v[1].x >= r - 0.5f) {
+            *a0 -= v[0].x * da; v[0].x = 0;
+            *a1 += ((float)GB_W - v[1].x) * da; v[1].x = (float)GB_W;
+            st.wide_rects++;
+        }
         if (!frame_tris) {
             frame_rect_area += (v[1].x - v[0].x) * (v[1].y - v[0].y);
             if (!layout2d && frame_rect_area > 0.5f * (r - l) * (float)GB_H) { layout2d = 1; set_scissor(); gb_state(&s); }
@@ -1950,12 +2066,38 @@ static void set_scissor(void) {
     gb_scissor((int)(x0 + 0.5f), (int)(map_y((float)scis_y0) + 0.5f), (int)(x1 + 0.5f), (int)(map_y((float)scis_y1) + 0.5f));
 }
 
+/* A fill of the depth buffer. All of it with the far value: cleared. Part of it (the VS screen
+ * splits the screen on a diagonal: near on one side, far on the other, so each player's 3D shows
+ * only on its side): those depths are written. N64 depths: 0 near .. 0xFFFC far; the GE's: 0xFFFF
+ * near .. 0 far (see gb_clear_depth). */
+static void depth_fill(float ulx, float uly, float lrx, float lry) {
+    flush_batch();
+    uint32_t z = fill_color >> 16;
+    if (ulx < (float)scis_x0) ulx = (float)scis_x0;
+    if (uly < (float)scis_y0) uly = (float)scis_y0;
+    if (lrx > (float)scis_x1) lrx = (float)scis_x1;
+    if (lry > (float)scis_y1) lry = (float)scis_y1;
+    if (lrx <= ulx || lry <= uly) return;
+    int all = ulx <= n64_x0 + 0.5f && uly <= n64_y0 + 0.5f && lrx >= n64_x0 + n64_w - 0.5f && lry >= n64_y0 + n64_h - 0.5f;
+    /* Both change the GE's own state (depth writes, texture): it is sent again before the next
+     * triangle, or 3D drawn after a clear would not write depth on the PSP. */
+    state_dirty = 1;
+    if (all && z >= 0xFF00) { gb_clear_depth(); return; }
+    st.depth_fills++;
+    gb_fill_depth((int)(map_x0(ulx) + 0.5f), (int)(map_y(uly) + 0.5f), (int)(map_x1(lrx) + 0.5f), (int)(map_y(lry) + 0.5f),
+                  z >= 0xFF00 ? 0.0f : z < 0x100 ? 65535.0f : (float)(0xFFFF - z));
+}
+
 static void set_cimg(uint32_t w0, uint32_t w1) {
     flush_batch();
     cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
     int shown = vi_is_screen(cimg.addr, cimg.width * 2 * 8);   /* the TV's picture starts a few lines in */
     uint32_t vi_w = g_vi_mode ? rd32(g_vi_mode + 0x08) : 0;            /* the video mode's line width */
-    on_screen = cimg.addr != zimg && cimg.siz >= 2 && (shown == 1 || cimg.width == vi_w || (shown < 0 && cimg.width >= 300));
+    /* A screen-wide image the TV never showed, once the game has shown its three buffers, is a
+     * picture kept for later (0x238040: the last frame before a transition, flown away as a page
+     * over the next scene): drawn by the CPU as an image, or it would read the live screen (trails). */
+    on_screen = cimg.addr != zimg && cimg.siz >= 2 &&
+                (shown == 1 || (shown < 0 && cimg.width >= 300) || (cimg.width == vi_w && vi_screens() < 3));
     if (on_screen && cimg.siz == 2) off_note_screen(cimg.addr, cimg.width, cimg.width * 2 * (uint32_t)(n64_h < 240 ? n64_h : 240));
     off_img = on_screen ? NULL : off_get(cimg.addr, cimg.width, cimg.siz);
     /* Each image the game draws into, once (the screen's two or three buffers, the depth buffer
@@ -2142,7 +2284,7 @@ static void run_dl(uint32_t pc) {
             float ulx = (float)((w1 >> 14) & 0x3FF), uly = (float)((w1 >> 2) & 0x3FF);
             int cyc = CYCLE_TYPE();
             if (cyc >= CYC_COPY) { lrx += 1; lry += 1; }
-            if (cimg.addr == zimg) { flush_batch(); gb_clear_depth(); break; }
+            if (cimg.addr == zimg) { depth_fill(ulx, uly, lrx, lry); break; }
             rect(ulx, uly, lrx, lry, 0, 0, 0, 0, 0, 0, 0);
             break;
         }
@@ -2261,6 +2403,12 @@ void gfx_report(void) {
     if (st.off_rects || st.offscreen || st.off_reads || st.off_tris)
         LOGI(LOG_PERF, "GFX images the game uses as textures: %u rectangles drawn by the CPU (%u pixels), %u TMEM words read back; %u rectangles not emulated (copies of the screen); 3D drawn into images (shadows): %u triangles not drawn yet",
              (unsigned)st.off_rects, (unsigned)st.off_px, (unsigned)st.off_reads, (unsigned)st.offscreen, (unsigned)st.off_tris);
+    if (st.pass2_tris || st.pass2_skipped)
+        LOGI(LOG_PERF, "GFX two textures: %u triangles drawn again to multiply by the second texture, %u batches left with the first only (blended or cut out)",
+             (unsigned)st.pass2_tris, (unsigned)st.pass2_skipped);
+    if (st.off_idle_rects || st.vtx_hidden || st.depth_fills || st.stale_tris || st.wide_rects)
+        LOGI(LOG_PERF, "GFX work left out: %u rectangles into images nothing reads, %u vertices of 3D drawn into images (not transformed), %u screen triangles that used one of those vertices; %u partial depth fills, %u full-width pictures carried to the wide screen's edges",
+             (unsigned)st.off_idle_rects, (unsigned)st.vtx_hidden, (unsigned)st.stale_tris, (unsigned)st.depth_fills, (unsigned)st.wide_rects);
     if (st.past_end) LOGI(LOG_PERF, "GFX texture bytes loaded from past the end of the 4 MB of RAM (read as zeros, as on the console): %u", (unsigned)st.past_end);
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",

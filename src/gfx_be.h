@@ -50,6 +50,7 @@ void gb_draw(const uint16_t* idx, int n);   /* n indices into the arena, 3 per t
 void gb_rect(const GbVertex v[2], int flip);   /* 2D rectangle: corners x, y in PSP pixels (z = depth),
                                                 * u, v in texels; flip: u runs down, v across */
 void gb_clear_depth(void);
+void gb_fill_depth(int x0, int y0, int x1, int y1, float z);   /* depth z (0 far .. 65535 near) in PSP pixels, colour kept */
 void gb_texture_ready(const void* p, int bytes);  /* the CPU wrote a texture: make it visible to the GPU */
 uint32_t gb_frame(void);                    /* frames presented so far */
 const uint32_t* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */

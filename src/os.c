@@ -77,6 +77,7 @@ int vi_is_screen(uint32_t addr, uint32_t bytes) {
     return 0;
 }
 uint32_t vi_shown_fb(void) { return fb_next & 0x1FFFFFFFu; }
+int vi_screens(void) { int n = 0; for (int i = 0; i < 4; i++) n += fb_seen[i] != 0; return n; }
 
 static int eep_pending;
 static uint32_t eep_last_write_vi;

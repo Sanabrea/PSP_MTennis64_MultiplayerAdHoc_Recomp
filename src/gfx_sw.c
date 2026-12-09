@@ -51,6 +51,14 @@ void gb_begin(uint32_t clear) {
     memset(zb, 0, sizeof(zb));
 }
 void gb_clear_depth(void) { memset(zb, 0, sizeof(zb)); }
+void gb_fill_depth(int x0, int y0, int x1, int y1, float z) {
+    if (x0 < sx0) x0 = sx0;
+    if (y0 < sy0) y0 = sy0;
+    if (x1 > sx1) x1 = sx1;
+    if (y1 > sy1) y1 = sy1;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) zb[y * GB_W + x] = (uint16_t)z;
+}
 void gb_viewport(float cx, float cy, float hw, float hh) { vcx = cx; vcy = cy; vhw = hw; vhh = hh; }
 void gb_scissor(int x0, int y0, int x1, int y1) {
     sx0 = x0 < 0 ? 0 : x0; sy0 = y0 < 0 ? 0 : y0;

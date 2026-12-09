@@ -143,6 +143,12 @@ void gb_present(void) {
     frames++;
 }
 
+const uint32_t* gb_shown(int* stride) {
+    if (!frames) return NULL;
+    *stride = BUF_W;
+    return (const uint32_t*)(0x44000000u + fb_rel[(draw_buf + 2) % 3]);   /* uncached: what the GE wrote */
+}
+
 void gb_clear_depth(void) {
     sceGuScissor(0, 0, GB_W, GB_H);
     sceGuDepthMask(GU_TRUE);
@@ -199,7 +205,18 @@ void gb_state(const GbState* s) {
         if (s->alpha_test) { sceGuEnable(GU_ALPHA_TEST); sceGuAlphaFunc(GU_GREATER, s->alpha_ref, 0xFF); }
         else sceGuDisable(GU_ALPHA_TEST);
     }
-    if (first || s->blend != cur.blend) { if (s->blend) sceGuEnable(GU_BLEND); else sceGuDisable(GU_BLEND); }
+    if (first || s->blend != cur.blend) {
+        if (!s->blend) sceGuDisable(GU_BLEND);
+        else {
+            sceGuEnable(GU_BLEND);
+            switch (s->blend) {
+            case GB_BLEND_SCREEN: sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_COLOR, 0xFFFFFF, 0); break;
+            case GB_BLEND_ADD: sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0xFFFFFF, 0xFFFFFF); break;
+            case GB_BLEND_MUL: sceGuBlendFunc(GU_ADD, GU_DST_COLOR, GU_FIX, 0, 0); break;
+            default: sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0); break;
+            }
+        }
+    }
     if (first || s->depth_test != cur.depth_test || s->depth_write != cur.depth_write) {
         /* the GE writes depth only with the test on: "always" stands for writes without a test */
         if (s->depth_test || s->depth_write) {

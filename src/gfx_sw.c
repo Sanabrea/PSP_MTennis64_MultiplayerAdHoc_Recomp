@@ -92,8 +92,16 @@ static void write_png(const char* path) {
     free(z);
 }
 
+static uint32_t shown[GB_W * GB_H];
+const uint32_t* gb_shown(int* stride) {
+    if (!frames) return NULL;
+    *stride = GB_W;
+    return shown;
+}
+
 void gb_present(void) {
     frames++;
+    memcpy(shown, fb, sizeof(shown));
     int shoot = 0;
     while (shot_i < shot_n && g_vi_count >= shot_list[shot_i]) { shot_i++; shoot = 1; }
     if (shot_every && g_vi_count >= shot_next) { shoot = 1; while (shot_next <= g_vi_count) shot_next += shot_every; }
@@ -160,9 +168,17 @@ static void shade(int x, int y, float r, float g, float b, float a, float u, flo
     int ri = clampi((int)(r + 0.5f), 0, 255), gi = clampi((int)(g + 0.5f), 0, 255), bi = clampi((int)(b + 0.5f), 0, 255);
     if (S.blend) {
         uint32_t d = fb[idx];
-        ri = (ri * ai + (int)(d & 255) * (255 - ai)) / 255;
-        gi = (gi * ai + (int)((d >> 8) & 255) * (255 - ai)) / 255;
-        bi = (bi * ai + (int)((d >> 16) & 255) * (255 - ai)) / 255;
+        int dr = (int)(d & 255), dg = (int)((d >> 8) & 255), db = (int)((d >> 16) & 255);
+        switch (S.blend) {
+        case GB_BLEND_SCREEN: ri += dr * (255 - ri) / 255; gi += dg * (255 - gi) / 255; bi += db * (255 - bi) / 255; break;
+        case GB_BLEND_ADD: ri = clampi(ri + dr, 0, 255); gi = clampi(gi + dg, 0, 255); bi = clampi(bi + db, 0, 255); break;
+        case GB_BLEND_MUL: ri = ri * dr / 255; gi = gi * dg / 255; bi = bi * db / 255; break;
+        default:
+            ri = (ri * ai + dr * (255 - ai)) / 255;
+            gi = (gi * ai + dg * (255 - ai)) / 255;
+            bi = (bi * ai + db * (255 - ai)) / 255;
+            break;
+        }
     }
     fb[idx] = (uint32_t)ri | (uint32_t)gi << 8 | (uint32_t)bi << 16 | 0xFF000000u;
     if (S.depth_write) zb[idx] = (uint16_t)zi;

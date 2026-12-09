@@ -14,9 +14,14 @@
  *    formula (two cycles) is reduced to "texel * M + K" per vertex and drawn as MODULATE (K = 0),
  *    ADD (M = 1), BLEND (M + K uniform) or MODULATE with M (approximation). See reduce().
  *
- * Not done yet (G1): drawing into images the game reads back as textures (shadow silhouettes,
- * score digits, replay capture), fog blending, the 304-wide menu layout centring, two-texture
- * combiners (TEXEL1 is taken as TEXEL0), LOD. */
+ *  - Images the game draws and then reads as textures (scoreboards, the speed sign, glows): the
+ *    CPU draws their rectangles into shadow copies (never the game's RAM) and TMEM loads read the
+ *    shadows. Copies of the last frame shown read the backend's picture. Effects that copy the
+ *    screen under a rectangle and mix it in the combiner are drawn with GE blending.
+ *
+ * Not done yet (G1): 3D drawn into images (character portraits, shadow silhouettes), copies of the
+ * picture being drawn other than "under a rectangle", fog blending, the 304-wide menu layout
+ * centring, two-texture combiners (TEXEL1 is taken as TEXEL0), LOD. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,7 +189,8 @@ static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x
 
 static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
-             tex_bytes_peak, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full;
+             tex_bytes_peak, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
+             off_rects, off_px, off_reads, under, under_missed, rb_px;
     uint64_t us;
 } st;
 
@@ -403,7 +409,25 @@ static void cc_vertex(const float sh[4], float out[4]) {
 static uint32_t gc_ver;
 static int gc_lin;
 static float gc_base[4], gc_slope[4];
+/* The same few states come back every frame (about 140 updates a frame on the Bowser Stage): the
+ * results are kept by combiner, cycle type, prim, env and prim LOD. */
+typedef struct { uint32_t k[5]; float base[4], slope[4]; int lin; } GcEnt;
+static GcEnt gc_cache[64];
+static void gc_compute(void);
 static void gc_update(void) {
+    uint32_t k[5] = { cc_hi | CYCLE_TYPE() << 24 | 1u << 31, cc_lo,
+                      (uint32_t)prim_rgba[0] << 24 | (uint32_t)prim_rgba[1] << 16 | (uint32_t)prim_rgba[2] << 8 | prim_rgba[3],
+                      (uint32_t)env_rgba[0] << 24 | (uint32_t)env_rgba[1] << 16 | (uint32_t)env_rgba[2] << 8 | env_rgba[3], prim_lod };
+    GcEnt* e = &gc_cache[((k[0] ^ k[1] * 3u ^ k[2] * 5u ^ k[3] * 7u ^ k[4]) * 2654435761u) >> 26];
+    if (memcmp(e->k, k, sizeof(k)) != 0) {
+        gc_compute();
+        memcpy(e->k, k, sizeof(k)); memcpy(e->base, gc_base, sizeof(gc_base)); memcpy(e->slope, gc_slope, sizeof(gc_slope)); e->lin = gc_lin;
+    } else {
+        memcpy(gc_base, e->base, sizeof(gc_base)); memcpy(gc_slope, e->slope, sizeof(gc_slope)); gc_lin = e->lin;
+    }
+    gc_ver = color_ver;
+}
+static void gc_compute(void) {
     static const float zero[4] = { 0, 0, 0, 0 }, p1[4] = { .25f, .6f, .9f, .4f }, p2[4] = { .8f, .1f, .5f, .95f };
     cc_vertex(zero, gc_base);
     for (int i = 0; i < 4; i++) {
@@ -420,9 +444,9 @@ static void gc_update(void) {
         for (int i = 0; i < 4; i++)
             if (fabsf(gc_base[i] + gc_slope[i] * p[i] - o[i]) > 1e-4f) gc_lin = 0;
     }
-    gc_ver = color_ver;
 }
 static uint32_t ge_color(const uint8_t sh[4]) {
+    PHASE(GPH_COLOR);
     if (gc_ver != color_ver) gc_update();
     float o[4];
     if (gc_lin) {
@@ -432,6 +456,7 @@ static uint32_t ge_color(const uint8_t sh[4]) {
         cc_vertex(f, o);
         st.color_full++;
     }
+    PHASE_END();
     return f2b(o[0]) | (uint32_t)f2b(o[1]) << 8 | (uint32_t)f2b(o[2]) << 16 | (uint32_t)f2b(o[3]) << 24;
 }
 static uint32_t blend_env_color(void) {
@@ -557,6 +582,7 @@ static int npow2(int v) { int p = 8; while (p < v && p < 512) p <<= 1; return p;
 typedef struct { const uint32_t* px; int w, h, wrap_s, wrap_t; float su, sv, ou, ov; int dec_w, dec_h; } TexUse;
 
 static uint32_t tex_hash(const Tile* t, int rows) {
+    PHASE(GPH_HASH);
     uint32_t stride = t->line * 8 * (t->siz == 3 ? 2 : 1), n = stride * (uint32_t)rows;
     if (n > 4096 || n == 0) n = 4096;
     uint32_t a = (t->tmem * 8) & 0xFFF, h = 2166136261u;
@@ -569,6 +595,7 @@ static uint32_t tex_hash(const Tile* t, int rows) {
         for (uint32_t i = 0; i < len; i += 8) h = (h ^ (tmem[(from + i) & 0xFFF] << 8 | tmem[(from + i + 1) & 0xFFF])) * 16777619u;
         h ^= (om_h >> 14) & 3;
     }
+    PHASE_END();
     return h;
 }
 
@@ -702,6 +729,13 @@ static void blender(int* blend, int* alpha_test, int* alpha_ref) {
     else { p = (l >> 30) & 3; a = (l >> 26) & 3; m = (l >> 22) & 3; b = (l >> 18) & 3; }
     *blend = (l & 0x4000) && p == 0 && m == 1 && b == 0 && a == 0;
     *alpha_test = 0; *alpha_ref = 0;
+    /* Coverage taken from alpha alone (ALPHA_CVG_SEL without CVG_X_ALPHA or FORCE_BL): a pixel
+     * with alpha below one is partly covered, so the antialiasing blender mixes it with the
+     * screen (in * a + mem * mem_a): translucent, like Ring Shot's rings. */
+    if (!(l & 0x4000) && (l & 0x2000) && !(l & 0x1000) && p == 0 && a == 0 && m == 1 && b <= 1) {
+        *blend = 1; *alpha_test = 1; *alpha_ref = 0x1F;
+        return;
+    }
     if ((l & 3) == 1) { *alpha_test = 1; *alpha_ref = blend_rgba[3] ? blend_rgba[3] - 1 : 0; }
     else if (!*blend && (l & 0x1000) && (l & 0x2000)) { *alpha_test = 1; *alpha_ref = 0x3F; }   /* texture edge */
     else if (*blend) { *alpha_test = 1; *alpha_ref = 0; }
@@ -855,15 +889,16 @@ static void clip_tri(V* a, V* b, V* c) {
     for (int i = 1; i + 1 < n; i++) push3(idx[0], idx[i], idx[i + 1]);
 }
 
+static void off_tri(void);
 static void tri(int i0, int i1, int i2) {
     if ((unsigned)i0 >= NV || (unsigned)i1 >= NV || (unsigned)i2 >= NV) { st.bad_cmd++; return; }
     V *a = &vb[i0], *b = &vb[i1], *c = &vb[i2];
-    if (!on_screen) { st.offscreen++; return; }
+    if (!on_screen) { off_tri(); st.offscreen++; return; }
     if (a->rej & b->rej & c->rej) { st.rejected++; return; }
     PHASE(GPH_TRI);
     if ((geom & (G_CULL_FRONT | G_CULL_BACK)) && !((a->rej | b->rej | c->rej) & 64)) {
-        float ax = a->cx / a->cw, ay = a->cy / a->cw, bx = b->cx / b->cw, by = b->cy / b->cw, cx = c->cx / c->cw, cy = c->cy / c->cw;
-        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        /* the projected area times aw * bw * cw (all w > 0 here): its sign without six divisions */
+        float area = a->cx * (b->cy * c->cw - b->cw * c->cy) - a->cy * (b->cx * c->cw - b->cw * c->cx) + a->cw * (b->cx * c->cy - b->cy * c->cx);
         if (((geom & G_CULL_BACK) && area <= 0) || ((geom & G_CULL_FRONT) && area >= 0)) { st.culled++; PHASE_END(); return; }
     }
     prepare_tris();
@@ -929,16 +964,419 @@ static void load_vertices(uint32_t addr, int n, int dest) {
     PHASE_END();
 }
 
+/* ---------- images the game draws into and then uses as textures ---------- */
+
+/* The N64 draws them into its RAM (the score digits and labels of the Bowser Stage, for example).
+ * Here the CPU draws their rectangles into shadow copies, never into the game's RAM (drawing must not
+ * change the game's state: ad hoc lockstep), and TMEM loads from the rows drawn read the shadow.
+ * Not emulated (the image is left to the game's RAM, as before): 3D drawing into an image, and copies
+ * of the screen (the picture is on the GE, not in the game's RAM). A shadow is dropped when the game's
+ * RAM under it changes after it was drawn (the memory was given to something else). */
+typedef struct {
+    uint32_t addr, width, bpp, rows, mem;   /* bpp: bytes per pixel, 2 or 4; mem: bytes taken from the texture block */
+    uint8_t* px;                       /* the image's bytes, laid out as in g_rdram (addr is 8-aligned) */
+    uint8_t* drawn;                    /* per row: drawn here */
+    uint32_t lo, hi;                   /* game addresses of the drawn rows, [lo, hi); empty when lo >= hi */
+    uint32_t sig, checked;             /* hash of the game's RAM under [lo, hi), task it was checked in */
+    uint8_t sig_ok, skip, used;        /* skip: drawn in ways not emulated here */
+} Off;
+#define OFF_N 32
+static Off offs[OFF_N];
+static int n_off;
+static uint32_t off_mem_used, off_task;
+static Off* off_img;                   /* the colour image when it is one of these, else NULL */
+static uint32_t off_lo = 0xFFFFFFFFu, off_hi;   /* covers every drawn range: quick test for TMEM loads */
+static uint32_t scr_lo[4], scr_hi[4], scr_w[4];  /* images shown on the TV (16-bit pixels) */
+static int n_scr, tmem_from_screen;    /* the last TMEM load read one of them */
+
+static int is_screen_addr(uint32_t a) {
+    for (int i = 0; i < n_scr; i++) if (a >= scr_lo[i] && a < scr_hi[i]) return 1;
+    return 0;
+}
+static void off_note_screen(uint32_t addr, uint32_t width, uint32_t bytes) {
+    for (int i = 0; i < n_scr; i++) if (scr_lo[i] == addr) return;
+    if (n_scr < 4) { scr_lo[n_scr] = addr; scr_w[n_scr] = width; scr_hi[n_scr++] = addr + bytes; }
+}
+
+/* The screen buffers in RAM are never written (the picture is the GE's). Effects that copy the
+ * picture the TV showed last (Ring Shot's rings, some images) read the backend's last frame
+ * instead, at the PSP pixel that shows each N64 pixel. Loads of the picture being drawn are left
+ * alone: "the screen under a rectangle" turns those into GE blending. */
+static const uint32_t* rb_px;           /* the last frame shown, RGBA8888; NULL: no readback for this load */
+static int rb_stride;
+static int rb_begin(uint32_t src) {
+    rb_px = NULL;
+    if (!is_screen_addr(src & PMASK) || (on_screen && timg.addr == cimg.addr) || timg.siz != 2) return 0;
+    rb_px = gb_shown(&rb_stride);
+    return rb_px != NULL;
+}
+static uint32_t rb_pixel(uint32_t pa) {          /* RGBA5551 of the 16-bit pixel at pa */
+    pa &= PMASK & ~1u;
+    for (int i = 0; i < n_scr; i++) {
+        if (pa < scr_lo[i] || pa >= scr_hi[i] || !scr_w[i]) continue;
+        uint32_t n = (pa - scr_lo[i]) >> 1, x = n % scr_w[i], y = n / scr_w[i];
+        int px = (int)map_x((float)x + 0.5f), py = (int)map_y((float)y + 0.5f);
+        px = px < 0 ? 0 : px >= GB_W ? GB_W - 1 : px;
+        py = py < 0 ? 0 : py >= GB_H ? GB_H - 1 : py;
+        uint32_t c = rb_px[py * rb_stride + px];
+        st.rb_px++;
+        return ((c >> 3) & 31) << 11 | ((c >> 11) & 31) << 6 | ((c >> 19) & 31) << 1 | 1;
+    }
+    return P16(pa);
+}
+
+static void off_drop(Off* o) {
+    if (o->px) {
+        memset(o->drawn, 0, o->rows);
+        memcpy(o->px, g_rdram + o->addr, o->rows * o->width * o->bpp);
+    }
+    o->lo = o->hi = 0; o->sig_ok = 0;
+}
+static void off_skip(Off* o, const char* why) {
+    if (o->skip) return;
+    o->skip = 1;
+    o->lo = o->hi = 0;
+    if (o->px) { pool_release(o->px, o->mem); off_mem_used -= o->mem; o->px = o->drawn = NULL; o->rows = 0; }
+    LOGI(LOG_GFX, "image 0x%06X (%u wide): %s, left to the game's RAM", (unsigned)o->addr, (unsigned)o->width, why);
+}
+
+/* The image the game draws into: found or noted (memory is taken at the first draw). */
+static Off* off_get(uint32_t addr, uint32_t width, uint32_t siz) {
+    if (siz < 2 || (addr & 7) || width == 0 || width > 1024) return NULL;
+    for (int i = 0; i < n_off; i++)
+        if (offs[i].addr == addr && offs[i].width == width && offs[i].bpp == (siz == 3 ? 4u : 2u)) return &offs[i];
+    if (n_off == OFF_N) { LOG_N(3, LV_WARN, LOG_GFX, "more than %d images drawn into: 0x%06X skipped", OFF_N, (unsigned)addr); return NULL; }
+    Off* o = &offs[n_off++];
+    memset(o, 0, sizeof(*o));
+    o->addr = addr; o->width = width; o->bpp = siz == 3 ? 4 : 2;
+    return o;
+}
+
+/* Memory (from the texture block) for rows 0 .. need - 1 of the image: as tall as the scissor when
+ * the game set one for it (the Bowser Stage's images), else as far down as it draws. */
+static int off_rows(Off* o, int need) {
+    if (o->skip) return 0;
+    if (o->px && (uint32_t)need <= o->rows) return 1;
+    uint32_t line = o->width * o->bpp;
+    uint32_t rows = o->addr != zimg && scis_x1 <= (int)o->width && scis_y1 > 0 ? (uint32_t)scis_y1 : (uint32_t)need;
+    if (rows < (uint32_t)need) rows = (uint32_t)need;
+    if (rows > 256) rows = 256;
+    if (o->addr + rows * line > RDRAM_SIZE) rows = (RDRAM_SIZE - o->addr) / line;
+    if (rows <= o->rows) return o->px != NULL;
+    uint32_t mem = rows * line + rows;
+    uint8_t* p = NULL;
+    if (!pool && pool_init() != 0) { off_skip(o, "no memory"); return 0; }
+    while (!(p = pool_alloc(mem)) && tex_evict_one()) {}
+    if (!p) { off_skip(o, "no memory left for it"); return 0; }
+    uint32_t old = o->px ? o->rows : 0;
+    if (o->px) {
+        memcpy(p, o->px, old * line);
+        memcpy(p + rows * line, o->drawn, old);
+        pool_release(o->px, o->mem); off_mem_used -= o->mem;
+    }
+    memcpy(p + old * line, g_rdram + o->addr + old * line, (rows - old) * line);
+    memset(p + rows * line + old, 0, rows - old);
+    o->px = p; o->drawn = p + rows * line; o->rows = rows; o->mem = mem;
+    off_mem_used += mem;
+    if (!old) LOGI(LOG_GFX, "image 0x%06X: %ux%u drawn by the CPU (%u KB for these images)", (unsigned)o->addr, (unsigned)o->width,
+                   (unsigned)rows, (unsigned)(off_mem_used >> 10));
+    return 1;
+}
+
+static void off_mark(Off* o, int y0, int y1) {
+    uint32_t line = o->width * o->bpp;
+    for (int y = y0; y < y1; y++) o->drawn[y] = 1;
+    uint32_t lo = o->addr + (uint32_t)y0 * line, hi = o->addr + (uint32_t)y1 * line;
+    if (o->lo >= o->hi) { o->lo = lo; o->hi = hi; }
+    else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; }
+    if (o->lo < off_lo) off_lo = o->lo;
+    if (o->hi > off_hi) off_hi = o->hi;
+    o->sig_ok = 0;
+}
+
+static uint32_t ram_sig(uint32_t lo, uint32_t hi) {
+    const uint32_t* w = (const uint32_t*)(g_rdram + (lo & ~3u));
+    uint32_t h = 2166136261u, n = ((hi + 3) & ~3u) - (lo & ~3u);
+    for (uint32_t i = 0; i < n / 4; i++) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
+/* The shadow holding the game address a (a drawn row of a valid image), or NULL. Once per task each
+ * image is checked against the game's RAM under it. */
+static Off* off_at(uint32_t a) {
+    for (int i = 0; i < n_off; i++) {
+        Off* o = &offs[i];
+        if (a < o->lo || a >= o->hi || o->skip) continue;
+        if (!o->drawn[(a - o->addr) / (o->width * o->bpp)]) continue;
+        if (o->checked != off_task) {
+            o->checked = off_task;
+            uint32_t h = ram_sig(o->lo, o->hi);
+            if (!o->sig_ok) { o->sig = h; o->sig_ok = 1; }
+            else if (h != o->sig) {
+                LOGI(LOG_GFX, "image 0x%06X: the game wrote its RAM there, the CPU's drawing is dropped", (unsigned)o->addr);
+                off_drop(o);
+                continue;
+            }
+        }
+        if (!o->used) { o->used = 1; LOGI(LOG_GFX, "image 0x%06X drawn by the CPU is used as a texture", (unsigned)o->addr); }
+        return o;
+    }
+    return NULL;
+}
+static inline int off_overlaps(uint32_t a, uint32_t n) { return a < off_hi && a + n > off_lo; }
+/* TMEM loads where off_overlaps(): the game's RAM or the shadow, word by word */
+static uint32_t T32(uint32_t pa) {
+    if (rb_px) return rb_pixel(pa) << 16 | rb_pixel(pa + 2);
+    Off* o = off_at(pa & PMASK);
+    if (o) pa &= PMASK;
+    if (!o) return P32(pa);
+    st.off_reads++;
+    return *(const uint32_t*)(o->px + ((pa - o->addr) & ~3u));
+}
+static uint32_t T16(uint32_t pa) {
+    if (rb_px) return rb_pixel(pa);
+    Off* o = off_at(pa & PMASK);
+    if (o) pa &= PMASK;
+    return o ? *(const uint16_t*)(o->px + (((pa - o->addr) ^ 2) & ~1u)) : P16(pa);
+}
+static uint32_t T8(uint32_t pa) {
+    if (rb_px) { uint32_t c = rb_pixel(pa); return pa & 1 ? c & 0xFF : c >> 8; }
+    Off* o = off_at(pa & PMASK);
+    if (o) pa &= PMASK;
+    return o ? o->px[(pa - o->addr) ^ 3] : P8(pa);
+}
+
+static void off_tri(void) { if (off_img && off_img->addr != zimg) off_skip(off_img, "the game draws 3D into it"); }
+
+/* A texel coordinate inside the tile: clamp, then mirror and mask, as the RDP does. */
+static uint32_t tile_coord(const Tile* t, int c, int s_axis) {
+    uint32_t cm = s_axis ? t->cms : t->cmt, mask = s_axis ? t->masks : t->maskt;
+    int size = s_axis ? (int)((t->lrs - t->uls) >> 2) + 1 : (int)((t->lrt - t->ult) >> 2) + 1;
+    if ((cm & 2) || !mask) { if (c > size - 1) c = size - 1; if (c < 0) c = 0; }
+    if (mask) { if ((cm & 1) && ((c >> mask) & 1)) c = ~c; c &= (1 << mask) - 1; }
+    return (uint32_t)c;
+}
+
+/* The colour combiner for one pixel (0..255 values), both cycles, as the RDP computes it. */
+/* t0b, t1b: what TEXEL0 and TEXEL1 read in the second cycle */
+static void cc_pixel_x(uint32_t t0, uint32_t t1, uint32_t t0b, uint32_t t1b, const uint8_t sh[4], int two, uint8_t out[4]) {
+    int T0[4] = { (int)(t0 & 255), (int)(t0 >> 8 & 255), (int)(t0 >> 16 & 255), (int)(t0 >> 24) };
+    int T1[4] = { (int)(t1 & 255), (int)(t1 >> 8 & 255), (int)(t1 >> 16 & 255), (int)(t1 >> 24) };
+    int C[4] = { 0, 0, 0, 0 };
+    for (int cyc = 0; cyc < (two ? 2 : 1); cyc++) {
+        if (cyc == 1) {
+            for (int i = 0; i < 4; i++) { T0[i] = (int)(t0b >> (8 * i) & 255); T1[i] = (int)(t1b >> (8 * i) & 255); }
+        }
+        uint32_t a, b, c, d, aa, ab, ac, ad;
+        if (cyc == 0) {
+            a = (cc_hi >> 20) & 0xF; c = (cc_hi >> 15) & 0x1F; b = (cc_lo >> 28) & 0xF; d = (cc_lo >> 15) & 7;
+            aa = (cc_hi >> 12) & 7; ac = (cc_hi >> 9) & 7; ab = (cc_lo >> 12) & 7; ad = (cc_lo >> 9) & 7;
+        } else {
+            a = (cc_hi >> 5) & 0xF; c = cc_hi & 0x1F; b = (cc_lo >> 24) & 0xF; d = (cc_lo >> 6) & 7;
+            aa = (cc_lo >> 21) & 7; ac = (cc_lo >> 18) & 7; ab = (cc_lo >> 3) & 7; ad = cc_lo & 7;
+        }
+        int R[4];
+        for (int i = 0; i < 4; i++) {
+            int al = i == 3;
+            uint32_t sa = al ? aa : a, sb = al ? ab : b, sc = al ? ac : c, sd = al ? ad : d;
+            int va, vb, vc, vd;
+            /* A, B and D: combined, texel 0, texel 1, prim, shade, env, then one / zero */
+            #define SRC(code, one) ((code) == 0 ? C[i] : (code) == 1 ? T0[i] : (code) == 2 ? T1[i] : (code) == 3 ? prim_rgba[i] : \
+                                    (code) == 4 ? sh[i] : (code) == 5 ? env_rgba[i] : (code) == 6 ? (one) : 0)
+            va = al ? SRC(sa, 255) : sa == 7 ? 128 : SRC(sa, 255);      /* colour A 7: noise */
+            vb = al ? SRC(sb, 255) : SRC(sb, 0);                        /* colour B 6, 7: key centre, K4 */
+            vd = SRC(sd, 255);
+            if (!al && sc >= 7) {
+                switch (sc) {
+                case 7: vc = C[3]; break;
+                case 8: vc = T0[3]; break;
+                case 9: vc = T1[3]; break;
+                case 10: vc = prim_rgba[3]; break;
+                case 11: vc = sh[3]; break;
+                case 12: vc = env_rgba[3]; break;
+                case 14: vc = prim_lod; break;
+                default: vc = 0; break;
+                }
+            } else if (al) {
+                vc = sc == 0 ? 0 : sc == 6 ? prim_lod : sc == 7 ? 0 : SRC(sc, 0);
+            } else {
+                vc = SRC(sc, 0);                                        /* colour C 6: key scale */
+            }
+            #undef SRC
+            int p = (va - vb) * vc;                                     /* C is a fraction of 255 */
+            int v = (p >= 0 ? (p + 127) / 255 : -((127 - p) / 255)) + vd;
+            R[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+        }
+        memcpy(C, R, sizeof(C));
+    }
+    for (int i = 0; i < 4; i++) out[i] = (uint8_t)C[i];
+}
+static void cc_pixel(uint32_t t0, uint32_t t1, const uint8_t sh[4], int two, uint8_t out[4]) {
+    cc_pixel_x(t0, t1, t0, t1, sh, two, out);
+}
+
+static inline uint32_t to5551(uint32_t c, uint32_t abit) {
+    return ((c & 0xF8) << 8) | ((c >> 5) & 0x7C0) | ((c >> 18) & 0x3E) | abit;
+}
+
+/* A rectangle into the image (fill, copy, or one or two cycles with the combiner and blender). */
+static void off_rect(Off* o, float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
+    if (o->skip) { st.offscreen++; return; }
+    /* The depth buffer's memory doubles as a scratch image for small pictures (the Bowser Stage's
+     * glows): those are drawn, its clears are not (the GE keeps the real depth). */
+    int scratch = o->addr == zimg;
+    if (scratch && (x1 - x0) * (y1 - y0) > 128.0f * 128.0f) return;
+    if (textured && tmem_from_screen) {
+        if (!scratch) off_skip(o, "the game copies the screen into it");
+        st.offscreen++;
+        return;
+    }
+    int xs = (int)ceilf(x0), xe = (int)ceilf(x1), ys = (int)ceilf(y0), ye = (int)ceilf(y1);
+    if (xs < scis_x0) xs = scis_x0;
+    if (ys < scis_y0) ys = scis_y0;
+    if (xe > scis_x1) xe = scis_x1;
+    if (ye > scis_y1) ye = scis_y1;
+    if (xs < 0) xs = 0;
+    if (ys < 0) ys = 0;
+    if (xe > (int)o->width) xe = (int)o->width;
+    if (xs >= xe || ys >= ye) return;
+    if (!off_rows(o, ye)) { st.offscreen++; return; }
+    if (ye > (int)o->rows) ye = (int)o->rows;
+    if (ys >= ye) return;
+    PHASE(GPH_OFF);
+    int cyc = CYCLE_TYPE();
+    const Tile* t = &tiles[tile & 7];
+    const Tile* t1 = &tiles[(tile + 1) & 7];
+    int blend = 0, atest = 0, aref = 0;
+    if (cyc < CYC_COPY) blender(&blend, &atest, &aref);
+    else if (cyc == CYC_COPY) { atest = (om_l & 3) != 0; aref = 0; }
+    static const uint8_t white[4] = { 255, 255, 255, 255 };
+    float us = (float)t->uls * 0.25f, vs = (float)t->ult * 0.25f;
+    for (int y = ys; y < ye; y++) {
+        uint8_t* row = o->px + (uint32_t)y * o->width * o->bpp;
+        for (int x = xs; x < xe; x++) {
+            uint32_t off = (uint32_t)x * o->bpp, c, abit = 1;
+            if (cyc == CYC_FILL) {
+                if (o->bpp == 2) *(uint16_t*)(row + (off ^ 2)) = (uint16_t)((x & 1) ? fill_color : fill_color >> 16);
+                else *(uint32_t*)(row + off) = fill_color;
+                continue;
+            }
+            uint32_t tx0 = 0, tx1 = 0;
+            if (textured) {
+                float fx = (float)x - x0, fy = (float)y - y0;
+                float u = s0 + (flip ? fy : fx) * dsdx - us, v = t0 + (flip ? fx : fy) * dtdy - vs;
+                int iu = (int)floorf(u), iv = (int)floorf(v);
+                tx0 = texel(t, tile_coord(t, iu, 1), tile_coord(t, iv, 0));
+                if (cyc != CYC_COPY) tx1 = texel(t1, tile_coord(t1, iu, 1), tile_coord(t1, iv, 0));
+            }
+            if (cyc == CYC_COPY) {
+                c = tx0;
+                if (atest && !(c >> 24)) continue;
+                abit = (c >> 24) ? 1 : 0;
+            } else {
+                uint8_t px[4];
+                cc_pixel(tx0, tx1, white, cyc == CYC_2, px);
+                if (atest && px[3] <= aref) continue;
+                if (blend) {
+                    uint32_t d = o->bpp == 2 ? c5551(*(uint16_t*)(row + (off ^ 2))) : 0;
+                    if (o->bpp == 4) { uint32_t w = *(uint32_t*)(row + off); d = rgba(w >> 24, (w >> 16) & 255, (w >> 8) & 255, w & 255); }
+                    uint32_t a = px[3];
+                    for (int i = 0; i < 3; i++) px[i] = (uint8_t)((px[i] * a + ((d >> (8 * i)) & 255) * (255 - a) + 127) / 255);
+                }
+                c = rgba(px[0], px[1], px[2], 255);
+            }
+            if (o->bpp == 2) *(uint16_t*)(row + (off ^ 2)) = (uint16_t)to5551(c, abit);
+            else *(uint32_t*)(row + off) = (c & 255) << 24 | ((c >> 8) & 255) << 16 | ((c >> 16) & 255) << 8 | (c >> 24);
+        }
+    }
+    off_mark(o, ys, ye);
+    st.off_rects++;
+    st.off_px += (uint32_t)((xe - xs) * (ye - ys));
+    PHASE_END();
+}
+
+/* ---------- the screen under a rectangle ---------- */
+
+/* Glows and sparkles copy the screen they are about to cover into TMEM (the RDP cannot read the
+ * screen while it combines) and mix it in the second cycle, where TEXEL0 reads tile + 1. Our
+ * screen is not in RAM: such a rectangle is drawn with the GE's blending, which reads the screen
+ * itself, and the combiner's first cycle as the source. */
+static struct { int valid, x0, y0; uint32_t lo, hi, line; } under;
+
+static void under_load(uint32_t lo, uint32_t hi, const Tile* t, uint32_t x0, uint32_t y0) {
+    if (under.valid && lo < under.hi && hi > under.lo) under.valid = 0;
+    if (t && on_screen && timg.addr == cimg.addr && timg.width == cimg.width && timg.siz == cimg.siz) {
+        under.valid = 1; under.lo = lo; under.hi = hi; under.line = t->line; under.x0 = (int)x0; under.y0 = (int)y0;
+    }
+}
+
+/* Tile + 1 holds the screen right under the rectangle, texel for pixel. */
+static int under_aligned(int tile, float x0, float y0, float s0, float t0, float dsdx, float dtdy, int flip) {
+    const Tile* t = &tiles[tile & 7], *u = &tiles[(tile + 1) & 7];
+    if (!under.valid || flip || fabsf(dsdx - 1) > 0.01f || fabsf(dtdy - 1) > 0.01f) return 0;
+    if (u->tmem * 8 != under.lo || u->line != under.line) return 0;
+    if (t->tmem * 8 >= under.lo && t->tmem * 8 < under.hi) return 0;
+    float sx = (float)under.x0 + s0 - (float)u->uls * 0.25f, sy = (float)under.y0 + t0 - (float)u->ult * 0.25f;
+    return fabsf(sx - x0) < 1.01f && fabsf(sy - y0) < 1.01f;
+}
+
+/* Which GE blending gives the combiner's result from its first cycle (the source) and the screen,
+ * tried on a few colours; 0 when none does. */
+static int under_mode(void) {
+    static const uint32_t probe[5] = { 0xFFC87828u, 0x800A3CE6u, 0xFF000000u, 0x00FFFFFFu, 0xC0408040u };
+    static const uint32_t dst[3] = { 0, 0xFF808080u, 0xFFFFFFFFu };
+    static const uint8_t white[4] = { 255, 255, 255, 255 };
+    int ok_alpha = 1, ok_screen = 1, ok_add = 1, ok_mul = 1;
+    for (int p = 0; p < 5; p++) {
+        uint8_t src[4], chk[4];
+        cc_pixel_x(probe[p], 0, 0, 0, white, 0, src);
+        cc_pixel_x(probe[p], 0xFFFFFFFFu, 0, 0, white, 0, chk);
+        if (memcmp(src, chk, 4) != 0) return 0;            /* the first cycle reads the screen too */
+        for (int k = 0; k < 3; k++) {
+            uint8_t o[4];
+            cc_pixel_x(probe[p], dst[k], dst[k], probe[p], white, 1, o);
+            int D = (int)(dst[k] & 255), A = src[3];
+            for (int i = 0; i < 3; i++) {
+                int S = src[i], O = o[i];
+                int ps = S + D * (255 - S) / 255, pa = S + D > 255 ? 255 : S + D, pl = (S * A + D * (255 - A)) / 255, pm = S * D / 255;
+                if (abs(O - ps) > 3) ok_screen = 0;
+                if (abs(O - pa) > 3) ok_add = 0;
+                if (abs(O - pl) > 3) ok_alpha = 0;
+                if (abs(O - pm) > 3) ok_mul = 0;
+            }
+        }
+    }
+    return ok_screen ? GB_BLEND_SCREEN : ok_add ? GB_BLEND_ADD : ok_alpha ? GB_BLEND_ALPHA : ok_mul ? GB_BLEND_MUL : 0;
+}
+
 /* ---------- rectangles (2D, screen space) ---------- */
 
 static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
-    if (!on_screen) { st.offscreen++; return; }
+    if (!on_screen) {
+        if (off_img) off_rect(off_img, x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
+        else st.offscreen++;
+        return;
+    }
     flush_batch();
     PHASE(GPH_RECT);
     rect_tile = tile;
+    int cyc = CYCLE_TYPE(), ub = 0;
+    uint32_t keep_hi = cc_hi, keep_lo = cc_lo;
+    if (textured && cyc == CYC_2 && under_aligned(tile, x0, y0, s0, t0, dsdx, dtdy, flip)) {
+        ub = under_mode();
+        if (ub) {          /* the second cycle becomes COMBINED: what is left is the source */
+            cc_hi = (cc_hi & ~0x1FFu) | 15u << 5 | 31u;
+            cc_lo = (cc_lo & ~(0xFu << 24 | 7u << 21 | 7u << 18 | 7u << 6 | 7u << 3 | 7u)) | 15u << 24 | 7u << 21 | 7u << 18 | 7u << 3;
+            color_ver++;
+            st.under++;
+        } else {
+            st.under_missed++;
+            LOG_N(10, LV_INFO, LOG_GFX, "combiner %06X:%08X mixes the screen under a rectangle in a way not drawn yet", (unsigned)keep_hi, (unsigned)keep_lo);
+        }
+    }
     GbState s; make_state(&s, 1);
+    if (ub) s.blend = ub;
     uint32_t col;
-    int cyc = CYCLE_TYPE();
     if (cyc == CYC_FILL) {
         uint32_t c = cimg.siz == 3 ? fill_color : fill_color >> 16;
         col = cimg.siz == 3 ? rgba(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, 255) : (c5551(c) | 0xFF000000u);
@@ -970,7 +1408,10 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
     if (textured) {
         /* The TV shows only part of each line (x n64_x0 .. + n64_w): pictures outside it stay hidden. */
         float l = map_x(n64_x0), r = map_x(n64_x0 + n64_w), sx = v[1].x - v[0].x;
-        if (v[1].x <= l || v[0].x >= r || sx <= 0) { st.rects++; PHASE_END(); return; }
+        if (v[1].x <= l || v[0].x >= r || sx <= 0) {
+            if (ub) { cc_hi = keep_hi; cc_lo = keep_lo; color_ver++; state_dirty = 1; }
+            st.rects++; PHASE_END(); return;
+        }
         float* a0 = flip ? &v[0].v : &v[0].u;
         float* a1 = flip ? &v[1].v : &v[1].u;
         float da = (*a1 - *a0) / sx;
@@ -983,6 +1424,7 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
     }
     gb_rect(v, flip);
     st.rects++;
+    if (ub) { cc_hi = keep_hi; cc_lo = keep_lo; color_ver++; state_dirty = 1; }
     PHASE_END();
 }
 
@@ -996,15 +1438,28 @@ static void load_block(uint32_t w0, uint32_t w1) {
     uint32_t texels = lrs - uls + 1, bytes = (texels << timg.siz) >> 1;
     if (bytes > 4096) bytes = 4096;
     uint32_t src = timg.addr + (((ult * timg.width + uls) << timg.siz) >> 1), dst = t->tmem * 8;
-    uint32_t words = (bytes + 7) / 8;
-    for (uint32_t i = 0; i < words; i++) {
-        uint32_t sw = dxt && (((i * dxt) >> 11) & 1) ? 4 : 0;
-        uint32_t hi = P32(src + i * 8), lo = P32(src + i * 8 + 4);
-        uint32_t d = (dst + i * 8) & 0xFFF;
-        uint32_t a = sw ? lo : hi, b = sw ? hi : lo;
-        uint32_t* tw = (uint32_t*)(void*)&tmem[d];     /* d is a multiple of 8: big-endian bytes, one store each */
-        tw[0] = __builtin_bswap32(a); tw[1] = __builtin_bswap32(b);
+    uint32_t words = (bytes + 7) / 8, acc = 0;     /* acc = i * dxt: odd lines (bit 11) have their words swapped */
+    under_load(dst, dst + words * 8, NULL, 0, 0);
+    int rb = rb_begin(src);
+    tmem_from_screen = is_screen_addr(src & PMASK) && !rb;
+    /* d is a multiple of 8: the big-endian bytes go in with one store per word */
+    if (!rb && !(src & 3) && src + words * 8 <= RDRAM_SIZE && !off_overlaps(src, words * 8)) {
+        const uint32_t* sp = (const uint32_t*)(void*)(g_rdram + src);
+        for (uint32_t i = 0; i < words; i++, acc += dxt, sp += 2) {
+            uint32_t* tw = (uint32_t*)(void*)&tmem[(dst + i * 8) & 0xFFF];
+            uint32_t hi = sp[0], lo = sp[1];
+            if ((acc >> 11) & 1) { tw[0] = __builtin_bswap32(lo); tw[1] = __builtin_bswap32(hi); }
+            else { tw[0] = __builtin_bswap32(hi); tw[1] = __builtin_bswap32(lo); }
+        }
+    } else {
+        for (uint32_t i = 0; i < words; i++, acc += dxt) {
+            uint32_t* tw = (uint32_t*)(void*)&tmem[(dst + i * 8) & 0xFFF];
+            uint32_t hi = T32(src + i * 8), lo = T32(src + i * 8 + 4);
+            if ((acc >> 11) & 1) { tw[0] = __builtin_bswap32(lo); tw[1] = __builtin_bswap32(hi); }
+            else { tw[0] = __builtin_bswap32(hi); tw[1] = __builtin_bswap32(lo); }
+        }
     }
+    rb_px = NULL;
     tmem_gen++;
     PHASE_END();
 }
@@ -1018,11 +1473,23 @@ static void load_tile(uint32_t w0, uint32_t w1) {
     if (x1 < x0 || y1 < y0) { PHASE_END(); return; }
     uint32_t siz = timg.siz, stride = t->line * 8 * (siz == 3 ? 2 : 1);
     uint32_t rowbytes = ((x1 - x0 + 1) << siz) >> 1;
+    if (rowbytes > 4096) rowbytes = 4096;
+    uint32_t first = timg.addr + (((y0 * timg.width + x0) << siz) >> 1), last = timg.addr + (((y1 * timg.width + x0) << siz) >> 1) + rowbytes;
+    int rb = rb_begin(first);
+    int shadow = rb || off_overlaps(first, last - first);
+    tmem_from_screen = is_screen_addr(first & PMASK) && !rb;
+    under_load(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, t, x0, y0);
     for (uint32_t y = y0; y <= y1 && (y - y0) < 1024; y++) {
         uint32_t src = timg.addr + (((y * timg.width + x0) << siz) >> 1);
         uint32_t dst = t->tmem * 8 + (y - y0) * stride, sw = ((y - y0) & 1) ? 4 : 0;
-        for (uint32_t i = 0; i < rowbytes && i < 4096; i++) tmem[((dst + i) ^ sw) & 0xFFF] = (uint8_t)P8(src + i);
+        if (!shadow && src + rowbytes <= RDRAM_SIZE) {
+            const uint8_t* sp = g_rdram;
+            for (uint32_t i = 0; i < rowbytes; i++) tmem[((dst + i) ^ sw) & 0xFFF] = sp[(src + i) ^ 3];
+        } else {
+            for (uint32_t i = 0; i < rowbytes; i++) tmem[((dst + i) ^ sw) & 0xFFF] = (uint8_t)T8(src + i);
+        }
     }
+    rb_px = NULL;
     tmem_gen++;
     PHASE_END();
 }
@@ -1032,10 +1499,13 @@ static void load_tlut(uint32_t w0, uint32_t w1) {
     uint32_t uls = (w0 >> 14) & 0x3FF, lrs = (w1 >> 14) & 0x3FF;
     if (lrs < uls) return;
     uint32_t n = lrs - uls + 1, src = timg.addr + uls * 2, dst = t->tmem * 8;
+    int shadow = rb_begin(src) || off_overlaps(src, n * 2);
+    under_load(dst, dst + n * 8, NULL, 0, 0);
     for (uint32_t i = 0; i < n && i < 256; i++) {
-        uint32_t c = P16(src + 2 * i);
+        uint32_t c = shadow ? T16(src + 2 * i) : P16(src + 2 * i);
         tmem[(dst + i * 8) & 0xFFF] = c >> 8; tmem[(dst + i * 8 + 1) & 0xFFF] = c & 0xFF;
     }
+    rb_px = NULL;
     tmem_gen++;
 }
 
@@ -1070,6 +1540,8 @@ static void set_cimg(uint32_t w0, uint32_t w1) {
     int shown = vi_is_screen(cimg.addr, cimg.width * 2 * 8);   /* the TV's picture starts a few lines in */
     uint32_t vi_w = g_vi_mode ? rd32(g_vi_mode + 0x08) : 0;            /* the video mode's line width */
     on_screen = cimg.addr != zimg && cimg.siz >= 2 && (shown == 1 || cimg.width == vi_w || (shown < 0 && cimg.width >= 300));
+    if (on_screen && cimg.siz == 2) off_note_screen(cimg.addr, cimg.width, cimg.width * 2 * (uint32_t)(n64_h < 240 ? n64_h : 240));
+    off_img = on_screen ? NULL : off_get(cimg.addr, cimg.width, cimg.siz);
     /* Each image the game draws into, once (the screen's two or three buffers, the depth buffer
      * cleared as a colour image, and the small images it later reads as textures). */
     static uint32_t seen[32]; static int nseen;
@@ -1079,7 +1551,7 @@ static void set_cimg(uint32_t w0, uint32_t w1) {
     if (k == nseen && nseen < 32) {
         seen[nseen++] = key;
         LOGI(LOG_GFX, "draws into 0x%06X, %u wide, format %u/%u: %s", (unsigned)cimg.addr, (unsigned)cimg.width,
-             (unsigned)cimg.fmt, (unsigned)cimg.siz, cimg.addr == zimg ? "the depth buffer (cleared)" : on_screen ? "the screen" : "an image the game reuses: skipped for now");
+             (unsigned)cimg.fmt, (unsigned)cimg.siz, cimg.addr == zimg ? "the depth buffer (cleared)" : on_screen ? "the screen" : off_img ? "an image the game uses as a texture" : "not drawn");
     }
     if (on_screen && (uint32_t)cimg.width != cimg_w_seen) { aspect_update(); update_proj(); mp_dirty = 1; send_viewport(); set_scissor(); }
 }
@@ -1327,6 +1799,7 @@ void gfx_run_task(uint32_t task) {
     }
     reset_rsp();
     task_vi = g_vi_count;
+    off_task++;
     bad_addr = 0;
     uint32_t tris0 = st.tris, rects0 = st.rects;
     run_dl(dl);
@@ -1354,9 +1827,15 @@ void gfx_report(void) {
          (unsigned)st.tasks, (unsigned)st.frames, (unsigned)st.menu_frames, (unsigned)(st.us / st.tasks / 1000), (unsigned)(st.us / st.tasks / 100 % 10),
          (unsigned)st.cmds, (unsigned)st.vtx, (unsigned)st.tris, (unsigned)st.culled, (unsigned)st.rejected, (unsigned)st.clipped,
          (unsigned)st.rects, (unsigned)st.batches);
-    LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB, %u evicted so far); skipped %u draws into reused images; vertices per frame peak %u of %d (full %u times); bad commands %u; vertex colours through the full combiner %u",
+    LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB, %u evicted so far); vertices per frame peak %u of %d (full %u times); bad commands %u; vertex colours through the full combiner %u",
          (unsigned)st.tex_decoded, (unsigned)st.tex_hits, (unsigned)(tex_total >> 10), (unsigned)(st.tex_bytes_peak >> 10), (unsigned)tex_evictions,
-         (unsigned)st.offscreen, (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd, (unsigned)st.color_full);
+         (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd, (unsigned)st.color_full);
+    if (st.under || st.under_missed)
+        LOGI(LOG_PERF, "GFX effects that mix the screen under them: %u drawn with GE blending, %u not drawn yet", (unsigned)st.under, (unsigned)st.under_missed);
+    if (st.rb_px) LOGI(LOG_PERF, "GFX pixels the game copied from the last frame shown: %u", (unsigned)st.rb_px);
+    if (st.off_rects || st.offscreen || st.off_reads)
+        LOGI(LOG_PERF, "GFX images the game uses as textures: %u rectangles drawn by the CPU (%u pixels), %u TMEM words read back; %u draws not emulated (3D or copies of the screen)",
+             (unsigned)st.off_rects, (unsigned)st.off_px, (unsigned)st.off_reads, (unsigned)st.offscreen);
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
          (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),
@@ -1366,7 +1845,8 @@ void gfx_report(void) {
 #if MT_PROF
     {   /* the sampler's 1 ms samples while the renderer ran, by what it was doing */
         static const char* const name[GPH_N] = { "", "display list", "vertices", "matrices", "triangles", "rectangles",
-                                                 "state", "texture lookup", "texture decode", "TMEM loads", "GE calls", "end of frame (GE wait)" };
+                                                 "state", "texture lookup", "texture decode", "TMEM loads", "GE calls", "end of frame (GE wait)",
+                                                 "vertex colours", "texture hashing", "images drawn by the CPU" };
         uint32_t tot = 0;
         for (int i = 1; i < GPH_N; i++) tot += g_gfx_phase_samples[i];
         if (tot) {

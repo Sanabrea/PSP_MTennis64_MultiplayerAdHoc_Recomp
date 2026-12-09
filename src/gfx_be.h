@@ -17,6 +17,8 @@
 typedef struct { float u, v; uint32_t color; float x, y, z; } GbVertex;   /* color 0xAABBGGRR; GE vertex order */
 
 enum { GB_TFX_MODULATE, GB_TFX_DECAL, GB_TFX_BLEND, GB_TFX_REPLACE, GB_TFX_ADD };   /* = GU_TFX_* */
+/* SCREEN: src + dst * (1 - src); ADD: src + dst; MUL: src * dst */
+enum { GB_BLEND_NONE, GB_BLEND_ALPHA, GB_BLEND_SCREEN, GB_BLEND_ADD, GB_BLEND_MUL };
 
 typedef struct {
     const uint32_t* tex;          /* RGBA8888 (0xAABBGGRR), tw x th, powers of two up to 512; NULL: no texture */
@@ -27,7 +29,7 @@ typedef struct {
     int tfx, tex_alpha;           /* GB_TFX_*, use the texel alpha */
     uint32_t env;                 /* texture environment colour (GB_TFX_BLEND) */
     int alpha_test, alpha_ref;    /* draw only alpha > ref */
-    int blend;                    /* source alpha over destination */
+    int blend;                    /* GB_BLEND_*: source alpha over destination, or the destination mixed in */
     int depth_test, depth_write;  /* test: nearer or equal passes */
     int depth_bias;               /* decals: added to the depth before the test */
 } GbState;
@@ -47,6 +49,7 @@ void gb_rect(const GbVertex v[2], int flip);   /* 2D rectangle: corners x, y in 
 void gb_clear_depth(void);
 void gb_texture_ready(const void* p, int bytes);  /* the CPU wrote a texture: make it visible to the GPU */
 uint32_t gb_frame(void);                    /* frames presented so far */
+const uint32_t* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */
 
 /* Backend statistics for the log: time waiting for the GPU at the end of frames, display list
  * peak bytes and restarts, triangles dropped for lack of index space. */

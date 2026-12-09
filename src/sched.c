@@ -86,6 +86,9 @@ static void switch_to(Thr* n) {
     account();
     if (prev && prev->state == ST_RUNNING) set_state(prev, ST_RUNNABLE);
     cur = n;
+#if MT_PROF
+    g_prof_tid = n->id;
+#endif
     set_state(n, ST_RUNNING);
     n->runs++;
     g_perf.switches++;
@@ -142,7 +145,13 @@ static void advance_time(void) {
         if (!plat_unpaced()) {
             uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
             if (now < target) {
+#if MT_PROF
+                g_prof_sleeping = 1;
+#endif
                 plat_sleep_us((uint32_t)(target - now));
+#if MT_PROF
+                g_prof_sleeping = 0;
+#endif
                 uint64_t d = plat_time_us() - now;
                 g_perf.sleep_us += d;
                 slice_start += d;      /* pacing sleep is not the current thread's CPU time */

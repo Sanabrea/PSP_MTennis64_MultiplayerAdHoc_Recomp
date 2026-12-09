@@ -76,6 +76,11 @@ int  event_registered(int ev);
 int  sched_current_id(void);
 void sched_dump_threads(int level);
 
+/* prof.c (profiling builds: make psp-prof / host-prof) */
+void prof_start(void);
+void prof_write(void);                    /* exit path, with plat_io_lock held */
+extern volatile int g_prof_tid, g_prof_sleeping;
+
 /* trace.c (trace builds: make host-trace / psp-trace) */
 void trace_dump(int thread_id, int level);
 

@@ -80,14 +80,29 @@ static void to_wordswapped(uint8_t* b, uint32_t n) {
     else if (rom_order == 1) for (uint32_t i = 0; i < n / 4; i++) p[i] = (p[i] << 16) | (p[i] >> 16);
 }
 
+/* CRC1 entry: the ROM's CRC32, computed by tools/make_psar.py when the EBOOT was built. */
+static int psar_crc(const char* eboot, uint32_t* crc) {
+    uint32_t off, size;
+    uint8_t b[4];
+    if (!psar_find(eboot, "CRC1", &off, &size) || size != 4) return 0;
+    FILE* f = fopen(eboot, "rb");
+    if (!f) return 0;
+    int ok = fseek(f, off, SEEK_SET) == 0 && fread(b, 1, 4, f) == 4;
+    fclose(f);
+    *crc = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+    return ok;
+}
+
 int rom_load(const char* dir) {
     char file[512] = "";
-    uint32_t off = 0, size = 0;
+    uint32_t off = 0, size = 0, build_crc = 0;
+    int have_build_crc = 0;
     const char* eboot = plat_eboot_path();
     LOGI(LOG_ROM, "looking for the ROM (EBOOT %s, folder %s)", eboot ? eboot : "(unknown)", dir);
     if (eboot && psar_find(eboot, "ROM1", &off, &size)) {
         snprintf(file, sizeof(file), "%s", eboot);
         LOGI(LOG_ROM, "source: ROM inside EBOOT.PBP (offset 0x%X, %u bytes)", (unsigned)off, (unsigned)size);
+        have_build_crc = psar_crc(eboot, &build_crc);
     } else {
         if (eboot) LOGI(LOG_ROM, "no ROM inside %s, looking for a file", eboot);
         const char* env = getenv("MT_ROM");
@@ -110,6 +125,10 @@ int rom_load(const char* dir) {
     FILE* f = fopen(file, "rb");
     if (!f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
 
+    if (fseek(f, 0, SEEK_END) == 0 && (uint32_t)ftell(f) < off + size) {
+        LOGE(LOG_ROM, "%s is cut short (%u bytes, the ROM ends at %u): copy it again", file, (unsigned)ftell(f), (unsigned)(off + size));
+        fclose(f); return 0;
+    }
     uint8_t hdr[0x40];
     if (fseek(f, off, SEEK_SET) != 0 || fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
         LOGE(LOG_ROM, "cannot read the ROM header from %s", file); fclose(f); return 0;
@@ -154,12 +173,14 @@ int rom_load(const char* dir) {
         rom_f = plat_file_open(file);
         if (!rom_f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
         rom_f_off = off;
-        /* CRC over the whole ROM, read sequentially in 64 KB pieces into the (still empty) cache. */
+        /* CRC over the whole ROM, read sequentially in 64 KB pieces into the (still empty) cache.
+         * Skipped for a ROM inside the EBOOT: make_psar.py stored its CRC when the EBOOT was built
+         * (3 s and 16 MiB of Memory Stick reads less at every start). */
         static uint32_t table[256];
         for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; }
         uint32_t c = 0xFFFFFFFFu, piece = 0x10000;
         if (piece > n_slots * CBLK) piece = n_slots * CBLK;
-        for (uint32_t done = 0; done < size; done += piece) {
+        for (uint32_t done = 0; !have_build_crc && done < size; done += piece) {
             plat_io_lock();
             int got = plat_file_read_at(rom_f, off + done, cache, piece);
             plat_io_unlock();
@@ -168,8 +189,11 @@ int rom_load(const char* dir) {
             for (uint32_t i = 0; i < piece; i++) c = table[(c ^ cache[i ^ 3]) & 0xFF] ^ (c >> 8);
         }
         crc = c ^ 0xFFFFFFFFu;
-        LOGI(LOG_ROM, "ROM read from %s as needed, %u KB cache in %u KB blocks; checked in %u ms", file,
-             (unsigned)(n_slots * CBLK / 1024), (unsigned)(CBLK / 1024), (unsigned)((plat_time_us() - t) / 1000));
+        if (have_build_crc) crc = build_crc;
+        LOGI(LOG_ROM, "ROM read from %s as needed, %u KB cache in %u KB blocks; %s in %u ms", file,
+             (unsigned)(n_slots * CBLK / 1024), (unsigned)(CBLK / 1024),
+             have_build_crc ? "CRC taken from the EBOOT (computed when it was built)" : "checked",
+             (unsigned)((plat_time_us() - t) / 1000));
     }
     g_rom_size = size;
     LOGI(LOG_ROM, "CRC32 %08X", (unsigned)crc);

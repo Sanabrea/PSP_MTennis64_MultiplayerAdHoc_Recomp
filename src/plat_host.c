@@ -115,7 +115,11 @@ int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
 }
 void plat_file_close(plat_file* f) { fclose(f->f); free(f); }
 
-void plat_exit(int code) { rom_close(); exit(code); }
+void plat_exit(int code) { prof_write(); rom_close(); exit(code); }
+void plat_sampler_start(void (*fn)(void*)) {
+    pthread_t t;
+    pthread_create(&t, NULL, (void* (*)(void*))(void*)fn, NULL);
+}
 void plat_wait_exit(const char* msg) { fprintf(stderr, "FATAL: %s\n", msg); exit(1); }
 
 void rt_main(const char* dir);

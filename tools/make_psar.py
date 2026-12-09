@@ -3,10 +3,12 @@
 
   MTENPSAR | u32 count | count x { char tag[4]; u32 off; u32 size } | payloads (16-byte aligned)
   ROM1 = the ROM, any byte order (personal builds only: never distribute the result)
+  CRC1 = u32 CRC32 of the ROM in .z64 order, computed here so the PSP does not have to read
+         all 16 MiB from the Memory Stick at every start to check it
 
 usage: make_psar.py [--rom game.z64] -o data.psar
 """
-import argparse, struct
+import argparse, struct, zlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--rom')
@@ -14,7 +16,19 @@ ap.add_argument('-o', required=True)
 a = ap.parse_args()
 entries = []
 if a.rom:
-    entries.append((b'ROM1', open(a.rom, 'rb').read()))
+    rom = open(a.rom, 'rb').read()
+    entries.append((b'ROM1', rom))
+    w = rom[:4]
+    if w == b'\x37\x80\x40\x12':            # v64: bytes swapped in pairs
+        z = bytearray(rom); z[0::2], z[1::2] = rom[1::2], rom[0::2]
+    elif w == b'\x40\x12\x37\x80':          # n64: little-endian words
+        z = bytearray(len(rom))
+        for k in range(4): z[k::4] = rom[3 - k::4]
+    else:
+        z = rom
+    crc = zlib.crc32(bytes(z)) & 0xFFFFFFFF
+    entries.append((b'CRC1', struct.pack('<I', crc)))
+    print('ROM CRC32 %08X' % crc)
 hdr_len = 8 + 4 + 12 * len(entries)
 off = (hdr_len + 15) & ~15
 table = b''

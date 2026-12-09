@@ -51,6 +51,7 @@ static int start_thread(const char* name, void (*fn)(void*), void* arg, int stac
     return 0;
 }
 int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_kb) { return start_thread(name, fn, arg, stack_kb, GAME_PRIO); }
+void plat_sampler_start(void (*fn)(void*)) { start_thread("mt_prof", fn, NULL, 16, 0x12); }
 
 /* ---- background writer ---- */
 static SceUID writer_sema = -1;
@@ -108,6 +109,7 @@ static void safe_exit(const char* perf_why, const char* log_why) {
     if (log_why) log_close(log_why);
     if (locked) {
         eeprom_flush_locked();
+        prof_write();
         log_drain_locked();
         rom_close();
     }

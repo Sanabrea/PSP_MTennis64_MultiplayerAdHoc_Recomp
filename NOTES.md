@@ -61,7 +61,8 @@ Determinism matters for lockstep: the game must advance only on emulated events 
 | `overlays.c` | vram -> function table, the game's segment-loader hooks (port of upstream `mt_game.cpp`) |
 | `tlb.c` | software TLB (port of upstream `mt_tlb.cpp`) |
 | `game.c` | boot (IPL3 copy, boot variables, LZ unpack of main), entry point, small hooks |
-| `rom.c` | ROM from DATA.PSAR entry ROM1 (personal EBOOT) or a .z64/.n64/.v64 file next to the EBOOT; checks game code and CRC32 |
+| `rom.c` | ROM from DATA.PSAR entry ROM1 (personal EBOOT) or a .z64/.n64/.v64 file next to the EBOOT; checks game code and CRC32 (for ROM1, the CRC1 entry computed by `tools/make_psar.py` at build time) |
+| `prof.c` | profiling builds only (`make psp-prof`): game-function time, `prof.txt` at exit |
 | `log.c`, `perf.c`, `trace.c` | `log.txt` (format in `docs/LOG.md`), timing report every 5 emulated seconds, call tracing for trace builds |
 | `plat_psp.c`, `plat_host.c` | PSP and desktop layers |
 
@@ -75,10 +76,28 @@ Findings:
 - **ROM from the Memory Stick needs a cache:** the audio thread reads 1 KB samples ~150 times a second. Without a cache (fourth PSP test) that was 400 Memory Stick reads a second, 7 ms each, 100+ ms per frame, and quitting from HOME in the middle left the Memory Stick unreadable until a restart. Now: a 2 MiB cache of 16 KiB blocks (99.3% hits; the 3-minute footprint is 3 MB, audio 984 KB), direct sceIo reads, one I/O lock for ROM/log/save, and an exit that waits for the I/O in progress. The log is written at most once a second.
 - Mac test build (Apple M-series, unoptimised `-O1`): about 0.1-0.3 ms of CPU per game frame in the first 30 seconds (logos, title). The PSP number is the open question.
 
+## Speed (2026-12-09)
+
+First PSP-3000 numbers (log of the fifth test, before this pass): menus 10–14 ms of CPU per game frame, the title-demo match 32–38 ms against a 33.3 ms budget (game logic thread T4 alone 24–29 ms).
+
+**N64 registers as 32-bit locals** (`tools/regs_local.py`, run by the Makefile on every generated file into `build/xform/`; `XFORM=0` builds N64Recomp's output unchanged for comparisons). N64Recomp keeps every register as a 64-bit field of `recomp_context`, so on the 32-bit Allegrex each access was two loads or stores and nothing stayed in a CPU register. Now:
+
+- registers are function-local variables, 32-bit except in the 11 functions that use 64-bit instructions (`ld/sd/dsll/dmult/...`), which keep `uint64_t` locals (`include/mode64_begin.h`);
+- `ctx` keeps 32-bit registers (the o32 ABI never keeps a 64-bit value in a register across a call);
+- a data-flow analysis per function (gotos, if blocks, jump tables) decides which locals to store to `ctx` before each call and return (those written since the last sync) and which to load after a call (those read later): about 5 stores and 4 loads per call instead of all of them;
+- `div/divu` as 32-bit division with the N64's results for a zero divisor (`MT_DIV32`; GCC's zero-divisor trap is off for game code);
+- the RAM base (`rdram - 0x80000000`) computed once per function.
+
+Check: 3 emulated minutes with scripted input (`MT_PRESS`) give the same RDRAM hash every 5 seconds as the old build (37 hashes), and so does a start from the ROM-inside EBOOT with the ROM streamed. PSP code 9.15 → 8.47 MB.
+
+**Profiling build** (`make psp-prof`, XMB title "Mario Tennis (profiling)"): game code compiled with `-finstrument-functions` keeps a shadow call stack per game thread; a thread above the game samples it every millisecond. `prof.txt` at exit; `tools/prof_report.py prof.txt build/psp-prof/mt.elf` gives self and inclusive time per game function (runtime and libgcc time counts for the game function that called it).
+
+**ROM-inside EBOOT starts 3 s faster:** the CRC32 is computed by `tools/make_psar.py` and stored as DATA.PSAR entry CRC1, so the PSP no longer reads all 16 MiB at every start (also 16 MiB less Memory Stick traffic). A cut-short EBOOT is caught by its size.
+
 ## Next steps
 
-1. **Measure on a real PSP-3000** with `builds/*/MarioTennis/EBOOT.PBP`: let it run a minute or two (the title demo plays a match), then read the PERF lines in `log.txt`. The number to look at is "CPU per game frame" against the 33.3 ms budget.
-2. Speed work depending on that number: 32-bit registers where no 64-bit instruction is used (-26% code), 32-bit division instead of `__divdi3`, the hot double-precision spots.
+1. **Measure the speed pass on the PSP** (PERF lines, "CPU per game frame" in a match) and read `prof.txt` from the profiling build.
+2. More speed where the profile points: double-precision spots, float→int conversions, the TLB slow path (up to ~150k/s in matches), FPU registers as locals.
 3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

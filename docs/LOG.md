@@ -78,6 +78,10 @@ Lines go to a 256 KB RAM ring. A background thread with a higher priority than t
 
 Only one Memory Stick operation runs at a time: ROM reads, log writes and save writes share one lock. Every way out (HOME → exit, a fatal error) first waits for the operation in progress to finish and keeps the others out, then writes the save and the log, closes the ROM and quits. The first PSP-3000 test quit while the game was reading the ROM constantly and left the Memory Stick unreadable until the PSP was restarted.
 
+## prof.txt (profiling build only)
+
+`make psp-prof` builds "Mario Tennis (profiling)". At exit it writes `prof.txt` next to `log.txt`, in one go under the same Memory Stick lock: the number of 1 ms samples (game, pacing sleep, outside game code), samples per game thread, the runtime address of `prof_start` (to match addresses to the build's symbols), then one line per game function: address, self samples, inclusive samples. Read it with `tools/prof_report.py prof.txt build/psp-prof/mt.elf`. The instrumentation itself costs some speed, so take frame times from the normal build.
+
 ## Ad hoc (planned)
 
 The NET category will follow what worked in MK64 Portable and FrogGBA:

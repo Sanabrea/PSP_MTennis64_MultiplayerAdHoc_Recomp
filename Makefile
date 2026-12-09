@@ -30,13 +30,20 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c
 INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
 # removes the recompiler's per-instruction float-register asserts.
 GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h -DMT_XFORM=$(XFORM)
 RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"' $(EXTRA)
+# PROF=1: profiling build (src/prof.c). Only the game's functions get entry/exit hooks.
+PROF      ?= 0
+ifeq ($(PROF),1)
+PSP_PROF_FLAGS  := -finstrument-functions -finstrument-functions-exclude-file-list=include/,src/
+HOST_PROF_FLAGS := -finstrument-functions-after-inlining
+RT_FLAGS  += -DMT_PROF=1
+endif
 
 # ---------------------------------------------------------------- PSP
 PSP_CC   := $(PSPDEV)/bin/psp-gcc
@@ -59,7 +66,7 @@ $(XF_DIR)/%.c: $(GEN)/%.c tools/regs_local.py
 # -mno-check-zero-division: the N64 does not trap on a zero divisor (MT_DIV32 handles it).
 $(PSP_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
-	$(PSP_CC) $(PSP_CFLAGS) -mno-check-zero-division $(GEN_FLAGS) $(INCS) -c $< -o $@
+	$(PSP_CC) $(PSP_CFLAGS) -mno-check-zero-division $(GEN_FLAGS) $(PSP_PROF_FLAGS) $(INCS) -c $< -o $@
 
 $(PSP_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
@@ -72,9 +79,10 @@ $(PSP_OUT)/mt.elf: $(PSP_GEN_OBJS) $(PSP_RT_OBJS)
 $(PSP_OUT)/mt.prx: $(PSP_OUT)/mt.elf
 	$(PSPDEV)/bin/psp-prxgen $< $@
 
+TITLE ?= Mario Tennis
 $(PSP_OUT)/PARAM.SFO:
 	@mkdir -p $(dir $@)
-	$(PSPDEV)/bin/mksfoex -d MEMSIZE=1 "Mario Tennis" $@
+	$(PSPDEV)/bin/mksfoex -d MEMSIZE=1 "$(TITLE)" $@
 
 $(PSP_OUT)/data.psar: tools/make_psar.py
 	python3 tools/make_psar.py -o $@
@@ -107,7 +115,7 @@ HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.
 
 $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -O1 $(GEN_FLAGS) $(INCS) -c $< -o $@
+	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
 
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
@@ -126,6 +134,12 @@ host-trace:
 psp-trace:
 	$(MAKE) psp GEN=$(RECOMP)/RecompiledFuncs-trace PSP_OUT=build/psp-trace
 .PHONY: host-trace psp-trace
+# Profiling builds: prof.txt at exit, read with tools/prof_report.py.
+host-prof:
+	$(MAKE) host PROF=1 HOST_OUT=build/host-prof
+psp-prof:
+	$(MAKE) psp eboot-rom PROF=1 PSP_OUT=build/psp-prof TITLE="Mario Tennis (profiling)"
+.PHONY: host-prof psp-prof
 run-host: host
 	MT_ROM="$(ROM)" ./$(HOST_OUT)/mt_host
 

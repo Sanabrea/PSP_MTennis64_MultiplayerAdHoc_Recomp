@@ -28,6 +28,7 @@ const char* plat_eboot_path(void);           /* NULL on the host */
 void plat_status(int line, const char* text);/* on-screen text line */
 uint32_t plat_pad(int8_t* sx, int8_t* sy);   /* N64 buttons of controller 1 */
 void plat_sysinfo(void);
+void plat_sampler_start(void (*fn)(void*));    /* profiling: a thread above the game */
 
 /* Read-only file with positional reads (the ROM). Callers hold plat_io_lock. */
 typedef struct plat_file plat_file;

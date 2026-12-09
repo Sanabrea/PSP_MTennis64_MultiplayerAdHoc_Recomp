@@ -26,6 +26,7 @@ void log_write(int cat, int level, const char* fmt, ...) __attribute__((format(p
 void log_drain(void);              /* writer thread: ring -> file */
 void log_close(const char* why);
 uint32_t log_errors(void);
+const char* log_last_error(void);   /* message of the last error line, for the screen */
 uint32_t log_warnings(void);
 void log_suppressed(const char* where, uint32_t n);
 

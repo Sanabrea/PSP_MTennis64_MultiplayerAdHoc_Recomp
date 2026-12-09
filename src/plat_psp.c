@@ -49,6 +49,9 @@ int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_
 
 /* ---- background writer ---- */
 static SceUID writer_sema = -1;
+static SceUID io_sema = -1;          /* created in main, before anything logs */
+void plat_io_lock(void) { if (io_sema >= 0) sceKernelWaitSema(io_sema, 1, NULL); }
+void plat_io_unlock(void) { if (io_sema >= 0) sceKernelSignalSema(io_sema, 1); }
 void eeprom_flush(void);
 static void writer(void* arg) {
     (void)arg;
@@ -112,6 +115,8 @@ void plat_wait_exit(const char* msg) {
     pspDebugScreenSetTextColor(0xFF6060FF);
     pspDebugScreenSetXY(0, 22);
     pspDebugScreenPrintf("Error: %.60s\n", msg);
+    const char* why = log_last_error();
+    if (why[0] && !strstr(why, msg)) pspDebugScreenPrintf("%.130s\n", why);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
     pspDebugScreenPrintf("Details in log.txt. Press X to quit.");
     SceCtrlData c;
@@ -142,6 +147,7 @@ int main(int argc, char** argv) {
         char* slash = strrchr(dir, '/');
         if (slash) *slash = 0;
     }
+    io_sema = sceKernelCreateSema("mt_io", 0, 1, 1, NULL);
     SceUID cb = sceKernelCreateThread("mt_cb", cb_thread, 0x11, 0x1000, PSP_THREAD_ATTR_USER, NULL);
     if (cb >= 0) sceKernelStartThread(cb, 0, NULL);
     scePowerSetClockFrequency(333, 333, 166);

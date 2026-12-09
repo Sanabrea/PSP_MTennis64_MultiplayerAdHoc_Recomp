@@ -59,6 +59,9 @@ int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_
 
 void eeprom_flush(void);
 static pthread_mutex_t wlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t iolock = PTHREAD_MUTEX_INITIALIZER;
+void plat_io_lock(void) { pthread_mutex_lock(&iolock); }
+void plat_io_unlock(void) { pthread_mutex_unlock(&iolock); }
 static __thread int in_writer;           /* eeprom_flush logs, which kicks the writer again */
 void plat_writer_init(void) {}
 void plat_writer_kick(void) {

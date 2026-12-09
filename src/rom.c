@@ -55,32 +55,45 @@ static int has_rom_ext(const char* name) {
     return dot && (!strcasecmp(dot, ".z64") || !strcasecmp(dot, ".n64") || !strcasecmp(dot, ".v64"));
 }
 
-static int read_rom(const char* file, uint32_t off, uint32_t size) {
-    if (size != ROM_SIZE) { LOGE(LOG_ROM, "%s: %u bytes, a 16 MiB ROM is expected", file, (unsigned)size); return 0; }
-    FILE* f = fopen(file, "rb");
-    if (!f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
-    uint64_t t = plat_time_us();
-    fseek(f, off, SEEK_SET);
-    size_t got = fread(g_rom, 1, size, f);
-    fclose(f);
-    if (got != size) { LOGE(LOG_ROM, "%s: read %u of %u bytes", file, (unsigned)got, (unsigned)size); return 0; }
-    LOGI(LOG_ROM, "read %u bytes in %u ms", (unsigned)size, (unsigned)((plat_time_us() - t) / 1000));
-    return 1;
+/* The ROM is kept in memory when 16 MiB are free; otherwise it is read from the Memory Stick on each
+ * PI DMA (stdio buffered), which costs little: the game reads about 1 MB per 5 seconds after boot. */
+static FILE* rom_f;              /* streaming mode */
+static uint32_t rom_f_off;       /* where the ROM starts in that file */
+static int rom_order;            /* 0 z64, 1 v64, 2 n64 */
+static uint8_t rom_tmp[0x1000 + 8];
+
+/* Converts n bytes (n % 4 == 0) read from the file to our word-swapped layout. */
+static void to_wordswapped(uint8_t* b, uint32_t n) {
+    uint32_t* p = (uint32_t*)b;
+    if (rom_order == 0) for (uint32_t i = 0; i < n / 4; i++) p[i] = __builtin_bswap32(p[i]);
+    else if (rom_order == 1) for (uint32_t i = 0; i < n / 4; i++) p[i] = (p[i] << 16) | (p[i] >> 16);
+}
+
+/* Largest block malloc can still give, in KB (for the log). */
+static uint32_t largest_alloc_kb(void) {
+    uint32_t lo = 0, hi = 64 * 1024;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi + 1) / 2;
+        void* p = malloc((size_t)mid * 1024);
+        if (p) { free(p); lo = mid; } else hi = mid - 1;
+    }
+    return lo;
 }
 
 int rom_load(const char* dir) {
     char file[512] = "";
     uint32_t off = 0, size = 0;
     const char* eboot = plat_eboot_path();
-    g_rom = (uint8_t*)malloc(ROM_SIZE);
-    if (!g_rom) { LOGE(LOG_ROM, "no memory for the ROM (16 MiB)"); return 0; }
+    LOGI(LOG_ROM, "looking for the ROM (EBOOT %s, folder %s)", eboot ? eboot : "(unknown)", dir);
     if (eboot && psar_find(eboot, "ROM1", &off, &size)) {
         snprintf(file, sizeof(file), "%s", eboot);
-        LOGI(LOG_ROM, "source: ROM inside EBOOT.PBP (offset 0x%X)", (unsigned)off);
+        LOGI(LOG_ROM, "source: ROM inside EBOOT.PBP (offset 0x%X, %u bytes)", (unsigned)off, (unsigned)size);
     } else {
+        if (eboot) LOGI(LOG_ROM, "no ROM inside %s, looking for a file", eboot);
         const char* env = getenv("MT_ROM");
         if (env) snprintf(file, sizeof(file), "%s", env);
         DIR* d = env ? NULL : opendir(dir);
+        if (!env && !d) LOGE(LOG_ROM, "cannot list the folder %s", dir);
         if (d) {
             struct dirent* e;
             while ((e = readdir(d)) != NULL) {
@@ -91,37 +104,63 @@ int rom_load(const char* dir) {
         if (!file[0]) { LOGE(LOG_ROM, "no ROM: put Mario Tennis (USA) (.z64/.n64/.v64) in %s", dir); return 0; }
         FILE* f = fopen(file, "rb");
         if (f) { fseek(f, 0, SEEK_END); size = (uint32_t)ftell(f); fclose(f); }
-        LOGI(LOG_ROM, "source: file %s", file);
+        LOGI(LOG_ROM, "source: file %s (%u bytes)", file, (unsigned)size);
     }
-    if (!read_rom(file, off, size)) return 0;
+    if (size != ROM_SIZE) { LOGE(LOG_ROM, "%s: %u bytes, a 16 MiB ROM is expected", file, (unsigned)size); return 0; }
+    FILE* f = fopen(file, "rb");
+    if (!f) { LOGE(LOG_ROM, "cannot open %s", file); return 0; }
 
-    /* Byte order from the first word, then to word-swapped (byte i at [i ^ 3]). */
-    uint32_t w = ((uint32_t)g_rom[0] << 24) | (g_rom[1] << 16) | (g_rom[2] << 8) | g_rom[3];
+    uint8_t hdr[0x40];
+    if (fseek(f, off, SEEK_SET) != 0 || fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        LOGE(LOG_ROM, "cannot read the ROM header from %s", file); fclose(f); return 0;
+    }
+    uint32_t w = ((uint32_t)hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
     const char* order;
-    uint32_t* p = (uint32_t*)g_rom;
-    if (w == 0x80371240u) {             /* .z64 big-endian: reverse each word */
-        order = "z64 (big-endian)";
-        for (uint32_t i = 0; i < size / 4; i++) p[i] = __builtin_bswap32(p[i]);
-    } else if (w == 0x37804012u) {      /* .v64 byte-swapped halves: swap the halves */
-        order = "v64 (byte-swapped)";
-        for (uint32_t i = 0; i < size / 4; i++) p[i] = (p[i] << 16) | (p[i] >> 16);
-    } else if (w == 0x40123780u) {      /* .n64 little-endian words: already in our layout */
-        order = "n64 (little-endian)";
+    if (w == 0x80371240u) { rom_order = 0; order = "z64 (big-endian)"; }
+    else if (w == 0x37804012u) { rom_order = 1; order = "v64 (byte-swapped)"; }
+    else if (w == 0x40123780u) { rom_order = 2; order = "n64 (little-endian)"; }
+    else { LOGE(LOG_ROM, "not an N64 ROM (first word %08X)", (unsigned)w); fclose(f); return 0; }
+    to_wordswapped(hdr, sizeof(hdr));
+    char name[21], code[5];
+    for (int i = 0; i < 20; i++) name[i] = (char)hdr[(0x20 + i) ^ 3];
+    name[20] = 0;
+    for (int i = 0; i < 4; i++) code[i] = (char)hdr[(0x3B + i) ^ 3];
+    code[4] = 0;
+    LOGI(LOG_ROM, "byte order %s, title \"%s\", code %s", order, name, code);
+    if (strcmp(code, "NM8E") != 0) { LOGE(LOG_ROM, "this is not Mario Tennis (USA) [NM8E]"); fclose(f); return 0; }
+
+    uint64_t t = plat_time_us();
+    uint32_t crc = 0;
+    g_rom = getenv("MT_STREAM") ? NULL : (uint8_t*)malloc(ROM_SIZE);   /* MT_STREAM: test the fallback */
+    if (g_rom) {
+        fseek(f, off, SEEK_SET);
+        size_t got = fread(g_rom, 1, size, f);
+        fclose(f);
+        if (got != size) { LOGE(LOG_ROM, "%s: read %u of %u bytes", file, (unsigned)got, (unsigned)size); return 0; }
+        to_wordswapped(g_rom, size);
+        crc = crc32_buf(g_rom, size, 1);
+        LOGI(LOG_ROM, "ROM kept in memory: read and checked in %u ms", (unsigned)((plat_time_us() - t) / 1000));
     } else {
-        LOGE(LOG_ROM, "not an N64 ROM (first word %08X)", (unsigned)w);
-        return 0;
+        LOGW(LOG_ROM, "not enough memory to keep the ROM (16 MiB; largest free block %u KB): reading it from the Memory Stick as the game needs it",
+             (unsigned)largest_alloc_kb());
+        static uint8_t buf[0x10000];
+        static uint32_t table[256];
+        for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; }
+        uint32_t c = 0xFFFFFFFFu;
+        fseek(f, off, SEEK_SET);
+        for (uint32_t done = 0; done < size; done += sizeof(buf)) {
+            if (fread(buf, 1, sizeof(buf), f) != sizeof(buf)) { LOGE(LOG_ROM, "%s: read failed at 0x%X", file, (unsigned)done); fclose(f); return 0; }
+            to_wordswapped(buf, sizeof(buf));
+            for (uint32_t i = 0; i < sizeof(buf); i++) c = table[(c ^ buf[i ^ 3]) & 0xFF] ^ (c >> 8);
+        }
+        crc = c ^ 0xFFFFFFFFu;
+        rom_f = f;
+        rom_f_off = off;
+        setvbuf(rom_f, NULL, _IOFBF, 32 * 1024);
+        LOGI(LOG_ROM, "ROM streamed from %s: checked in %u ms", file, (unsigned)((plat_time_us() - t) / 1000));
     }
     g_rom_size = size;
-    char name[21], code[5];
-    for (int i = 0; i < 20; i++) name[i] = (char)g_rom[(0x20 + i) ^ 3];
-    name[20] = 0;
-    for (int i = 0; i < 4; i++) code[i] = (char)g_rom[(0x3B + i) ^ 3];
-    code[4] = 0;
-    uint64_t t = plat_time_us();
-    uint32_t crc = crc32_buf(g_rom, size, 1);
-    LOGI(LOG_ROM, "byte order %s, title \"%s\", code %s, CRC32 %08X (%u ms)", order, name, code, (unsigned)crc,
-         (unsigned)((plat_time_us() - t) / 1000));
-    if (strcmp(code, "NM8E") != 0) { LOGE(LOG_ROM, "this is not Mario Tennis (USA) [NM8E]"); return 0; }
+    LOGI(LOG_ROM, "CRC32 %08X", (unsigned)crc);
     if (crc != ROM_CRC32) LOGW(LOG_ROM, "CRC32 differs from the known good dump (%08X): a bad or modified ROM may crash", ROM_CRC32);
     else LOGI(LOG_ROM, "CRC32 matches Mario Tennis (USA)");
     return 1;
@@ -142,14 +181,27 @@ void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len) {
             LOG_N(10, LV_ERROR, LOG_PI, "DMA outside RDRAM: 0x%08X (phys 0x%08X) len 0x%X", (unsigned)vaddr, (unsigned)phys, (unsigned)chunk);
             return;
         }
+        /* src[x - base] holds ROM byte x ^ 3 (base is a multiple of 4) */
+        const uint8_t* src = g_rom;
+        uint32_t base = 0;
+        if (!g_rom) {
+            base = rom_off & ~3u;
+            uint32_t n = ((rom_off + chunk + 3) & ~3u) - base;
+            if (fseek(rom_f, rom_f_off + base, SEEK_SET) != 0 || fread(rom_tmp, 1, n, rom_f) != n) {
+                LOG_N(10, LV_ERROR, LOG_PI, "ROM read failed at 0x%08X (0x%X bytes)", (unsigned)base, (unsigned)n);
+                memset(rom_tmp, 0, n);
+            }
+            to_wordswapped(rom_tmp, n);
+            src = rom_tmp;
+        }
         uint32_t i = 0;
         if (((phys ^ rom_off) & 3) == 0) {
-            while (i < chunk && ((phys + i) & 3)) { g_rdram[(phys + i) ^ 3] = g_rom[(rom_off + i) ^ 3]; i++; }
+            while (i < chunk && ((phys + i) & 3)) { g_rdram[(phys + i) ^ 3] = src[((rom_off + i) ^ 3) - base]; i++; }
             uint32_t words = (chunk - i) & ~3u;
-            memcpy(g_rdram + phys + i, g_rom + rom_off + i, words);
+            memcpy(g_rdram + phys + i, src + (rom_off + i - base), words);
             i += words;
         }
-        for (; i < chunk; i++) g_rdram[(phys + i) ^ 3] = g_rom[(rom_off + i) ^ 3];
+        for (; i < chunk; i++) g_rdram[(phys + i) ^ 3] = src[((rom_off + i) ^ 3) - base];
         vaddr += chunk; rom_off += chunk; len -= chunk;
     }
 }

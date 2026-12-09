@@ -73,8 +73,12 @@ $(PSP_OUT)/data-rom.psar: tools/make_psar.py
 	python3 tools/make_psar.py --rom "$(ROM)" -o $@
 $(PSP_OUT)/with-rom/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data-rom.psar
 	@mkdir -p $(dir $@)
-	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO NULL NULL NULL NULL NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data-rom.psar
+	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO $(ART_ICON0) NULL NULL $(ART_PIC1) NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data-rom.psar
 	@ls -lh $@
+# XMB icon (144x80) and background (480x272) for the personal build only, from local-art/ (not in git).
+ART_ICON0 := $(if $(wildcard local-art/ICON0.PNG),local-art/ICON0.PNG,NULL)
+ART_PIC1  := $(if $(wildcard local-art/PIC1.PNG),local-art/PIC1.PNG,NULL)
+
 eboot-rom: $(PSP_OUT)/with-rom/EBOOT.PBP
 
 size: $(PSP_OUT)/mt.elf

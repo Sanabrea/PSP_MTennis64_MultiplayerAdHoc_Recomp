@@ -238,10 +238,12 @@ void eeprom_flush(void) {
     g_eep_dirty = 0;
     memcpy(copy, eep, EEP_SIZE);
     uint64_t t = plat_time_us();
+    plat_io_lock();
     FILE* f = fopen(eep_path, "wb");
+    size_t n = 0;
+    if (f) { n = fwrite(copy, 1, EEP_SIZE, f); fclose(f); }
+    plat_io_unlock();
     if (!f) { LOGE(LOG_SAVE, "cannot write %s", eep_path); return; }
-    size_t n = fwrite(copy, 1, EEP_SIZE, f);
-    fclose(f);
     LOGI(LOG_SAVE, "saved %s (%u bytes, %u ms)", eep_path, (unsigned)n, (unsigned)((plat_time_us() - t) / 1000));
 }
 

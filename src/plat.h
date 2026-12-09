@@ -19,6 +19,8 @@ int  plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack
  * write blocks 100-300 ms on a real PSP). On the host it writes right away. */
 void plat_writer_init(void);
 void plat_writer_kick(void);
+void plat_io_lock(void);                    /* one thread at a time writes log.txt / eeprom.bin */
+void plat_io_unlock(void);
 void plat_writer_sync(void);                 /* write everything now (fatal errors, exit) */
 
 const char* plat_dir(void);                  /* folder of the EBOOT (or of the host binary's data) */

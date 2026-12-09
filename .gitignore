@@ -7,3 +7,4 @@ build/
 *.PBP
 run-host*/
 run-det*/
+local-art/

@@ -12,7 +12,8 @@ static volatile uint32_t head, tail;     /* producer advances head, writer advan
 static char path[256];
 static uint64_t t0;
 static int ready;
-static uint32_t n_errors, n_warnings, n_dropped;
+static uint32_t n_errors, n_warnings, n_dropped, n_open_fail;
+static char last_error[160];
 static const char* const cat_names[LOG_NUM_CATS] = {
     "BOOT", "ROM", "MEM", "OS", "THR", "MQ", "EVT", "PI", "LOAD", "TLB",
     "VI", "SP", "AI", "SI", "EEP", "PERF", "NET", "INPT", "SAVE", "TRC", "ERR",
@@ -64,7 +65,12 @@ void log_write(int cat, int level, const char* fmt, ...) {
     n += m;
     if (n > (int)sizeof(line) - 3) n = sizeof(line) - 3;   /* truncated: drop vsnprintf's terminator */
     line[n++] = '\n';
-    if (level == LV_ERROR) n_errors++;
+    if (level == LV_ERROR) {
+        n_errors++;
+        int k = 0, sp = 0;                 /* keep the message part (after the 5 header fields) for the screen */
+        for (int q = 0; q < n && sp < 5; q++) { if (line[q] != ' ' && (q == 0 || line[q - 1] == ' ')) sp++; k = q; }
+        snprintf(last_error, sizeof(last_error), "%.*s", n - 1 - k > 0 ? n - 1 - k : 0, line + k);
+    }
     if (level == LV_WARN) n_warnings++;
     if (!ready) { fwrite(line, 1, n, stderr); return; }
 #ifdef MT_HOST
@@ -76,21 +82,30 @@ void log_write(int cat, int level, const char* fmt, ...) {
 }
 
 /* Writer side: copy what is there, free the ring, then do the slow file I/O. */
+/* One drainer at a time (the writer thread, or a fatal error / exit on another thread): two open
+ * "a" handles would each write at the old end of file and overwrite each other. The ring is freed
+ * only after the lines reached the file, so a failed open loses nothing. */
 void log_drain(void) {
     static char io[IO_CHUNK];
-    while (ready && head != tail) {
-        uint32_t h = head, n = h - tail;
+    if (!ready) return;
+    plat_io_lock();
+    while (head != tail) {
+        uint32_t n = head - tail;
         if (n > IO_CHUNK) n = IO_CHUNK;
         for (uint32_t i = 0; i < n; i++) io[i] = ring[(tail + i) % RING_SIZE];
-        tail += n;
         /* Open, append, close: the file stays valid on the Memory Stick if the game crashes later. */
         FILE* f = fopen(path, "a");
-        if (!f) return;
+        if (!f) { n_open_fail++; break; }
         fwrite(io, 1, n, f);
         if (n_dropped) { fprintf(f, "(log: %u lines dropped, the writer fell behind)\n", (unsigned)n_dropped); n_dropped = 0; }
+        if (n_open_fail) { fprintf(f, "(log: the file could not be opened %u times, lines were kept)\n", (unsigned)n_open_fail); n_open_fail = 0; }
         fclose(f);
+        tail += n;
     }
+    plat_io_unlock();
 }
+
+const char* log_last_error(void) { return last_error; }
 
 uint32_t log_errors(void) { return n_errors; }
 uint32_t log_warnings(void) { return n_warnings; }

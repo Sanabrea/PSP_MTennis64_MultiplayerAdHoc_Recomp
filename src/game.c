@@ -80,10 +80,11 @@ void rt_main(const char* dir) {
     LOGI(LOG_BOOT, "mode: CPU test (graphics and audio tasks are discarded), %s", plat_unpaced() ? "unpaced" : "paced to 60 Hz");
     plat_sysinfo();
     plat_writer_init();
-    if (!rom_load(dir)) rt_fatal("Mario Tennis (USA) ROM not found or not valid. See log.txt.");
+    /* RDRAM first: the ROM can fall back to reading from the Memory Stick, RDRAM cannot. */
     g_rdram = (uint8_t*)calloc(1, RDRAM_SIZE + RDRAM_EXTRA);
-    if (!g_rdram) rt_fatal("no memory for RDRAM");
-    LOGI(LOG_MEM, "RDRAM %u KB at %p, ROM %u KB at %p", (unsigned)((RDRAM_SIZE + RDRAM_EXTRA) / 1024), (void*)g_rdram, (unsigned)(g_rom_size / 1024), (void*)g_rom);
+    if (!g_rdram) rt_fatal("no memory for the N64 RAM (8 MiB)");
+    if (!rom_load(dir)) rt_fatal("Mario Tennis (USA) ROM not found or not valid");
+    LOGI(LOG_MEM, "RDRAM %u KB at %p, ROM %s", (unsigned)((RDRAM_SIZE + RDRAM_EXTRA) / 1024), (void*)g_rdram, g_rom ? "in memory" : "read from the Memory Stick");
     tlb_reset();
     overlays_init();
     eeprom_load(dir);

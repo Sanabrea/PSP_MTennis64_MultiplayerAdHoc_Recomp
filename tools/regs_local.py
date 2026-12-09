@@ -24,13 +24,21 @@ This rewrite, per function:
   * Signed and unsigned 32-bit divisions become plain 32-bit divisions with the N64's results for a
     zero divisor (N64Recomp emits a 64-bit division: a slow libgcc call on the PSP).
 
+  * A few hot float routines are replaced by native C (NATIVE below, src/native_math.c): the
+    transformed original stays as func_X_orig (the native version falls back to it for pointers
+    outside KSEG0) and func_X calls mt_native_X.
+
 The result must leave the game's RAM byte for byte as the untransformed build does (Makefile:
 make host XFORM=0, then compare the RDRAM hash lines of two runs).
 
-usage: regs_local.py in.c out.c
+usage: regs_local.py in.c out.c [--no-native] [-v]
 """
 import re
 import sys
+
+# Routines with a native version in src/native_math.c (same float operations in the same order).
+NATIVE = {'func_80046B60', 'func_80046A00', 'func_80046EC0', 'func_80046F20', 'func_80046D80',
+          'func_80046A60', 'func_800385B4', 'func_80032BB0', 'func_80039DE8', 'func_8003A128'}
 
 D64 = {'ld', 'sd', 'ldl', 'ldr', 'sdl', 'sdr', 'lld', 'scd', 'dadd', 'daddi', 'daddiu', 'daddu',
        'dsub', 'dsubu', 'dsll', 'dsll32', 'dsllv', 'dsrl', 'dsrl32', 'dsrlv', 'dsra', 'dsra32',
@@ -313,11 +321,21 @@ def stack_accesses(decl, out):
 
 def main():
     src, dst = sys.argv[1], sys.argv[2]
+    if '--no-native' in sys.argv:     # Makefile NATIVE=0: A/B builds without src/native_math.c
+        NATIVE.clear()
     s = open(src).read()
     pieces, pos = [], 0
     for m in FUNC_RE.finditer(s):
         pieces.append(s[pos:m.start()])
-        pieces.append(transform(m.group(1), m.group(2)))
+        name = m.group(1)
+        if name in NATIVE:
+            pieces.append(transform(name + '_orig', m.group(2)))
+            pieces.append(f'RECOMP_FUNC void {name}(uint8_t* rdram, recomp_context* ctx) {{\n'
+                          f'    void mt_native_{name[5:]}(uint8_t*, recomp_context*);\n'
+                          f'    mt_native_{name[5:]}(rdram, ctx);\n;}}\n')
+            stats['native'] = stats.get('native', 0) + 1
+        else:
+            pieces.append(transform(name, m.group(2)))
         pos = m.end()
     pieces.append(s[pos:])
     if s.count('RECOMP_FUNC void ') != stats['funcs']:

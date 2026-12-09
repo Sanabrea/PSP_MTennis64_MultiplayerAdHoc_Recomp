@@ -149,10 +149,32 @@ Written for this port rather than taken from MK64 Portable (its renderer is buil
 - **The picture.** The game renders 384x224 but the video interface shows only x 0-303 of it (`osViSetXScale(0.792)`) from line 1 (swap address + 0x80 + mode origin 0x280 = one line), 222 lines on a 597-dot-wide area: a 1.34:1 picture. Widescreen as in MK64 Portable: the 3D gets a wider field of view (projection x scaled by 365/480) instead of being stretched; 2D keeps its proportions, centred, clipped to the visible area; fills and scissors that span the whole N64 width span the PSP's. Frames that draw a 2D background before any triangle (menus) keep their 3D inside the 4:3 picture, or models off the N64 screen would show in the bars. MK64 Portable also pins race-HUD elements to the screen edge they were designed against; to decide for the match HUD once it is seen on the PSP.
 - **Screens:** the screen buffers are 0x382000, 0x3AC000, 0x3D6000; the depth buffer 0x000400 is cleared as a colour image. Not drawn yet: 0x0D7C10 (32 wide, from the intro on) and 0x229CC0 (304 wide, character select), images the game draws and then uses as textures.
 
+## Native float routines (2026-12-09)
+
+`src/native_math.c` replaces the ten small float routines of the profile table above (`guMtxCatF`
+80046B60, identity 80046A00, translate 80046EC0, point times matrix 80046F20, normalize 80046D80,
+float to 16.16 matrix 80046A60, the game's polynomial sine 800385B4 and cosine 80032BB0, the
+rotation matrices 80039DE8 and 8003A128). Each does the same single-precision operations in the
+same order (`-ffp-contract=off`: no fused multiply-add), writes the same words to RAM, including what
+the original leaves below `$sp` (the temporary of `guMtxCatF`, the saved registers of 8003A128),
+and leaves the registers as the original does. Pointers are checked once: one outside KSEG0 goes to
+the recompiled original (`func_X_orig`, never taken in the runs below).
+
+- Hooked in by `tools/regs_local.py` (list `NATIVE`): it renames the transformed original to
+  `func_X_orig` and makes `func_X` call `mt_native_X`. `make ... NATIVE=0` builds without them (give
+  it its own `XF_DIR` and `HOST_OUT`/`PSP_OUT`) for A/B checks.
+- **Checked on the Mac:** without input, 41 of 41 RDRAM hashes match the reference run of b74fb57;
+  with the scripted input (`MT_PRESS`, 330 s), 67 of 67 match the `NATIVE=0` build. Call counts in
+  the demo-match window are the same (162,077 `guMtxCatF`, 102,581 8003A128); the sine is called
+  4,137 times instead of 213,436 because the native 8003A128 computes it inline.
+- **On the PSP (expected, to be measured):** `guMtxCatF` was ~1,250 instructions per call (a TLB
+  check on each of its 128 loads and 32 stores); the native one is ~470 with its 16 results in
+  registers. It was 17.2% of the match's game logic; the whole set was about a third.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
-2. Optional speed step: native `guMtxCatF` and the other small float routines of the table above (check: identical RDRAM hashes on the Mac, scripted and without input).
+2. Measure the native float routines on the PSP (`prof_report.py --compare` against the 1a7c2e5 profile); then widen the game's culling for widescreen (`mt_cull_x_scale` hook in `mt.us.toml`, changes the RAM on purpose: new reference hashes).
 3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

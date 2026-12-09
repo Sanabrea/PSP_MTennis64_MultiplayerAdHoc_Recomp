@@ -27,6 +27,9 @@ GEN_SRCS := $(wildcard $(GEN)/funcs_*.c)
 # XFORM=1 (default): N64 registers as 32-bit locals (tools/regs_local.py). XFORM=0: N64Recomp's
 # output as is (64-bit registers in memory), kept to check that both leave the same game RAM.
 XFORM    ?= 1
+# NATIVE=1 (with XFORM=1): the hot float routines of src/native_math.c replace their recompiled code.
+# NATIVE=0 builds without them, for A/B checks (give it its own XF_DIR and HOST_OUT/PSP_OUT).
+NATIVE   ?= $(XFORM)
 XF_DIR   := build/xform/$(notdir $(GEN))
 ifeq ($(XFORM),1)
 GEN_IN   := $(XF_DIR)
@@ -34,7 +37,7 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c
 INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
@@ -65,7 +68,7 @@ psp: $(PSP_OUT)/EBOOT.PBP
 
 $(XF_DIR)/%.c: $(GEN)/%.c tools/regs_local.py
 	@mkdir -p $(dir $@)
-	python3 tools/regs_local.py $< $@
+	python3 tools/regs_local.py $< $@ $(if $(filter 1,$(NATIVE)),,--no-native)
 .PRECIOUS: $(XF_DIR)/%.c
 
 # -mno-check-zero-division: the N64 does not trap on a zero divisor (MT_DIV32 handles it).
@@ -128,6 +131,8 @@ $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
 
 $(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o: $(BUILD_ID_FILE)
+# Native float routines: no fused multiply-add (the N64 rounds after every operation).
+$(HOST_OUT)/rt/native_math.o $(PSP_OUT)/rt/native_math.o: RT_FLAGS += -ffp-contract=off -DMT_NATIVE=$(NATIVE)
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@

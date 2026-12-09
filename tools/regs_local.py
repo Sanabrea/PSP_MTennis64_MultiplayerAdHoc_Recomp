@@ -15,6 +15,9 @@ This rewrite, per function:
     function's gotos, if blocks and jump tables (registers written since the last sync on some path;
     registers live after the call), so this costs only what is needed. The MIPS o32 ABI never keeps
     a 64-bit value in a register across a call, so ctx itself is 32-bit.
+  * FPU registers get the same treatment (local `fpr` unions; a register the function only uses as a
+    32-bit float or word syncs only its low word). Functions that reach odd FPU registers through
+    ctx->f_odd keep theirs in ctx.
   * Signed and unsigned 32-bit divisions become plain 32-bit divisions with the N64's results for a
     zero divisor (N64Recomp emits a 64-bit division: a slow libgcc call on the PSP).
 
@@ -41,9 +44,12 @@ SWITCH_RE = re.compile(r'^switch \(.*\) \{$')
 CASE_RE = re.compile(r'^case \d+: goto (\w+); break;$')
 GOTO_RE = re.compile(r'^goto (\w+);$')
 ASSIGN_RE = re.compile(r'(?:^|;)\s*r(\d+)\s*=(?!=)')
+FASSIGN_RE = re.compile(r'(?:^|[;{])\s*f(\d+)\.(\w+)\s*([-+*/]?)=(?!=)')
+FACCESS_RE = re.compile(r'\bf(\d+)\.(\w+)')
+FP = 32                                         # bit of FPU register N in the masks: FP + N
 DECL = ('    uint64_t hi = 0, lo = 0, result = 0;', '    int c1cs = 0;')
 
-stats = {'funcs': 0, 'mode64': 0, 'calls': 0, 'divs': 0, 'stores': 0, 'loads': 0}
+stats = {'funcs': 0, 'mode64': 0, 'calls': 0, 'divs': 0, 'stores': 0, 'loads': 0, 'fp_funcs': 0, 'fp_kept': 0}
 
 
 def transform(name, body):
@@ -58,6 +64,22 @@ def transform(name, body):
         raise SystemExit(f'{name}: register taken by address or r0 used')
 
     code = [re.sub(r'ctx->r(\d+)', r'r\1', l) if not l.lstrip().startswith('//') else l for l in lines[2:]]
+
+    # FPU registers: locals unless the function reaches odd registers through ctx->f_odd
+    nc = '\n'.join(l for l in code if not l.lstrip().startswith('//'))
+    fp_local = 'ctx->f' in nc and 'f_odd' not in nc and '&ctx->f' not in nc
+    if fp_local:
+        if re.search(r'(?<![>\w.])f\d+\b', nc):
+            raise SystemExit(f'{name}: an identifier fN already exists')
+        if re.search(r'ctx->f\d+(?!\d)(?!\.(fl|fh|u32l|u32h|d|u64)\b)', nc):
+            raise SystemExit(f'{name}: FPU register used without a known member')
+        code = [re.sub(r'ctx->f(\d+)\.', r'f\1.', l) if not l.lstrip().startswith('//') else l for l in code]
+        stats['fp_funcs'] += 1
+    elif 'ctx->f' in nc:
+        stats['fp_kept'] += 1
+    fused = sorted({int(x) for l in code if not l.lstrip().startswith('//') for x, _ in FACCESS_RE.findall(l)}) if fp_local else []
+    wide = {int(x) for l in code if not l.lstrip().startswith('//') for x, m in FACCESS_RE.findall(l)
+            if m in ('d', 'u64', 'fh', 'u32h')} if fp_local else set()
     used = sorted({int(n) for l in code if not l.lstrip().startswith('//') for n in re.findall(r'\br(\d+)\b', l)})
     written = sorted({int(n) for l in code if not l.lstrip().startswith('//')
                       for n in re.findall(r'\br(\d+)\s*=(?!=)', l)})
@@ -72,18 +94,23 @@ def transform(name, body):
             new.append(l2)
         code = new
 
+    def fsync(x, to_ctx):
+        m = 'u64' if x in wide else 'u32l'
+        return f'ctx->f{x}.{m} = f{x}.{m};' if to_ctx else f'f{x}.{m} = ctx->f{x}.{m};'
     if mode64:
-        load = lambda n: f'r{n} = (int32_t)ctx->r{n};'
-        store = lambda n: f'ctx->r{n} = (uint32_t)r{n};'
+        gload = lambda n: f'r{n} = (int32_t)ctx->r{n};'
+        gstore = lambda n: f'ctx->r{n} = (uint32_t)r{n};'
         decl = ['    uint64_t hi = 0, lo = 0, result = 0;', '    int c1cs = 0;', '    uint8_t* const mt_rb = rdram - 0x80000000u;']
         if used:
             decl.append('    uint64_t ' + ', '.join(f'r{n} = (int32_t)ctx->r{n}' for n in used) + ';')
     else:
-        load = lambda n: f'r{n} = ctx->r{n};'
-        store = lambda n: f'ctx->r{n} = r{n};'
+        gload = lambda n: f'r{n} = ctx->r{n};'
+        gstore = lambda n: f'ctx->r{n} = r{n};'
         decl = ['    uint32_t hi = 0, lo = 0;', '    uint64_t result = 0;', '    int c1cs = 0;', '    uint8_t* const mt_rb = rdram - 0x80000000u;']
         if used:
             decl.append('    uint32_t ' + ', '.join(f'r{n} = ctx->r{n}' for n in used) + ';')
+    load = lambda x: gload(x) if x < FP else fsync(x - FP, False)
+    store = lambda x: gstore(x) if x < FP else fsync(x - FP, True)
     # ---- data flow over the function's control flow graph (one node per line) ----
     n = len(code)
     labels = {}
@@ -133,7 +160,8 @@ def transform(name, body):
     succ = [[j if j < n else END for j in ss] for ss in succ] + [[]]
     kind.append('ret')
     uses = [0] * (n + 1)
-    defs = [0] * (n + 1)
+    defs = [0] * (n + 1)                        # written (the local becomes dirty)
+    kills = [0] * (n + 1)                       # written whole (the old value is dead)
     for i, l in enumerate(code):
         t = l.strip()
         if t.startswith('//'):
@@ -142,9 +170,24 @@ def transform(name, body):
         allr = [int(x) for x in re.findall(r'\br(\d+)\b', t)]
         for x in targets:
             defs[i] |= 1 << x
+            kills[i] |= 1 << x
             allr.remove(x)
         for x in allr:
             uses[i] |= 1 << x
+        if fp_local:
+            acc = [(int(x), m) for x, m in FACCESS_RE.findall(t)]
+            for x, m, op in FASSIGN_RE.findall(t):
+                x = int(x)
+                acc.remove((x, m))
+                defs[i] |= 1 << (FP + x)
+                # a compound assignment reads the register; a 32-bit write to a register also used
+                # as a double keeps the other half
+                if op or (x in wide and m not in ('d', 'u64')):
+                    uses[i] |= 1 << (FP + x)
+                else:
+                    kills[i] |= 1 << (FP + x)
+            for x, _ in acc:
+                uses[i] |= 1 << (FP + x)
     preds = [[] for _ in range(n + 1)]
     for i, ss in enumerate(succ):
         for j in ss:
@@ -166,7 +209,7 @@ def transform(name, body):
     # call redefines every local (the reloads after it).
     lin = [0] * (n + 1)
     lout = [0] * (n + 1)
-    ALL = (1 << 32) - 1
+    ALL = (1 << 64) - 1
     changed = True
     while changed:
         changed = False
@@ -179,12 +222,13 @@ def transform(name, body):
             elif kind[i] == 'ret':
                 li = din[i] | uses[i]
             else:
-                li = uses[i] | (o & ~defs[i] & ALL)
+                li = uses[i] | (o & ~kills[i] & ALL)
             if o != lout[i] or li != lin[i]:
                 lout[i], lin[i], changed = o, li, True
 
-    regs = lambda mask: [x for x in range(1, 32) if mask >> x & 1]
-    entry = regs(lin[0]) if n else []
+    regs = lambda mask: [x for x in range(1, 64) if mask >> x & 1]
+    fentry = [x - FP for x in regs(lin[0]) if x >= FP] if n else []
+    entry = [x for x in regs(lin[0]) if x < FP] if n else []
     others = [x for x in used if x not in entry]
     t = 'uint64_t' if mode64 else 'uint32_t'
     if entry:
@@ -195,6 +239,10 @@ def transform(name, body):
         decl.pop()
         decl.append(f'    {t} ' + ', '.join(f'r{x}' for x in used) + ';')
 
+    if fused:
+        decl.append('    fpr ' + ', '.join(f'f{x}' for x in fused) + ';')
+        if fentry:
+            decl.append('    ' + ' '.join(fsync(x, False) for x in fentry))
     out = []
     for i, l in enumerate(code):
         ind = re.match(r'\s*', l).group(0)

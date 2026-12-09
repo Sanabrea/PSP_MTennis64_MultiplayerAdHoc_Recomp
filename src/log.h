@@ -30,7 +30,7 @@ void log_close(const char* why);
 uint32_t log_errors(void);
 const char* log_last_error(void);   /* message of the last error line, for the screen */
 uint32_t log_warnings(void);
-void log_suppressed(const char* where, uint32_t n);
+void log_suppressed(const char* where, const uint32_t* count, uint32_t limit);
 
 #define LOGI(cat, ...) log_write(cat, LV_INFO, __VA_ARGS__)
 #define LOGW(cat, ...) log_write(cat, LV_WARN, __VA_ARGS__)
@@ -41,9 +41,11 @@ void log_suppressed(const char* where, uint32_t n);
 #define LOG_N(n, lv, cat, ...) do {                                              \
         static uint32_t log_n_count_;                                             \
         if (log_n_count_ < (n)) log_write(cat, lv, __VA_ARGS__);                  \
-        else if (log_n_count_ == (n)) log_write(cat, lv, "(further messages from %s:%d suppressed)", __FILE__, __LINE__); \
-        log_n_count_++;                                                           \
-        if (log_n_count_ > (n)) log_suppressed(__FILE__ ":" LOG_STR_(__LINE__), log_n_count_ - (n)); \
+        else if (log_n_count_ == (n)) {                                           \
+            log_write(cat, lv, "(further messages from %s:%d suppressed)", __FILE__, __LINE__); \
+            log_suppressed(__FILE__ ":" LOG_STR_(__LINE__), &log_n_count_, (n));   \
+        }                                                                         \
+        log_n_count_++;   /* a suppressed repeat costs only this */               \
     } while (0)
 #define LOG_STR2_(x) #x
 #define LOG_STR_(x) LOG_STR2_(x)

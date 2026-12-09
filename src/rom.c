@@ -266,13 +266,22 @@ void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len) {
             src = rom_block(k);
             base = k * CBLK;
         }
+        /* Word-swapped storage: a native u32 at 4k is the N64 word at 4k. Bytes until the RDRAM side
+         * is word-aligned, then whole words: a memcpy when the ROM side is aligned too, else each
+         * word put together from two ROM words (audio sample DMAs are 2-byte aligned). */
         uint32_t i = 0;
-        if (((phys ^ rom_off) & 3) == 0) {
-            while (i < chunk && ((phys + i) & 3)) { g_rdram[(phys + i) ^ 3] = src[((rom_off + i) ^ 3) - base]; i++; }
-            uint32_t words = (chunk - i) & ~3u;
-            memcpy(g_rdram + phys + i, src + (rom_off + i - base), words);
-            i += words;
+        while (i < chunk && ((phys + i) & 3)) { g_rdram[(phys + i) ^ 3] = src[((rom_off + i) ^ 3) - base]; i++; }
+        uint32_t words = (chunk - i) / 4, d = (rom_off + i) & 3;
+        const uint8_t* s0 = src + (rom_off + i - d - base);          /* word-aligned */
+        if (d == 0) {
+            memcpy(g_rdram + phys + i, s0, words * 4);
+        } else {
+            uint32_t* dst = (uint32_t*)(g_rdram + phys + i);
+            const uint32_t* s = (const uint32_t*)s0;
+            uint32_t sh = 8 * d;
+            for (uint32_t j = 0; j < words; j++) dst[j] = (s[j] << sh) | (s[j + 1] >> (32 - sh));
         }
+        i += words * 4;
         for (; i < chunk; i++) g_rdram[(phys + i) ^ 3] = src[((rom_off + i) ^ 3) - base];
         vaddr += chunk; rom_off += chunk; len -= chunk;
     }

@@ -62,6 +62,7 @@ psp: $(PSP_OUT)/EBOOT.PBP
 $(XF_DIR)/%.c: $(GEN)/%.c tools/regs_local.py
 	@mkdir -p $(dir $@)
 	python3 tools/regs_local.py $< $@
+.PRECIOUS: $(XF_DIR)/%.c
 
 # -mno-check-zero-division: the N64 does not trap on a zero divisor (MT_DIV32 handles it).
 $(PSP_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h

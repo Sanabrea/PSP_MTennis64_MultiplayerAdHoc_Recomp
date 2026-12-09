@@ -12,7 +12,7 @@
 #define TLB_ENTRIES 32
 
 static uint32_t page_table[KUSEG_PAGES];      /* virtual page -> physical page base (2 MiB) */
-static struct { uint32_t vaddr, size; } entries[TLB_ENTRIES];
+static struct { uint32_t vaddr, size, pagemask, even, odd; } entries[TLB_ENTRIES];
 
 void tlb_reset(void) {
     memset(page_table, 0xFF, sizeof(page_table));
@@ -60,9 +60,15 @@ void osMapTLB_recomp(uint8_t* rdram, recomp_context* ctx) {
     uint32_t page_size = (pagemask + 0x2000u) >> 1;
     LOG_N(64, LV_INFO, LOG_TLB, "osMapTLB(%u, mask 0x%X, 0x%08X -> 0x%08X / 0x%08X)", (unsigned)index, (unsigned)pagemask,
           (unsigned)vaddr, (unsigned)even, (unsigned)odd);
+    /* The game remaps the same entries every frame; most calls change nothing (69% in a match). */
+    if (entries[index].size == page_size * 2 && entries[index].vaddr == vaddr && entries[index].pagemask == pagemask &&
+        entries[index].even == even && entries[index].odd == odd) return;
     if (entries[index].size) unmap_range(entries[index].vaddr, entries[index].size);
     entries[index].vaddr = vaddr;
     entries[index].size = page_size * 2;
+    entries[index].pagemask = pagemask;
+    entries[index].even = even;
+    entries[index].odd = odd;
     if (even != 0xFFFFFFFFu) map_range(vaddr, page_size, even);
     if (odd != 0xFFFFFFFFu) map_range(vaddr + page_size, page_size, odd);
 }

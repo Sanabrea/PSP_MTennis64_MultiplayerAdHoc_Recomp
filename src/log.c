@@ -21,11 +21,12 @@ static const char* const cat_names[LOG_NUM_CATS] = {
 
 /* Sites whose repeats were suppressed (LOG_N), listed by log_close. */
 #define MAX_SUPP 64
-static struct { const char* where; uint32_t n; } supp[MAX_SUPP];
+static struct { const char* where; const uint32_t* count; uint32_t limit; } supp[MAX_SUPP];
 
-void log_suppressed(const char* where, uint32_t n) {
+/* Called once per site, when it starts suppressing; log_close reads its counter. */
+void log_suppressed(const char* where, const uint32_t* count, uint32_t limit) {
     for (int i = 0; i < MAX_SUPP; i++) {
-        if (supp[i].where == where || supp[i].where == NULL) { supp[i].where = where; supp[i].n = n; return; }
+        if (supp[i].where == NULL) { supp[i].where = where; supp[i].count = count; supp[i].limit = limit; return; }
     }
 }
 
@@ -122,7 +123,8 @@ uint32_t log_warnings(void) { return n_warnings; }
 
 void log_close(const char* why) {
     LOGI(LOG_BOOT, "---- end: %s", why);
-    for (int i = 0; i < MAX_SUPP && supp[i].where; i++) LOGI(LOG_BOOT, "suppressed repeats: %u from %s", (unsigned)supp[i].n, supp[i].where);
+    for (int i = 0; i < MAX_SUPP && supp[i].where; i++)
+        LOGI(LOG_BOOT, "suppressed repeats: %u from %s", (unsigned)(*supp[i].count - supp[i].limit - 1), supp[i].where);
     LOGI(LOG_BOOT, "totals: %u errors, %u warnings, log.txt written %u times", (unsigned)n_errors, (unsigned)n_warnings,
          (unsigned)n_file_writes + 1);
     plat_writer_sync();

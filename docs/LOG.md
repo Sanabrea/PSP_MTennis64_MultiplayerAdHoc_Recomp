@@ -40,7 +40,7 @@ The emulated retrace count (`f…`) is the same on both PSPs for the same moment
 | PERF | Timing report, every 5 emulated seconds (see below) |
 | NET | Ad hoc (reserved; see "Ad hoc" below) |
 | TRC | Trace builds only: first call of each game function, last 64 calls of each thread |
-| GFX | Renderer: start, the video mode and picture shape, each image the game draws into (once) and whether the CPU draws it ("drawn by the CPU", "used as a texture") or leaves it ("3D", "copies the screen"), each colour combiner and how the GE draws it (the first 60), screen-mixing effects not drawn yet, unknown commands, out-of-memory, an image's memory given to another ("unused for N tasks"), reads outside RAM with the command that made them |
+| GFX | Renderer: start, the video mode and picture shape, each image the game draws into (once) and whether the CPU draws it ("drawn by the CPU", "used as a texture") or leaves it ("3D", "copies the screen"), each colour combiner and how the GE draws it (the first 60), screen-mixing effects not drawn yet, unknown commands, out-of-memory, an image's memory given to another ("unused for N tasks"), reads outside RAM with the command that made them; on the PSP, frames that ended with the GE drawing into another of the three pictures (a warning: it must never appear) |
 | ERR | Fatal errors |
 
 Busy lines are capped. After the first N lines from one place, the log prints `(further messages from file:line suppressed)`, and the end of the log lists how many were suppressed from each place.

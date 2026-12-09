@@ -53,11 +53,13 @@ void gb_texture_ready(const void* p, int bytes);  /* the CPU wrote a texture: ma
 uint32_t gb_frame(void);                    /* frames presented so far */
 const uint32_t* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */
 const uint32_t* gb_drawn(int* stride);
+const uint32_t* gb_row(const uint32_t* p, int n);   /* n pixels from p (of gb_shown/gb_drawn), read at CPU speed */
 void gb_wait_gpu(void);                     /* the GPU has drawn everything sent so far (textures it used may be reused) */      /* the frame being drawn, with everything sent so far drawn (RGBA8888); NULL outside a frame */
 
 /* Backend statistics for the log: time waiting for the GPU at the end of frames, display list
  * peak bytes and restarts, triangles dropped for lack of index space. */
 extern uint64_t gb_sync_us;
 extern uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
+extern uint32_t gb_wrong_target;   /* frames that ended with the GE drawing into another picture (must stay 0) */
 
 #endif

@@ -1153,8 +1153,11 @@ static int rb_run(uint32_t pa, uint32_t n, uint16_t* out) {
         if (x + n > scr_w[i]) return 0;
         int py = (int)map_y((float)y + 0.5f);
         py = py < 0 ? 0 : py >= GB_H ? GB_H - 1 : py;
-        const uint32_t* row = rb_px + py * rb_stride;
         float fx = map_x((float)x + 0.5f);
+        int px0 = (int)fx, px1 = (int)(fx + kx * (float)(n - 1));   /* the PSP pixels this run reads */
+        px0 = px0 < 0 ? 0 : px0 >= GB_W ? GB_W - 1 : px0;
+        px1 = px1 < px0 ? px0 : px1 >= GB_W ? GB_W - 1 : px1;
+        const uint32_t* row = gb_row(rb_px + py * rb_stride + px0, px1 - px0 + 2 > GB_W - px0 ? GB_W - px0 : px1 - px0 + 2) - px0;
         for (uint32_t j = 0; j < n; j++, fx += kx) {
             int px = (int)fx;
             px = px < 0 ? 0 : px >= GB_W ? GB_W - 1 : px;
@@ -1334,9 +1337,9 @@ static int off_overlaps(uint32_t a, uint32_t n) {
 /* Past the end of the 4 MB of RAM (the game loads screen lines below its 224-line picture, and the
  * third screen buffer ends at the 4 MB mark): nothing there on a console without the Expansion Pak,
  * read as zeros. */
-#define PAST_END(pa) ((pa) >= RDRAM_SIZE ? (st.past_end++, 1) : 0)
+#define PAST_END(pa, nb) ((pa) >= RDRAM_SIZE ? (st.past_end += (nb), 1) : 0)
 static uint32_t T32(uint32_t pa) {
-    if (PAST_END(pa)) return 0;
+    if (PAST_END(pa, 4)) return 0;
     if (rb_px) return rb_pixel(pa) << 16 | rb_pixel(pa + 2);
     Off* o = off_at(pa & PMASK);
     if (o) pa &= PMASK;
@@ -1345,18 +1348,57 @@ static uint32_t T32(uint32_t pa) {
     return *(const uint32_t*)(o->px + ((pa - o->addr) & ~3u));
 }
 static uint32_t T16(uint32_t pa) {
-    if (PAST_END(pa)) return 0;
+    if (PAST_END(pa, 2)) return 0;
     if (rb_px) return rb_pixel(pa);
     Off* o = off_at(pa & PMASK);
     if (o) pa &= PMASK;
     return o ? *(const uint16_t*)(o->px + (((pa - o->addr) ^ 2) & ~1u)) : P16(pa);
 }
 static uint32_t T8(uint32_t pa) {
-    if (PAST_END(pa)) return 0;
+    if (PAST_END(pa, 1)) return 0;
     if (rb_px) { uint32_t c = rb_pixel(pa); return pa & 1 ? c & 0xFF : c >> 8; }
     Off* o = off_at(pa & PMASK);
     if (o) pa &= PMASK;
     return o ? o->px[(pa - o->addr) ^ 3] : P8(pa);
+}
+/* Where the bytes from pa on come from, for as many as one source holds (at most *n, cut to that):
+ * byte pa + i is base[(pa + i) ^ 3], the word at a multiple of 4 is *(uint32_t*)(base + pa + i).
+ * A drawn row of an image the CPU draws (its shadow), else the game's RAM up to the next such
+ * row; NULL past the end of RAM (zeros). One lookup per run instead of one per byte. */
+static const uint8_t* src_run(uint32_t pa, uint32_t* n) {
+    if (pa >= RDRAM_SIZE) { st.past_end += *n; return NULL; }
+    uint32_t end = RDRAM_SIZE;
+    if (pa < off_hi && pa + *n > off_lo) {
+        Off* o = off_at(pa);
+        if (o) {
+            uint32_t rowb = o->width * o->bpp, e = o->addr + ((pa - o->addr) / rowb + 1) * rowb;
+            if (e > o->hi) e = o->hi;
+            if (*n > e - pa) *n = e - pa;
+            st.off_reads += (*n + 3) / 4;
+            return (const uint8_t*)((uintptr_t)o->px - o->addr);
+        }
+        for (int i = 0; i < n_off; i++) {           /* RAM: up to the next row that has a shadow */
+            const Off* q = &offs[i];
+            if (!q->px || q->skip || q->lo >= q->hi) continue;
+            if (q->lo > pa) { if (q->lo < end) end = q->lo; }
+            else if (pa < q->hi) {
+                uint32_t rowb = q->width * q->bpp, e = q->addr + ((pa - q->addr) / rowb + 1) * rowb;
+                if (e < end) end = e;
+            }
+        }
+    }
+    if (*n > end - pa) *n = end - pa;
+    return g_rdram;
+}
+/* n bytes from base (laid out as g_rdram, see src_run) at a into TMEM at d, the odd-line swap sw. */
+static void tmem_copy(const uint8_t* base, uint32_t a, uint32_t d, uint32_t sw, uint32_t n) {
+    uint32_t i = 0;
+    if (!((a ^ d) & 3)) {                            /* same alignment: whole words in between */
+        for (; i < n && ((a + i) & 3); i++) tmem[((d + i) ^ sw) & 0xFFF] = base[(a + i) ^ 3];
+        for (; i + 4 <= n; i += 4)
+            *(uint32_t*)(void*)&tmem[((d + i) ^ sw) & 0xFFF] = __builtin_bswap32(*(const uint32_t*)(const void*)(base + a + i));
+    }
+    for (; i < n; i++) tmem[((d + i) ^ sw) & 0xFFF] = base[(a + i) ^ 3];
 }
 
 static void off_tri(void) { if (off_img && off_img->addr != zimg) off_skip(off_img, "the game draws 3D into it"); }
@@ -1428,6 +1470,29 @@ static void cc_pixel(uint32_t t0, uint32_t t1, const uint8_t sh[4], int two, uin
     cc_pixel_x(t0, t1, t0, t1, sh, two, out);
 }
 
+/* The texels the combiner reads (bit 0: TEXEL0, bit 1: TEXEL1), in its first or both cycles. */
+static int cc_texels(int two) {
+    int m = 0;
+    for (int cyc = 0; cyc < (two ? 2 : 1); cyc++) {
+        uint32_t a, b, c, d, aa, ab, ac, ad;
+        if (cyc == 0) {
+            a = (cc_hi >> 20) & 0xF; c = (cc_hi >> 15) & 0x1F; b = (cc_lo >> 28) & 0xF; d = (cc_lo >> 15) & 7;
+            aa = (cc_hi >> 12) & 7; ac = (cc_hi >> 9) & 7; ab = (cc_lo >> 12) & 7; ad = (cc_lo >> 9) & 7;
+        } else {
+            a = (cc_hi >> 5) & 0xF; c = cc_hi & 0x1F; b = (cc_lo >> 24) & 0xF; d = (cc_lo >> 6) & 7;
+            aa = (cc_lo >> 21) & 7; ac = (cc_lo >> 18) & 7; ab = (cc_lo >> 3) & 7; ad = cc_lo & 7;
+        }
+        uint32_t v[7] = { a, b, d, aa, ab, ac, ad };
+        for (int i = 0; i < 7; i++) m |= v[i] == 1 ? 1 : v[i] == 2 ? 2 : 0;
+        m |= c == 1 || c == 8 ? 1 : c == 2 || c == 9 ? 2 : 0;
+    }
+    return m;
+}
+/* The combiner's results within one rectangle (its inputs other than the texels are fixed there),
+ * by texel pair: glows and labels reuse a few colours over many pixels. */
+#define CM_N 256
+static uint32_t cm_t0[CM_N], cm_t1[CM_N], cm_out[CM_N], cm_gen[CM_N], cm_cur;
+
 static inline uint32_t to5551(uint32_t c, uint32_t abit) {
     return ((c & 0xF8) << 8) | ((c >> 5) & 0x7C0) | ((c >> 18) & 0x3E) | abit;
 }
@@ -1465,22 +1530,38 @@ static void off_rect(Off* o, float x0, float y0, float x1, float y1, int tile, f
     else if (cyc == CYC_COPY) { atest = (om_l & 3) != 0; aref = 0; }
     static const uint8_t white[4] = { 255, 255, 255, 255 };
     float us = (float)t->uls * 0.25f, vs = (float)t->ult * 0.25f;
+    if (cyc == CYC_FILL) {
+        for (int y = ys; y < ye; y++) {
+            uint8_t* row = o->px + (uint32_t)y * o->width * o->bpp;
+            for (int x = xs; x < xe; x++) {
+                if (o->bpp == 2) *(uint16_t*)(row + (((uint32_t)x * 2) ^ 2)) = (uint16_t)((x & 1) ? fill_color : fill_color >> 16);
+                else *(uint32_t*)(row + (uint32_t)x * 4) = fill_color;
+            }
+        }
+        goto done;
+    }
+    /* texels only where the combiner reads them; the results by texel pair (see cm_out) */
+    int uses = !textured ? 0 : cyc == CYC_COPY ? 1 : cc_texels(cyc == CYC_2);
+    cm_cur++;
     for (int y = ys; y < ye; y++) {
         uint8_t* row = o->px + (uint32_t)y * o->width * o->bpp;
+        uint32_t ty0 = 0, ty1 = 0;
+        if (uses && !flip) {                         /* the row's texel line, once */
+            int iv = (int)floorf(t0 + ((float)y - y0) * dtdy - vs);
+            ty0 = tile_coord(t, iv, 0); ty1 = tile_coord(t1, iv, 0);
+        }
         for (int x = xs; x < xe; x++) {
             uint32_t off = (uint32_t)x * o->bpp, c, abit = 1;
-            if (cyc == CYC_FILL) {
-                if (o->bpp == 2) *(uint16_t*)(row + (off ^ 2)) = (uint16_t)((x & 1) ? fill_color : fill_color >> 16);
-                else *(uint32_t*)(row + off) = fill_color;
-                continue;
-            }
             uint32_t tx0 = 0, tx1 = 0;
-            if (textured) {
+            if (uses) {
                 float fx = (float)x - x0, fy = (float)y - y0;
-                float u = s0 + (flip ? fy : fx) * dsdx - us, v = t0 + (flip ? fx : fy) * dtdy - vs;
-                int iu = (int)floorf(u), iv = (int)floorf(v);
-                tx0 = texel(t, tile_coord(t, iu, 1), tile_coord(t, iv, 0));
-                if (cyc != CYC_COPY) tx1 = texel(t1, tile_coord(t1, iu, 1), tile_coord(t1, iv, 0));
+                int iu = (int)floorf(s0 + (flip ? fy : fx) * dsdx - us);
+                if (flip) {
+                    int iv = (int)floorf(t0 + fx * dtdy - vs);
+                    ty0 = tile_coord(t, iv, 0); ty1 = tile_coord(t1, iv, 0);
+                }
+                if (uses & 1) tx0 = texel(t, tile_coord(t, iu, 1), ty0);
+                if (uses & 2) tx1 = texel(t1, tile_coord(t1, iu, 1), ty1);
             }
             if (cyc == CYC_COPY) {
                 c = tx0;
@@ -1488,7 +1569,12 @@ static void off_rect(Off* o, float x0, float y0, float x1, float y1, int tile, f
                 abit = (c >> 24) ? 1 : 0;
             } else {
                 uint8_t px[4];
-                cc_pixel(tx0, tx1, white, cyc == CYC_2, px);
+                uint32_t h = ((tx0 * 0x9E3779B1u) ^ (tx1 * 0x85EBCA77u)) >> 24;
+                if (cm_gen[h] == cm_cur && cm_t0[h] == tx0 && cm_t1[h] == tx1) memcpy(px, &cm_out[h], 4);
+                else {
+                    cc_pixel(tx0, tx1, white, cyc == CYC_2, px);
+                    cm_gen[h] = cm_cur; cm_t0[h] = tx0; cm_t1[h] = tx1; memcpy(&cm_out[h], px, 4);
+                }
                 if (atest && px[3] <= aref) continue;
                 if (blend) {
                     uint32_t d = o->bpp == 2 ? c5551(*(uint16_t*)(row + (off ^ 2))) : 0;
@@ -1502,6 +1588,7 @@ static void off_rect(Off* o, float x0, float y0, float x1, float y1, int tile, f
             else *(uint32_t*)(row + off) = (c & 255) << 24 | ((c >> 8) & 255) << 16 | ((c >> 16) & 255) << 8 | (c >> 24);
         }
     }
+done:
     off_mark(o, ys, ye);
     st.off_rects++;
     st.off_px += (uint32_t)((xe - xs) * (ye - ys));
@@ -1670,11 +1757,20 @@ static void load_block(uint32_t w0, uint32_t w1) {
             else { tw[0] = __builtin_bswap32(hi); tw[1] = __builtin_bswap32(lo); }
         }
     } else {
-        for (uint32_t i = 0; i < words; i++, acc += dxt) {
-            uint32_t* tw = (uint32_t*)(void*)&tmem[(dst + i * 8) & 0xFFF];
-            uint32_t hi = T32(src + i * 8), lo = T32(src + i * 8 + 4);
-            if ((acc >> 11) & 1) { tw[0] = __builtin_bswap32(lo); tw[1] = __builtin_bswap32(hi); }
-            else { tw[0] = __builtin_bswap32(hi); tw[1] = __builtin_bswap32(lo); }
+        /* runs from one source (a shadow row, RAM, past the end); the screen, unaligned loads and
+         * words split between two sources go word by word */
+        for (uint32_t i = 0; i < words; ) {
+            uint32_t k = (words - i) * 8, run = 0;
+            const uint8_t* b = NULL;
+            if (!rb && !(src & 3)) { b = src_run(src + i * 8, &k); run = k / 8; }
+            if (!run) run = 1, k = 0;
+            for (uint32_t j = 0; j < run; j++, i++, acc += dxt) {
+                uint32_t* tw = (uint32_t*)(void*)&tmem[(dst + i * 8) & 0xFFF], a = src + i * 8, hi = 0, lo = 0;
+                if (!k) { hi = T32(a); lo = T32(a + 4); }
+                else if (b) { hi = *(const uint32_t*)(const void*)(b + a); lo = *(const uint32_t*)(const void*)(b + a + 4); }
+                if ((acc >> 11) & 1) { tw[0] = __builtin_bswap32(lo); tw[1] = __builtin_bswap32(hi); }
+                else { tw[0] = __builtin_bswap32(hi); tw[1] = __builtin_bswap32(lo); }
+            }
         }
     }
     rb_px = NULL;
@@ -1712,8 +1808,14 @@ static void load_tile(uint32_t w0, uint32_t w1) {
                 tmem[((dst + i + 1) ^ sw) & 0xFFF] = (uint8_t)run[i / 2];
             }
         } else if (!shadow && src + rowbytes <= RDRAM_SIZE) {
-            const uint8_t* sp = g_rdram;
-            for (uint32_t i = 0; i < rowbytes; i++) tmem[((dst + i) ^ sw) & 0xFFF] = sp[(src + i) ^ 3];
+            tmem_copy(g_rdram, src, dst, sw, rowbytes);
+        } else if (!rb) {
+            for (uint32_t i = 0, k; i < rowbytes; i += k) {   /* by runs from one source */
+                k = rowbytes - i;
+                const uint8_t* b = src_run(src + i, &k);
+                if (b) tmem_copy(b, src + i, dst + i, sw, k);
+                else for (uint32_t j = 0; j < k; j++) tmem[((dst + i + j) ^ sw) & 0xFFF] = 0;
+            }
         } else {
             for (uint32_t i = 0; i < rowbytes; i++) tmem[((dst + i) ^ sw) & 0xFFF] = (uint8_t)T8(src + i);
         }
@@ -2079,6 +2181,10 @@ void gfx_report(void) {
          (unsigned)(gb_list_peak >> 10), (unsigned)gb_list_restarts, (unsigned)gb_dropped);
     gb_sync_us = 0; gb_list_restarts = 0; gb_dropped = 0;
 #endif
+    if (gb_wrong_target) {
+        LOGW(LOG_GFX, "%u frames ended with the GE drawing into another of the three pictures (they flicker)", (unsigned)gb_wrong_target);
+        gb_wrong_target = 0;
+    }
 #if MT_PROF
     {   /* the sampler's 1 ms samples while the renderer ran, by what it was doing */
         static const char* const name[GPH_N] = { "", "display list", "vertices", "matrices", "triangles", "rectangles",

@@ -28,6 +28,7 @@ static uint16_t* index_arena;
 static int index_used, arena_flushed;
 static uint32_t fb_rel[3], z_rel;
 static int draw_buf, inited, in_frame;
+static uint32_t vram_epoch = 1, vram_seen;   /* the GE may have written VRAM since gb_row last dropped the cache */
 static int synced_at = -1;            /* list size right after the last mid-frame wait */
 static uint32_t frames;
 static GbState cur;
@@ -39,7 +40,7 @@ static float proj[16] __attribute__((aligned(16)));
 
 /* Statistics for the log (gfx.c prints them). */
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target;
 
 int gb_init(void) {
     arena = memalign(64, ARENA_VERTS * sizeof(GbVertex));
@@ -104,7 +105,7 @@ void gb_begin(uint32_t clear) {
     sceGuStart(GU_DIRECT, list);
     synced_at = -1;
     in_frame = 1;
-    sceGuDrawBufferList(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);
+    sceGuDrawBuffer(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);   /* the library keeps it: see restart_list */
     sceGuScissor(0, 0, GB_W, GB_H);
     sceGuDepthMask(GU_TRUE);
     sceGuClearColor(clear);
@@ -121,14 +122,29 @@ void gb_begin(uint32_t clear) {
     arena_flushed = 0;
 }
 
+/* The GE runs what was sent, then the list starts again. sceGuStart sends the draw buffer the
+ * library was last given with sceGuDrawBuffer (DrawBufferList does not tell it): sent again here,
+ * or the rest of the frame would be drawn into another of the three pictures (flicker). The GE
+ * keeps the rest of its state; textures rewritten since (the per-frame area starts over after a
+ * wait) need its texture cache flushed. */
+static void restart_list(void) {
+    sceGuFinish();
+    uint64_t t0 = plat_time_us();
+    sceGuSync(0, 0);
+    gb_sync_us += plat_time_us() - t0;
+    sceGuStart(GU_DIRECT, list);
+    sceGuDrawBufferList(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);
+    sceGuTexFlush();
+    cur_valid = 0;
+    vram_epoch++;
+}
+
 /* Run what is queued and start a new list (the list is about to fill up). */
 static void list_check(void) {
     int used = sceGuCheckList();
     if ((uint32_t)used > gb_list_peak) gb_list_peak = (uint32_t)used;
     if (used < LIST_BYTES - 48 * 1024) return;
-    sceGuFinish();
-    sceGuSync(0, 0);
-    sceGuStart(GU_DIRECT, list);
+    restart_list();
     gb_list_restarts++;
 }
 
@@ -140,6 +156,9 @@ void gb_present(void) {
     sceGuSync(0, 0);
     gb_sync_us += plat_time_us() - t0;
     in_frame = 0;
+    vram_epoch++;
+    /* the GE's own draw-buffer register: the picture this frame went into (a wrong one = flicker) */
+    if ((sceGeGetCmd(0x9C) & 0xFFFFFFu) != (fb_rel[draw_buf] & 0xFFFFFFu)) gb_wrong_target++;
     sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
     draw_buf = (draw_buf + 1) % 3;
     frames++;
@@ -149,11 +168,7 @@ void gb_present(void) {
  * the game is drawing (it builds small images from it). No wait when nothing was sent since. */
 void gb_wait_gpu(void) {
     if (!in_frame || sceGuCheckList() == synced_at) return;
-    sceGuFinish();
-    uint64_t t0 = plat_time_us();
-    sceGuSync(0, 0);
-    gb_sync_us += plat_time_us() - t0;
-    sceGuStart(GU_DIRECT, list);
+    restart_list();
     synced_at = sceGuCheckList();
     gb_mid_syncs++;
 }
@@ -163,6 +178,15 @@ const uint32_t* gb_drawn(int* stride) {
     gb_wait_gpu();
     *stride = BUF_W;
     return (const uint32_t*)(0x44000000u + fb_rel[draw_buf]);
+}
+
+/* The same pixels through the data cache (VRAM at 0x04000000): read in 64-byte bursts instead of
+ * one bus read per uncached pixel. Lines cached before the GE last wrote are dropped first (the
+ * whole 16 KB cache, written back: once after each GE wait or frame, not per row). */
+const uint32_t* gb_row(const uint32_t* p, int n) {
+    (void)n;
+    if (vram_seen != vram_epoch) { sceKernelDcacheWritebackInvalidateAll(); vram_seen = vram_epoch; }
+    return (const uint32_t*)((uintptr_t)p & ~(uintptr_t)0x40000000u);
 }
 
 const uint32_t* gb_shown(int* stride) {

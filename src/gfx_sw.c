@@ -22,7 +22,7 @@ static float vcx, vcy, vhw, vhh;
 static int sx0, sy0, sx1 = GB_W, sy1 = GB_H;
 static uint32_t frames;
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target;
 
 static uint32_t shot_list[64];
 static int shot_n, shot_i;
@@ -94,6 +94,7 @@ static void write_png(const char* path) {
 
 static uint32_t shown[GB_W * GB_H];
 const uint32_t* gb_drawn(int* stride) { *stride = GB_W; return fb; }
+const uint32_t* gb_row(const uint32_t* p, int n) { (void)n; return p; }
 void gb_wait_gpu(void) {}
 const uint32_t* gb_shown(int* stride) {
     if (!frames) return NULL;

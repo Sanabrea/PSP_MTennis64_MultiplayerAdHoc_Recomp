@@ -50,7 +50,7 @@ PSP_CC   := $(PSPDEV)/bin/psp-gcc
 PSP_OUT  ?= build/psp
 PSP_CFLAGS := -O2 -G0 -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
 PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
-PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c)
+PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c) $(PSP_OUT)/rt/xlat_psp.o
 PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
                $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
 PSP_LIBS := -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lm
@@ -72,6 +72,10 @@ $(PSP_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 $(PSP_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) $(RT_FLAGS) $(INCS) -c $< -o $@
+
+$(PSP_OUT)/rt/xlat_psp.o: src/xlat_psp.S
+	@mkdir -p $(dir $@)
+	$(PSP_CC) -c $< -o $@
 
 $(PSP_OUT)/mt.elf: $(PSP_GEN_OBJS) $(PSP_RT_OBJS)
 	$(PSP_CC) $(PSP_LDFLAGS) -o $@ $^ $(PSP_LIBS)

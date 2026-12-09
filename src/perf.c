@@ -38,11 +38,15 @@ void perf_start(void) {
     window_reset();
 }
 
+static uint64_t f_excl0;
+static uint32_t xlat_seen;
+
 void perf_gfx_task(void) {
     uint64_t now = plat_time_us();
-    uint64_t cpu = (now - f_real0) - (g_perf.sleep_us - f_sleep0);
+    uint64_t cpu = (now - f_real0) - (g_perf.sleep_us - f_sleep0) - (g_perf.excl_us - f_excl0);
     f_real0 = now;
     f_sleep0 = g_perf.sleep_us;
+    f_excl0 = g_perf.excl_us;
     if (g_perf.gfx_tasks <= 1) return;   /* the first one includes the whole boot */
     w_frames++;
     tot_frames++;
@@ -56,7 +60,18 @@ void perf_gfx_task(void) {
 #define D(f) (unsigned long long)(g_perf.f - w0.f)
 #define MS(us) (unsigned)((us) / 1000), (unsigned)((us) / 100 % 10)
 
+/* Same on the PSP and the Mac: a PSP log can be checked against a Mac run (first 4 MiB, osMemSize
+ * skipped, 32-bit FNV-1a over words: about 10 ms on the PSP, not counted as game CPU time). */
+static uint32_t rdram_hash32(void) {
+    const uint32_t* w = (const uint32_t*)g_rdram;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < 0x400000u / 4; i++) if (i != 0x318 / 4) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
 static void report(void) {
+    g_perf.xlat_slow += mt_xlat_count - xlat_seen;
+    xlat_seen = mt_xlat_count;
     uint64_t real = plat_time_us() - w_real0, slept = g_perf.sleep_us - w0.sleep_us;
     uint64_t cpu = real > slept ? real - slept : 0;
     uint64_t avg = w_frames ? f_sum / w_frames : 0;
@@ -82,6 +97,9 @@ static void report(void) {
         LOGI(LOG_PERF, "ROM cache: %llu hits, %llu Memory Stick reads (%llu KB, %llu ms)", D(rom_hits), D(rom_misses),
              D(rom_misses) * 16, D(rom_miss_us) / 1000);
 
+    uint64_t th = plat_time_us();
+    uint32_t h32 = rdram_hash32();
+    LOGI(LOG_PERF, "RDRAM hash32 at VI %u: %08X (%u ms)", (unsigned)g_vi_count, (unsigned)h32, (unsigned)((plat_time_us() - th) / 1000));
 #ifdef MT_HOST
     /* Determinism check (host only: 8 MiB costs too much on the PSP): two runs must print the same hashes. */
     uint64_t h = 1469598103934665603ull;
@@ -110,8 +128,14 @@ static void report(void) {
     plat_writer_kick();
 }
 
-void perf_vi(void) {
-    if (g_vi_count - w_vi0 >= WINDOW_VIS) { report(); window_reset(); }
+uint64_t perf_vi(void) {
+    if (g_vi_count - w_vi0 < WINDOW_VIS) return 0;
+    uint64_t t = plat_time_us();
+    report();
+    window_reset();
+    uint64_t d = plat_time_us() - t;
+    g_perf.excl_us += d;
+    return d;
 }
 
 void perf_final(const char* why) {

@@ -104,6 +104,12 @@ Check: 3 emulated minutes with scripted input (`MT_PRESS`) give the same RDRAM h
 
 **Second pass:** FPU registers as locals too (649 functions; 7 that use `ctx->f_odd` keep them in `ctx`; a register used only as a 32-bit float syncs only its low word). Misaligned DMAs copy whole words put together from two ROM words. osMapTLB returns at once when the entry is unchanged. A suppressed `LOG_N` repeat costs one increment. Same check: 37 identical RDRAM hashes, also with the ROM streamed from the EBOOT. PSP code 8.47 → 8.90 MB: the out-of-line TLB slow paths now save FPU registers around their call.
 
+**PSP result of the second pass:** match windows 23.8 → 19.9 and 20.0 → 16.7 ms per game frame (frames over budget 11 → 3 and 4 → 1), game logic T4 18.5 → 15.0 ms. The profiling build did not speed up (T4 21.1 ms both times): its entry/exit hooks are C calls too and hid the gain.
+
+**Third pass: register-preserving TLB slow path** (`src/xlat_psp.S`). The disassembly of the top function showed the real cost: every memory access had an out-of-line C call to `mt_xlat_slow`, which clobbers the caller-saved registers, so GCC kept values on the stack. 5,083 of its 12,396 instructions were stack loads/stores, a third of them on the fast path. Now the slow path is an assembly stub reached with the address in `$v1` that preserves every other register (a rare C path saves them all), and `mt_xlat` is forced inline (GCC had outlined it at 1,795 sites). That function: 8,424 instructions, 993 stack loads/stores. PSP code 8.90 → 6.64 MB. The page table now holds `0x80000000 | physical page`, shared by the stub and the C path (Mac, runtime).
+
+To check the PSP itself, every PERF window logs `RDRAM hash32` on both platforms: a Mac run without input matched the PSP run of build 47838a5 in the TLB counts of all 31 windows, so the next PSP log can be compared hash by hash.
+
 **Profiling build** (`make psp-prof`, XMB title "Mario Tennis (profiling)"): game code compiled with `-finstrument-functions` keeps a shadow call stack per game thread; a thread above the game samples it every millisecond. `prof.txt` at exit; `tools/prof_report.py prof.txt build/psp-prof/mt.elf` gives self and inclusive time per game function (runtime and libgcc time counts for the game function that called it).
 
 **ROM-inside EBOOT starts 3 s faster:** the CRC32 is computed by `tools/make_psar.py` and stored as DATA.PSAR entry CRC1, so the PSP no longer reads all 16 MiB at every start (also 16 MiB less Memory Stick traffic). A cut-short EBOOT is caught by its size.
@@ -111,7 +117,7 @@ Check: 3 emulated minutes with scripted input (`MT_PRESS`) give the same RDRAM h
 ## Next steps
 
 1. **Measure the speed pass on the PSP** (PERF lines, "CPU per game frame" in a match) and read `prof.txt` from the profiling build.
-2. More speed where the profile points: background read-ahead of the next ROM block (simulated: game-thread misses 299 → 175 in 3 minutes), a register-preserving assembly stub for the TLB slow path (smaller code, no spills at ~60,000 access sites), the 2 MiB page table in `tlb.c`, the scheduler cost in call-heavy thread loops.
+2. More speed where the profile points: background read-ahead of the next ROM block (simulated: game-thread misses 299 → 175 in 3 minutes), the 2 MiB page table in `tlb.c`, the scheduler cost in call-heavy thread loops.
 3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

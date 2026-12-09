@@ -163,7 +163,7 @@ static void advance_time(void) {
             }
         }
         vi_on_retrace();
-        perf_vi();
+        slice_start += perf_vi();  /* the PERF report and RDRAM hash are not game CPU time */
         if (g_stop_vi && g_vi_count >= g_stop_vi) {
             perf_final("test length reached");
             log_close("test finished");

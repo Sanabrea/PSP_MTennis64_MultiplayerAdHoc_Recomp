@@ -77,6 +77,21 @@ gpr mt_xlat_slow(gpr address);
 #ifdef __cplusplus
 }
 #endif
+#if defined(__psp__) && !defined(MT_XLAT_C)
+/* PSP: the slow path is src/xlat_psp.S, reached with the address in $v1. It preserves every other
+ * register, so a memory access is not a call for the register allocator (with a C call, GCC spilled
+ * a third of the instructions of the hot functions to the stack). "memory": it reads the page table. */
+static inline __attribute__((always_inline)) gpr mt_xlat(gpr address) {
+    uint32_t a = (uint32_t)address;
+    if (__builtin_expect((a & 0xE0000000u) == 0x80000000u, 1)) {
+        return address;
+    }
+    register uint32_t v __asm__("$3") = a;
+    __asm__ __volatile__(".set push\n\t.set noreorder\n\tjal mt_xlat_stub\n\tnop\n\t.set pop"
+                         : "+r"(v) : : "$31", "memory");
+    return v;
+}
+#else
 static inline gpr mt_xlat(gpr address) {
     uint32_t a = (uint32_t)address;
     if (__builtin_expect((a & 0xE0000000u) == 0x80000000u, 1)) {
@@ -84,6 +99,7 @@ static inline gpr mt_xlat(gpr address) {
     }
     return mt_xlat_slow(address);
 }
+#endif
 #define MT_XLAT(addr) mt_xlat((gpr)(addr))
 // Function-pointer variant: same translation, but routed through mt_xlat_func_slow (mt_tlb.cpp) so
 // calls into TLB-mapped code can be logged.

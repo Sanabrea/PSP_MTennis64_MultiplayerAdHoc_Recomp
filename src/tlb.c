@@ -11,38 +11,47 @@
 #define UNMAPPED 0xFFFFFFFFu
 #define TLB_ENTRIES 32
 
-static uint32_t page_table[KUSEG_PAGES];      /* virtual page -> physical page base (2 MiB) */
+/* virtual page -> 0x80000000 | physical page, or UNMAPPED (2 MiB). Read by src/xlat_psp.S too. */
+uint32_t mt_page_table[KUSEG_PAGES];
+uint32_t mt_xlat_count;                        /* slow-path translations (PERF "TLB slow path") */
 static struct { uint32_t vaddr, size, pagemask, even, odd; } entries[TLB_ENTRIES];
 
 void tlb_reset(void) {
-    memset(page_table, 0xFF, sizeof(page_table));
+    memset(mt_page_table, 0xFF, sizeof(mt_page_table));
     memset(entries, 0, sizeof(entries));
 }
 
 static void map_range(uint32_t vaddr, uint32_t size, uint32_t phys) {
     for (uint32_t off = 0; off < size; off += 1u << PAGE_SHIFT) {
         uint32_t page = (vaddr + off) >> PAGE_SHIFT;
-        if (page < KUSEG_PAGES) page_table[page] = (phys + off) & ~((1u << PAGE_SHIFT) - 1);
+        if (page < KUSEG_PAGES) mt_page_table[page] = 0x80000000u | ((phys + off) & ~((1u << PAGE_SHIFT) - 1));
     }
 }
 
 static void unmap_range(uint32_t vaddr, uint32_t size) {
     for (uint32_t off = 0; off < size; off += 1u << PAGE_SHIFT) {
         uint32_t page = (vaddr + off) >> PAGE_SHIFT;
-        if (page < KUSEG_PAGES) page_table[page] = UNMAPPED;
+        if (page < KUSEG_PAGES) mt_page_table[page] = UNMAPPED;
     }
+}
+
+/* Unmapped KUSEG pages and 0xC0000000 and up (never seen so far). Called by mt_xlat_slow and by
+ * src/xlat_psp.S, which has saved every register. */
+gpr mt_xlat_rare(gpr address) {
+    uint32_t a = (uint32_t)address;
+    LOG_N(32, LV_ERROR, LOG_TLB, "access to unmapped address 0x%08X (redirected to a spare page)", (unsigned)a);
+    return A(0x80000000u | TRASH_PHYS | (a & ((1u << PAGE_SHIFT) - 1)));
 }
 
 gpr mt_xlat_slow(gpr address) {
     uint32_t a = (uint32_t)address;
-    g_perf.xlat_slow++;
+    mt_xlat_count++;
     if ((a & 0xE0000000u) == 0xA0000000u) return A(a - 0x20000000u);        /* KSEG1 -> KSEG0 */
     if (a < 0x80000000u) {
-        uint32_t phys = page_table[a >> PAGE_SHIFT];
-        if (phys != UNMAPPED) return A(0x80000000u | phys | (a & ((1u << PAGE_SHIFT) - 1)));
+        uint32_t p = mt_page_table[a >> PAGE_SHIFT];
+        if (p != UNMAPPED) return A(p | (a & ((1u << PAGE_SHIFT) - 1)));
     }
-    LOG_N(32, LV_ERROR, LOG_TLB, "access to unmapped address 0x%08X (redirected to a spare page)", (unsigned)a);
-    return A(0x80000000u | TRASH_PHYS | (a & ((1u << PAGE_SHIFT) - 1)));
+    return mt_xlat_rare(address);
 }
 
 gpr mt_xlat_func_slow(gpr address) {

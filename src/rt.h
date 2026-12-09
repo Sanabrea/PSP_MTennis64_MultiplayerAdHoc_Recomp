@@ -93,7 +93,7 @@ void input_poll(void);
 
 /* perf.c */
 typedef struct {
-    uint64_t switches, spins, xlat_slow, irq_dropped;
+    uint64_t switches, spins, xlat_slow, irq_dropped, excl_us;
     uint64_t dma_count, dma_bytes, dma_us;
     uint64_t loads, load_us, code_loads;
     uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;
@@ -104,7 +104,8 @@ typedef struct {
 extern Perf g_perf;
 void perf_start(void);
 void perf_gfx_task(void);
-void perf_vi(void);
+uint64_t perf_vi(void);                  /* returns the time it spent (not game CPU time) */
+extern uint32_t mt_xlat_count;
 void perf_final(const char* why);
 void perf_thread_cpu(int id, uint64_t us);
 

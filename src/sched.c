@@ -142,9 +142,10 @@ static void advance_time(void) {
         if (!plat_unpaced()) {
             uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
             if (now < target) {
-                uint32_t d = (uint32_t)(target - now);
-                plat_sleep_us(d);
+                plat_sleep_us((uint32_t)(target - now));
+                uint64_t d = plat_time_us() - now;
                 g_perf.sleep_us += d;
+                slice_start += d;      /* pacing sleep is not the current thread's CPU time */
             } else if (now > target + 100000) {
                 real_base = now - (uint64_t)g_vi_count * 1000000ull / 60;   /* far behind: stop trying to catch up */
                 g_perf.late_vis++;

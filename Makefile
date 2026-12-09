@@ -20,19 +20,29 @@ export PATH := $(PSPDEV)/bin:$(PATH)
 
 BUILD_ID := $(shell git describe --always --dirty 2>/dev/null || echo dev)
 GEN_SRCS := $(wildcard $(GEN)/funcs_*.c)
+# XFORM=1 (default): N64 registers as 32-bit locals (tools/regs_local.py). XFORM=0: N64Recomp's
+# output as is (64-bit registers in memory), kept to check that both leave the same game RAM.
+XFORM    ?= 1
+XF_DIR   := build/xform/$(notdir $(GEN))
+ifeq ($(XFORM),1)
+GEN_IN   := $(XF_DIR)
+else
+GEN_IN   := $(GEN)
+endif
+GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
 RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c
 INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
 # removes the recompiler's per-instruction float-register asserts.
-GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h
+GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h -DMT_XFORM=$(XFORM)
 RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"' $(EXTRA)
 
 # ---------------------------------------------------------------- PSP
 PSP_CC   := $(PSPDEV)/bin/psp-gcc
 PSP_OUT  ?= build/psp
 PSP_CFLAGS := -O2 -G0 -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
-PSP_GEN_OBJS := $(patsubst $(GEN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_SRCS))
+PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
 PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c)
 PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
                $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
@@ -42,11 +52,16 @@ PSP_LIBS := -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -l
 all: psp
 psp: $(PSP_OUT)/EBOOT.PBP
 
-$(PSP_OUT)/gen/%.o: $(GEN)/%.c include/recomp.h
+$(XF_DIR)/%.c: $(GEN)/%.c tools/regs_local.py
 	@mkdir -p $(dir $@)
-	$(PSP_CC) $(PSP_CFLAGS) $(GEN_FLAGS) $(INCS) -c $< -o $@
+	python3 tools/regs_local.py $< $@
 
-$(PSP_OUT)/rt/%.o: src/%.c src/*.h include/recomp.h
+# -mno-check-zero-division: the N64 does not trap on a zero divisor (MT_DIV32 handles it).
+$(PSP_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
+	@mkdir -p $(dir $@)
+	$(PSP_CC) $(PSP_CFLAGS) -mno-check-zero-division $(GEN_FLAGS) $(INCS) -c $< -o $@
+
+$(PSP_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) $(RT_FLAGS) $(INCS) -c $< -o $@
 
@@ -87,14 +102,14 @@ size: $(PSP_OUT)/mt.elf
 # ---------------------------------------------------------------- desktop test build
 HOST_OUT ?= build/host
 HOST_CC  := cc
-HOST_GEN_OBJS := $(patsubst $(GEN)/%.c,$(HOST_OUT)/gen/%.o,$(GEN_SRCS))
+HOST_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(HOST_OUT)/gen/%.o,$(GEN_C))
 HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.c)
 
-$(HOST_OUT)/gen/%.o: $(GEN)/%.c include/recomp.h
+$(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 $(GEN_FLAGS) $(INCS) -c $< -o $@
 
-$(HOST_OUT)/rt/%.o: src/%.c src/*.h include/recomp.h
+$(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@
 

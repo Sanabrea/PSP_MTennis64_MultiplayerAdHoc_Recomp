@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Rewrites one N64Recomp output file (funcs_N.c) for the PSP's 32-bit CPU.
+
+N64Recomp keeps every MIPS register in the context struct as a 64-bit value (ctx->rN). On a 32-bit
+CPU each access then costs two loads or stores, and because the registers live in memory the
+compiler cannot keep them in its own registers across the game's RDRAM stores (any store may alias).
+
+This rewrite, per function:
+  * N64 registers become local variables, 32-bit (uint32_t) unless the function really uses 64-bit
+    registers (only 11 of 2197 do: long-long helpers and two copy/fill routines, recognised from the
+    original MIPS mnemonics in the comments). Those keep 64-bit locals (include/mode64_begin.h).
+  * The callee and the runtime read and write registers through ctx, so before every call and
+    return the locals written since the last call are stored to ctx, and after every call the
+    locals read later are loaded again. Both sets come from a data-flow analysis over the
+    function's gotos, if blocks and jump tables (registers written since the last sync on some path;
+    registers live after the call), so this costs only what is needed. The MIPS o32 ABI never keeps
+    a 64-bit value in a register across a call, so ctx itself is 32-bit.
+  * Signed and unsigned 32-bit divisions become plain 32-bit divisions with the N64's results for a
+    zero divisor (N64Recomp emits a 64-bit division: a slow libgcc call on the PSP).
+
+The result must leave the game's RAM byte for byte as the untransformed build does (Makefile:
+make host XFORM=0, then compare the RDRAM hash lines of two runs).
+
+usage: regs_local.py in.c out.c
+"""
+import re
+import sys
+
+D64 = {'ld', 'sd', 'ldl', 'ldr', 'sdl', 'sdr', 'lld', 'scd', 'dadd', 'daddi', 'daddiu', 'daddu',
+       'dsub', 'dsubu', 'dsll', 'dsll32', 'dsllv', 'dsrl', 'dsrl32', 'dsrlv', 'dsra', 'dsra32',
+       'dsrav', 'dmult', 'dmultu', 'ddiv', 'ddivu', 'dmfc1', 'dmtc1'}
+
+FUNC_RE = re.compile(r'^RECOMP_FUNC void (\w+)\(uint8_t\* rdram, recomp_context\* ctx\) \{\n(.*?)\n;\}\n', re.S | re.M)
+CALL_RE = re.compile(r'^(\s*)(?:[A-Za-z_]\w*|LOOKUP_FUNC\([^;]*\))\(rdram, ctx\);\s*$')
+RET_RE = re.compile(r'^(\s*)return;\s*$')
+DIV_RE = re.compile(r'lo = S32\(S64\(S32\((.+?)\)\) / S64\(S32\((.+?)\)\)\); hi = S32\(S64\(S32\(\1\)\) % S64\(S32\(\2\)\)\);')
+DIVU_RE = re.compile(r'lo = S32\(U32\((.+?)\) / U32\((.+?)\)\); hi = S32\(U32\(\1\) % U32\(\2\)\);')
+LABEL_RE = re.compile(r'^\s*(\w+):\s*$')
+IF_RE = re.compile(r'^if \(.*\) \{$')
+SWITCH_RE = re.compile(r'^switch \(.*\) \{$')
+CASE_RE = re.compile(r'^case \d+: goto (\w+); break;$')
+GOTO_RE = re.compile(r'^goto (\w+);$')
+ASSIGN_RE = re.compile(r'(?:^|;)\s*r(\d+)\s*=(?!=)')
+DECL = ('    uint64_t hi = 0, lo = 0, result = 0;', '    int c1cs = 0;')
+
+stats = {'funcs': 0, 'mode64': 0, 'calls': 0, 'divs': 0, 'stores': 0, 'loads': 0}
+
+
+def transform(name, body):
+    lines = body.split('\n')
+    if tuple(lines[:2]) != DECL:
+        raise SystemExit(f'{name}: unexpected declarations {lines[:2]!r}')
+    mnems = set(re.findall(r'// 0x[0-9A-F]+: (\w+)', body))
+    mode64 = bool(mnems & D64)
+    if re.search(r'(?<![>\w])r\d+\b', re.sub(r'//.*', '', body)):
+        raise SystemExit(f'{name}: an identifier rN already exists')
+    if '&ctx->r' in body or 'ctx->r0' in body:
+        raise SystemExit(f'{name}: register taken by address or r0 used')
+
+    code = [re.sub(r'ctx->r(\d+)', r'r\1', l) if not l.lstrip().startswith('//') else l for l in lines[2:]]
+    used = sorted({int(n) for l in code if not l.lstrip().startswith('//') for n in re.findall(r'\br(\d+)\b', l)})
+    written = sorted({int(n) for l in code if not l.lstrip().startswith('//')
+                      for n in re.findall(r'\br(\d+)\s*=(?!=)', l)})
+
+    if not mode64:
+        new = []
+        for l in code:
+            l2 = DIV_RE.sub(r'MT_DIV32(\1, \2);', l)
+            l2 = DIVU_RE.sub(r'MT_DIVU32(\1, \2);', l2)
+            if l2 != l:
+                stats['divs'] += 1
+            new.append(l2)
+        code = new
+
+    if mode64:
+        load = lambda n: f'r{n} = (int32_t)ctx->r{n};'
+        store = lambda n: f'ctx->r{n} = (uint32_t)r{n};'
+        decl = ['    uint64_t hi = 0, lo = 0, result = 0;', '    int c1cs = 0;', '    uint8_t* const mt_rb = rdram - 0x80000000u;']
+        if used:
+            decl.append('    uint64_t ' + ', '.join(f'r{n} = (int32_t)ctx->r{n}' for n in used) + ';')
+    else:
+        load = lambda n: f'r{n} = ctx->r{n};'
+        store = lambda n: f'ctx->r{n} = r{n};'
+        decl = ['    uint32_t hi = 0, lo = 0;', '    uint64_t result = 0;', '    int c1cs = 0;', '    uint8_t* const mt_rb = rdram - 0x80000000u;']
+        if used:
+            decl.append('    uint32_t ' + ', '.join(f'r{n} = ctx->r{n}' for n in used) + ';')
+    # ---- data flow over the function's control flow graph (one node per line) ----
+    n = len(code)
+    labels = {}
+    for i, l in enumerate(code):
+        m = LABEL_RE.match(l)
+        if m:
+            labels[m.group(1)] = i
+    succ = [[] for _ in range(n)]
+    kind = ['stmt'] * n
+    stack = []
+    for i, l in enumerate(code):
+        t = l.strip()
+        if t.startswith('//') or not t:
+            succ[i] = [i + 1]
+            continue
+        if IF_RE.match(t) or SWITCH_RE.match(t):
+            stack.append(i)
+            kind[i] = 'switch' if t.startswith('switch') else 'if'
+            continue
+        if t == '}':
+            o = stack.pop()
+            if kind[o] == 'if':
+                succ[o] = [o + 1, i]
+            succ[i] = [i + 1]
+            continue
+        m = CASE_RE.match(t)
+        if m:
+            succ[i] = [labels[m.group(1)]]
+            succ[stack[-1]].append(labels[m.group(1)])
+            continue
+        if t.startswith('default: switch_error('):
+            succ[i] = []
+            continue
+        m = GOTO_RE.match(t)
+        if m:
+            succ[i] = [labels[m.group(1)]]
+            continue
+        if RET_RE.match(l):
+            kind[i] = 'ret'
+            continue
+        if CALL_RE.match(l):
+            kind[i] = 'call'
+        succ[i] = [i + 1]
+    if stack:
+        raise SystemExit(f'{name}: unbalanced braces')
+    END = n                                     # falling off the end: a return
+    succ = [[j if j < n else END for j in ss] for ss in succ] + [[]]
+    kind.append('ret')
+    uses = [0] * (n + 1)
+    defs = [0] * (n + 1)
+    for i, l in enumerate(code):
+        t = l.strip()
+        if t.startswith('//'):
+            continue
+        targets = [int(x) for x in ASSIGN_RE.findall(t)]
+        allr = [int(x) for x in re.findall(r'\br(\d+)\b', t)]
+        for x in targets:
+            defs[i] |= 1 << x
+            allr.remove(x)
+        for x in allr:
+            uses[i] |= 1 << x
+    preds = [[] for _ in range(n + 1)]
+    for i, ss in enumerate(succ):
+        for j in ss:
+            preds[j].append(i)
+    # dirty: registers written since the last sync with ctx (forward, may)
+    din = [0] * (n + 1)
+    dout = [0] * (n + 1)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n + 1):
+            d = 0
+            for p in preds[i]:
+                d |= dout[p]
+            o = 0 if kind[i] == 'call' else d | defs[i]
+            if d != din[i] or o != dout[i]:
+                din[i], dout[i], changed = d, o, True
+    # liveness of the locals (backward). A call or return reads the dirty locals (its stores); a
+    # call redefines every local (the reloads after it).
+    lin = [0] * (n + 1)
+    lout = [0] * (n + 1)
+    ALL = (1 << 32) - 1
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n, -1, -1):
+            o = 0
+            for j in succ[i]:
+                o |= lin[j]
+            if kind[i] == 'call':
+                li = din[i] | uses[i]
+            elif kind[i] == 'ret':
+                li = din[i] | uses[i]
+            else:
+                li = uses[i] | (o & ~defs[i] & ALL)
+            if o != lout[i] or li != lin[i]:
+                lout[i], lin[i], changed = o, li, True
+
+    regs = lambda mask: [x for x in range(1, 32) if mask >> x & 1]
+    entry = regs(lin[0]) if n else []
+    others = [x for x in used if x not in entry]
+    t = 'uint64_t' if mode64 else 'uint32_t'
+    if entry:
+        decl.pop() if used else None  # the register line added above
+        init = ', '.join((f'r{x} = (int32_t)ctx->r{x}' if mode64 else f'r{x} = ctx->r{x}') for x in entry)
+        decl.append(f'    {t} {init}' + (', ' + ', '.join(f'r{x}' for x in others) if others else '') + ';')
+    elif used:
+        decl.pop()
+        decl.append(f'    {t} ' + ', '.join(f'r{x}' for x in used) + ';')
+
+    out = []
+    for i, l in enumerate(code):
+        ind = re.match(r'\s*', l).group(0)
+        if kind[i] == 'call':
+            stats['calls'] += 1
+            st = regs(din[i])
+            ld = regs(lout[i])
+            stats['stores'] += len(st)
+            stats['loads'] += len(ld)
+            if st:
+                out.append(ind + ' '.join(store(x) for x in st))
+            out.append(l)
+            if ld:
+                out.append(ind + ' '.join(load(x) for x in ld))
+            continue
+        if kind[i] == 'ret':
+            st = regs(din[i])
+            if st:
+                out.append(ind + ' '.join(store(x) for x in st))
+        out.append(l)
+    st = regs(din[n])
+    if st:
+        out.append('    ' + ' '.join(store(x) for x in st))   # falling off the end
+
+    stats['funcs'] += 1
+    stats['mode64'] += mode64
+    text = f'RECOMP_FUNC void {name}(uint8_t* rdram, recomp_context* ctx) {{\n' + '\n'.join(decl + out) + '\n;}\n'
+    if mode64:
+        text = '#include "mode64_begin.h"\n' + text + '#include "mode64_end.h"\n'
+    return text
+
+
+def main():
+    src, dst = sys.argv[1], sys.argv[2]
+    s = open(src).read()
+    pieces, pos = [], 0
+    for m in FUNC_RE.finditer(s):
+        pieces.append(s[pos:m.start()])
+        pieces.append(transform(m.group(1), m.group(2)))
+        pos = m.end()
+    pieces.append(s[pos:])
+    if s.count('RECOMP_FUNC void ') != stats['funcs']:
+        raise SystemExit(f'{src}: {s.count("RECOMP_FUNC void ")} functions, {stats["funcs"]} transformed')
+    open(dst, 'w').write(''.join(pieces))
+    if '-v' in sys.argv:
+        print(src, stats)
+
+
+if __name__ == '__main__':
+    main()

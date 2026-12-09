@@ -19,6 +19,10 @@ PSPSDK   := $(PSPDEV)/psp/sdk
 export PATH := $(PSPDEV)/bin:$(PATH)
 
 BUILD_ID := $(shell git describe --always --dirty 2>/dev/null || echo dev)
+# game.c and prof.c print the build id. build/build-id.txt is rewritten only when the id changes (a
+# commit) and those two objects depend on it, so a log never shows the id of an older commit.
+BUILD_ID_FILE := build/build-id.txt
+$(shell mkdir -p build && (test "$$(cat $(BUILD_ID_FILE) 2>/dev/null)" = '$(BUILD_ID)' || echo '$(BUILD_ID)' > $(BUILD_ID_FILE)))
 GEN_SRCS := $(wildcard $(GEN)/funcs_*.c)
 # XFORM=1 (default): N64 registers as 32-bit locals (tools/regs_local.py). XFORM=0: N64Recomp's
 # output as is (64-bit registers in memory), kept to check that both leave the same game RAM.
@@ -73,6 +77,7 @@ $(PSP_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) $(RT_FLAGS) $(INCS) -c $< -o $@
 
+$(PSP_OUT)/rt/game.o $(PSP_OUT)/rt/prof.o: $(BUILD_ID_FILE)
 $(PSP_OUT)/rt/xlat_psp.o: src/xlat_psp.S
 	@mkdir -p $(dir $@)
 	$(PSP_CC) -c $< -o $@
@@ -122,6 +127,7 @@ $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
 
+$(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o: $(BUILD_ID_FILE)
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@

@@ -118,14 +118,29 @@ Not done, measured first: a read-ahead thread for the ROM cache. In the d4c5eec 
 
 The profiling build also profiles the first match of the title demo separately (VI 1500–2100, the same game work in every run without input) and counts calls there: `prof_report.py` prints that table with µs per call, and `--compare a.txt a.elf b.txt b.elf` shows two builds side by side.
 
+**PSP result of the fourth pass (1a7c2e5):** RDRAM hash32 identical to a Mac run of the same build in all 41 windows (profiling build: 36), TLB counts identical in all 40 complete windows. CPU per game frame summed over 34 comparable windows −9.7% against d4c5eec (game logic T4 −10.4%, audio thread T3 −13.7%); every window got faster: match windows 21.6 → 18.6, 18.0 → 15.5, 18.1 → 15.6, 20.6 → 17.5 ms. Free memory after loading 7.8 → 9.9 MB. The RDRAM hash takes 37 ms (was 56), memory-bound. (The normal build's log said `598a6c8-dirty`: the build id was compiled into game.o and only refreshed when game.c changed. Fixed: `build/build-id.txt`.)
+
+**Match-window profile of 1a7c2e5** (VI 1500–2100, 5,665 game samples, 73% game logic; self time, calls, µs per call including the profiler's own per-call cost):
+
+| Function | Self | Calls | µs/call | What it is |
+|---|---|---|---|---|
+| 80046B60 | 17.2% | 162,077 | 6.0 | libultra `guMtxCatF` (4×4 float matrix product, temp on the stack, then copied) |
+| seg19 802ED7E0 | 9.7% | 29,145 | 18.8 | linear scan of a word table at 0x802F55F0 (each load pays the TLB check) |
+| seg462 800E5ED8 | 8.6% | 210 | 2,319 | large game-logic function |
+| seg31 800CB470 | 8.0% | 2,150 | 211 | large float function (stack frame 0xD68) |
+| 8003A128 | 6.5% | 102,581 | 3.6 | float matrix setup (calls normalize and identity) |
+| 80046A60, 80046D80 (sqrt.s), 800385B4, 80039DE8, 80046F20, 80046EC0, 80046A00 | 1.3–2.6% each | 50k–213k each | 0.7–2.6 | small float helpers: identity matrices, normalize, point transform |
+
+About a third of the game-logic samples are small libultra-style float routines called hundreds of times per frame. Native versions (same single-precision operations in the same order, so the RAM stays byte-identical, and the matrix base checked once instead of on every load) are the next speed step.
+
 **Profiling build** (`make psp-prof`, XMB title "Mario Tennis (profiling)"): game code compiled with `-finstrument-functions` keeps a shadow call stack per game thread; a thread above the game samples it every millisecond. `prof.txt` at exit; `tools/prof_report.py prof.txt build/psp-prof/mt.elf` gives self and inclusive time per game function (runtime and libgcc time counts for the game function that called it).
 
 **ROM-inside EBOOT starts 3 s faster:** the CRC32 is computed by `tools/make_psar.py` and stored as DATA.PSAR entry CRC1, so the PSP no longer reads all 16 MiB at every start (also 16 MiB less Memory Stick traffic). A cut-short EBOOT is caught by its size.
 
 ## Next steps
 
-1. **Measure the fourth pass on the PSP** (PERF lines, "CPU per game frame" in the match windows; the match-window table of `prof.txt`).
-2. More speed where the profile points: the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`, the scheduler cost in call-heavy thread loops.
+1. Optional speed step: native `guMtxCatF` and the other small float routines of the table above (check: identical RDRAM hashes on the Mac, scripted and without input).
+2. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
 3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

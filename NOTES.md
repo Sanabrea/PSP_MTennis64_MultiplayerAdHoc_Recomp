@@ -137,10 +137,22 @@ About a third of the game-logic samples are small libultra-style float routines 
 
 **ROM-inside EBOOT starts 3 s faster:** the CRC32 is computed by `tools/make_psar.py` and stored as DATA.PSAR entry CRC1, so the PSP no longer reads all 16 MiB at every start (also 16 MiB less Memory Stick traffic). A cut-short EBOOT is caught by its size.
 
+## Graphics G1 (2026-12-09)
+
+Written for this port rather than taken from MK64 Portable (its renderer is built around the decomp's
+`gfx_pc.c`; here the display lists come straight from the game's RAM). Same ideas where they apply.
+
+- `src/gfx.c`: F3DEX2 interpreter called from `osSpTaskStartGo` for each M_GFXTASK. Reads the game's RAM like the RSP (physical addresses, 16 segments) and **never writes it**: 41 of 41 RDRAM hashes of a 210 s run without input match the build without graphics.
+  Vertices are transformed to camera space on the CPU (skinned models mix matrices in one triangle); lighting, texgen and fog alpha as the RSP does; near, far and a 4x guard band clipped on the CPU (the GE drops triangles that leave its depth range). TMEM emulated (LOADBLOCK odd-line swap, LOADTILE, LOADTLUT), tiles decoded to RGBA8888 (mirroring expanded) and cached by a hash of the TMEM bytes (2 MB budget, least recently used out). Colour combiner: both cycles evaluated as `texel * M + K` per channel, then drawn as the GE's MODULATE, ADD, BLEND (uniform M + K), DECAL (`(T - X) * Ta + X`) or MODULATE with an approximation (logged).
+- `src/gfx_gu.c`: the GE. Three 512x272 RGBA8888 buffers (triple buffering, no wait for vblank) + 16-bit depth in VRAM, textures in RAM, a 512 KB display list run while it is built (vertices and indices written back from the cache before each draw), `sceGuSync` at the end of each frame.
+- `src/gfx_sw.c`: the Mac's stand-in for the GE (same projection, depth, texture functions, blending) with PNG screenshots: `MT_SHOTS="600,1800"` or `MT_SHOT_EVERY=300`; `MT_GFX_NULL=1` draws nothing (measures gfx.c alone: 0.1-0.2 ms per frame on the Mac); `MT_ASPECT=wide|43|stretch`.
+- **The picture.** The game renders 384x224 but the video interface shows only x 0-303 of it (`osViSetXScale(0.792)`) from line 1 (swap address + 0x80 + mode origin 0x280 = one line), 222 lines on a 597-dot-wide area: a 1.34:1 picture. Widescreen as in MK64 Portable: the 3D gets a wider field of view (projection x scaled by 365/480) instead of being stretched; 2D keeps its proportions, centred, clipped to the visible area; fills and scissors that span the whole N64 width span the PSP's. Frames that draw a 2D background before any triangle (menus) keep their 3D inside the 4:3 picture, or models off the N64 screen would show in the bars. MK64 Portable also pins race-HUD elements to the screen edge they were designed against; to decide for the match HUD once it is seen on the PSP.
+- **Screens:** the screen buffers are 0x382000, 0x3AC000, 0x3D6000; the depth buffer 0x000400 is cleared as a colour image. Not drawn yet: 0x0D7C10 (32 wide, from the intro on) and 0x229CC0 (304 wide, character select), images the game draws and then uses as textures.
+
 ## Next steps
 
-1. Optional speed step: native `guMtxCatF` and the other small float routines of the table above (check: identical RDRAM hashes on the Mac, scripted and without input).
-2. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
-3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
+1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
+2. Optional speed step: native `guMtxCatF` and the other small float routines of the table above (check: identical RDRAM hashes on the Mac, scripted and without input).
+3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

@@ -40,6 +40,7 @@ The emulated retrace count (`f…`) is the same on both PSPs for the same moment
 | PERF | Timing report, every 5 emulated seconds (see below) |
 | NET | Ad hoc (reserved; see "Ad hoc" below) |
 | TRC | Trace builds only: first call of each game function, last 64 calls of each thread |
+| GFX | Renderer: start, the video mode and picture shape, each image the game draws into (once), each colour combiner and how the GE draws it (the first 60), unknown commands, out-of-memory |
 | ERR | Fatal errors |
 
 Busy lines are capped. After the first N lines from one place, the log prints `(further messages from file:line suppressed)`, and the end of the log lists how many were suppressed from each place.
@@ -59,6 +60,7 @@ PERF switches 3900, spin yields 750, TLB slow path 32257, DMA 209 (104 KB, 3 ms)
 - **CPU by game thread** shows which game thread costs what. T4 is the game logic, T3 audio, T6 controllers, T17–T19 the frame scheduler, T1 idle.
 - **TLB slow path** counts memory accesses outside KSEG0 that went through the software TLB.
 - **RDRAM hash32** (every window, PSP and Mac): a 32-bit hash of the first 4 MiB of game RAM. A PSP run and a Mac run with the same input print the same values, so a PSP log proves the PSP computes exactly what the Mac build does (`MT_SECONDS=160 ./build/host/mt_host` without `MT_PRESS` matches a PSP run where nobody touches the controls). It takes about 37 ms on the PSP (56 ms before it used 4 interleaved lanes in build 1a7c2e5; the values changed then, so compare a PSP log only with a Mac run of the same build) and is not counted as game CPU. The Mac build also prints the older 64-bit `RDRAM hash`, used against the baseline build.
+- **GFX** (two or three lines): renderer cost (ms per graphics task, measured apart and not counted as game CPU), frames shown and how many of them kept their 3D in the 4:3 picture because they start with a 2D background (menus), commands, vertices, triangles (culled, outside the screen, clipped on the CPU), rectangles, batches; textures decoded and reused, cache size, triangles skipped because they go into images the game reuses as textures (not drawn yet), vertex store peak per frame. On the PSP also how long each frame waited for the GE to finish, the display list peak and the triangles dropped for lack of index space (should be 0).
 - **ROM cache** (only when the 16 MB ROM doesn't fit in memory, as on a PSP without extended memory): reads served from the 2 MB cache, and reads that had to go to the Memory Stick (16 KB each) with their time. After boot there should be only a few per 5 seconds.
 
 The PSP screen shows the same summary.

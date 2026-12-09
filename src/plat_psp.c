@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "gfx.h"
+#include "gfx_be.h"
 
 PSP_MODULE_INFO("MarioTennis", PSP_MODULE_USER, 0, 1);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
@@ -132,6 +134,7 @@ const char* plat_eboot_path(void) { return eboot[0] ? eboot : NULL; }
 int plat_unpaced(void) { return 0; }
 
 void plat_status(int line, const char* text) {
+    if (gfx_active()) return;           /* the screen shows the game */
     char buf[69];
     snprintf(buf, sizeof(buf), "%-67s", text);
     pspDebugScreenSetXY(0, line * 2);
@@ -189,6 +192,7 @@ void* plat_alloc_big(uint32_t size, const char* name) {
 void plat_exit(int code) { (void)code; safe_exit(NULL, NULL); }
 
 void plat_wait_exit(const char* msg) {
+    if (gfx_active()) gb_text_mode();   /* stop the GE and give the screen back to the text */
     pspDebugScreenSetTextColor(0xFF6060FF);
     pspDebugScreenSetXY(0, 22);
     pspDebugScreenPrintf("Error: %.60s\n", msg);

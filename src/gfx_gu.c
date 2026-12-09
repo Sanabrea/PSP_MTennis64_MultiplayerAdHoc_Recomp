@@ -1,0 +1,251 @@
+/* The PSP's GE as gfx.c's backend (sceGu). See gfx_be.h for what each call must do.
+ *
+ * VRAM (2 MiB): three 512x272 RGBA8888 colour buffers (triple buffering: a finished frame waits for
+ * the next vblank without making the game wait) and a 16-bit depth buffer. Textures stay in RAM.
+ * The display list runs while it is built (GU_DIRECT moves the GE's stall address at each draw),
+ * so vertices and indices are written back from the CPU cache before each draw command; the
+ * frame ends with sceGuSync, so the next frame may reuse the vertex store and evicted textures. */
+#include <pspdisplay.h>
+#include <pspge.h>
+#include <pspgu.h>
+#include <pspkernel.h>
+#include <psputils.h>
+#include <pspdebug.h>
+#include <malloc.h>
+#include <string.h>
+#include "rt.h"
+#include "gfx_be.h"
+
+#define BUF_W 512
+#define FB_BYTES (BUF_W * GB_H * 4)
+#define LIST_BYTES (512 * 1024)
+#define ARENA_VERTS 16384
+#define INDEX_MAX (64 * 1024)
+
+static unsigned int __attribute__((aligned(64))) list[LIST_BYTES / 4];
+static GbVertex* arena;
+static uint16_t* index_arena;
+static int index_used, arena_flushed;
+static uint32_t fb_rel[3], z_rel;
+static int draw_buf, inited, in_frame;
+static uint32_t frames;
+static GbState cur;
+static int cur_valid;
+static int scis[4];
+static float vp[4] = { GB_W / 2, GB_H / 2, GB_W / 2, GB_H / 2 };
+static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+static float proj[16] __attribute__((aligned(16)));
+
+/* Statistics for the log (gfx.c prints them). */
+uint64_t gb_sync_us;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped;
+
+int gb_init(void) {
+    arena = memalign(64, ARENA_VERTS * sizeof(GbVertex));
+    index_arena = memalign(64, INDEX_MAX * sizeof(uint16_t));
+    if (!arena || !index_arena) return -1;
+    for (int i = 0; i < 3; i++) fb_rel[i] = (uint32_t)(i * FB_BYTES);
+    z_rel = 3 * FB_BYTES;
+    sceGuInit();
+    sceGuStart(GU_DIRECT, list);
+    sceGuDrawBuffer(GU_PSM_8888, (void*)fb_rel[1], BUF_W);
+    sceGuDispBuffer(GB_W, GB_H, (void*)fb_rel[0], BUF_W);
+    sceGuDepthBuffer((void*)z_rel, BUF_W);
+    sceGuOffset(2048 - GB_W / 2, 2048 - GB_H / 2);
+    sceGuViewport(2048, 2048, GB_W, GB_H);
+    sceGuDepthRange(65535, 0);
+    sceGuScissor(0, 0, GB_W, GB_H);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuEnable(GU_CLIP_PLANES);
+    sceGuDisable(GU_CULL_FACE);
+    sceGuDisable(GU_LIGHTING);
+    sceGuDisable(GU_DITHER);
+    sceGuShadeModel(GU_SMOOTH);
+    sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+    sceGuClearColor(0xFF000000);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+    draw_buf = 1;
+    inited = 1;
+    return 0;
+}
+
+void gb_text_mode(void) {
+    if (!inited) return;
+    if (in_frame) { sceGuFinish(); in_frame = 0; }
+    sceGuSync(0, 0);
+    sceGuTerm();
+    inited = 0;
+    pspDebugScreenInit();
+}
+
+uint32_t gb_frame(void) { return frames; }
+void gb_texture_ready(const void* p, int bytes) { sceKernelDcacheWritebackRange(p, (unsigned)bytes); }
+GbVertex* gb_arena(int* capacity) { *capacity = ARENA_VERTS; return arena; }
+
+static void apply_viewport(void);
+static void apply_scissor(void) {
+    int x0 = scis[0] < 0 ? 0 : scis[0], y0 = scis[1] < 0 ? 0 : scis[1];
+    int x1 = scis[2] > GB_W ? GB_W : scis[2], y1 = scis[3] > GB_H ? GB_H : scis[3];
+    if (x1 <= x0 || y1 <= y0) {                       /* nothing may be drawn: end before start */
+        sceGuSendCommandi(212, (1 << 10) | 1);
+        sceGuSendCommandi(213, 0);
+        return;
+    }
+    sceGuScissor(x0, y0, x1, y1);                     /* pspsdk: the last two are the (excluded) end */
+}
+
+void gb_begin(uint32_t clear) {
+    sceGuStart(GU_DIRECT, list);
+    in_frame = 1;
+    sceGuDrawBufferList(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);
+    sceGuScissor(0, 0, GB_W, GB_H);
+    sceGuDepthMask(GU_TRUE);
+    sceGuClearColor(clear);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuSetMatrix(GU_VIEW, (const ScePspFMatrix4*)ident);
+    sceGuSetMatrix(GU_MODEL, (const ScePspFMatrix4*)ident);
+    sceGuSetMatrix(GU_PROJECTION, (const ScePspFMatrix4*)proj);
+    sceGuTexFlush();
+    apply_scissor();
+    apply_viewport();
+    cur_valid = 0;
+    index_used = 0;
+    arena_flushed = 0;
+}
+
+/* Run what is queued and start a new list (the list is about to fill up). */
+static void list_check(void) {
+    int used = sceGuCheckList();
+    if ((uint32_t)used > gb_list_peak) gb_list_peak = (uint32_t)used;
+    if (used < LIST_BYTES - 48 * 1024) return;
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceGuStart(GU_DIRECT, list);
+    gb_list_restarts++;
+}
+
+void gb_present(void) {
+    if (!in_frame) return;
+    int used = sceGuFinish();
+    if ((uint32_t)used > gb_list_peak) gb_list_peak = (uint32_t)used;
+    uint64_t t0 = plat_time_us();
+    sceGuSync(0, 0);
+    gb_sync_us += plat_time_us() - t0;
+    in_frame = 0;
+    sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+    draw_buf = (draw_buf + 1) % 3;
+    frames++;
+}
+
+void gb_clear_depth(void) {
+    sceGuScissor(0, 0, GB_W, GB_H);
+    sceGuDepthMask(GU_TRUE);
+    sceGuClearDepth(0);
+    sceGuClear(GU_DEPTH_BUFFER_BIT);
+    apply_scissor();
+    cur_valid = 0;
+}
+
+static void apply_viewport(void) {
+    /* exact floats (sceGuViewport takes ints): x scale, y scale, x centre, y centre */
+    sceGuSendCommandf(66, vp[2]);
+    sceGuSendCommandf(67, -vp[3]);
+    sceGuSendCommandf(69, (float)(2048 - GB_W / 2) + vp[0]);
+    sceGuSendCommandf(70, (float)(2048 - GB_H / 2) + vp[1]);
+}
+void gb_viewport(float cx, float cy, float hw, float hh) {
+    vp[0] = cx; vp[1] = cy; vp[2] = hw; vp[3] = hh;
+    if (in_frame) apply_viewport();
+}
+
+void gb_scissor(int x0, int y0, int x1, int y1) {
+    scis[0] = x0; scis[1] = y0; scis[2] = x1; scis[3] = y1;
+    if (in_frame) apply_scissor();
+}
+
+void gb_projection(const float m[16]) {
+    memcpy(proj, m, sizeof(proj));
+    if (in_frame) sceGuSetMatrix(GU_PROJECTION, (const ScePspFMatrix4*)proj);
+}
+
+void gb_state(const GbState* s) {
+    int first = !cur_valid;
+    if (first || s->tex != cur.tex || s->tw != cur.tw || s->th != cur.th) {
+        if (s->tex) {
+            sceGuEnable(GU_TEXTURE_2D);
+            sceGuTexMode(GU_PSM_8888, 0, 0, 0);
+            sceGuTexImage(0, s->tw, s->th, s->tw, s->tex);
+            sceGuTexFlush();
+        } else {
+            sceGuDisable(GU_TEXTURE_2D);
+        }
+    }
+    if (s->tex) {
+        if (first || !cur.tex || s->tfx != cur.tfx || s->tex_alpha != cur.tex_alpha) sceGuTexFunc(s->tfx, s->tex_alpha ? GU_TCC_RGBA : GU_TCC_RGB);
+        if (first || !cur.tex || s->linear != cur.linear) sceGuTexFilter(s->linear ? GU_LINEAR : GU_NEAREST, s->linear ? GU_LINEAR : GU_NEAREST);
+        if (first || !cur.tex || s->wrap_s != cur.wrap_s || s->wrap_t != cur.wrap_t)
+            sceGuTexWrap(s->wrap_s ? GU_REPEAT : GU_CLAMP, s->wrap_t ? GU_REPEAT : GU_CLAMP);
+        if (first || !cur.tex || s->su != cur.su || s->sv != cur.sv) sceGuTexScale(s->su, s->sv);
+        if (first || !cur.tex || s->ou != cur.ou || s->ov != cur.ov) sceGuTexOffset(s->ou, s->ov);
+        if (s->tfx == GB_TFX_BLEND && (first || s->env != cur.env || cur.tfx != GB_TFX_BLEND)) sceGuTexEnvColor(s->env);
+    }
+    if (first || s->alpha_test != cur.alpha_test || s->alpha_ref != cur.alpha_ref) {
+        if (s->alpha_test) { sceGuEnable(GU_ALPHA_TEST); sceGuAlphaFunc(GU_GREATER, s->alpha_ref, 0xFF); }
+        else sceGuDisable(GU_ALPHA_TEST);
+    }
+    if (first || s->blend != cur.blend) { if (s->blend) sceGuEnable(GU_BLEND); else sceGuDisable(GU_BLEND); }
+    if (first || s->depth_test != cur.depth_test || s->depth_write != cur.depth_write) {
+        /* the GE writes depth only with the test on: "always" stands for writes without a test */
+        if (s->depth_test || s->depth_write) {
+            sceGuEnable(GU_DEPTH_TEST);
+            sceGuDepthFunc(s->depth_test ? GU_GEQUAL : GU_ALWAYS);
+        } else {
+            sceGuDisable(GU_DEPTH_TEST);
+        }
+        sceGuDepthMask(s->depth_write ? GU_FALSE : GU_TRUE);
+    }
+    if (first || s->depth_bias != cur.depth_bias) sceGuDepthOffset((unsigned)s->depth_bias);
+    cur = *s;
+    cur_valid = 1;
+}
+
+void gb_draw(const uint16_t* idx, int n) {
+    if (n < 3 || !in_frame) return;
+    list_check();
+    if (index_used + n > INDEX_MAX) { gb_dropped += (uint32_t)(n / 3); return; }
+    uint16_t* dst = index_arena + index_used;
+    int hi = 0;
+    for (int i = 0; i < n; i++) { dst[i] = idx[i]; if (idx[i] > hi) hi = idx[i]; }
+    index_used += (n + 7) & ~7;                       /* 16-byte steps */
+    sceKernelDcacheWritebackRange(dst, (unsigned)(n * 2));
+    if (hi + 1 > arena_flushed) {
+        sceKernelDcacheWritebackRange(arena + arena_flushed, (unsigned)((hi + 1 - arena_flushed) * (int)sizeof(GbVertex)));
+        arena_flushed = hi + 1;
+    }
+    sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+                   n, dst, arena);
+}
+
+void gb_rect(const GbVertex v[2], int flip) {
+    if (!in_frame) return;
+    list_check();
+    if (!flip) {
+        GbVertex* q = sceGuGetMemory(2 * sizeof(GbVertex));
+        q[0] = v[0]; q[1] = v[1];
+        sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, 0, q);
+        return;
+    }
+    /* u runs down and v across: two triangles with the corners' coordinates swapped */
+    GbVertex* q = sceGuGetMemory(4 * sizeof(GbVertex));
+    q[0] = v[0];                                                                     /* top left */
+    q[1] = v[0]; q[1].x = v[1].x; q[1].u = v[0].u; q[1].v = v[1].v;                  /* top right */
+    q[2] = v[0]; q[2].y = v[1].y; q[2].u = v[1].u; q[2].v = v[0].v;                  /* bottom left */
+    q[3] = v[1];                                                                     /* bottom right */
+    sceGuDrawArray(GU_TRIANGLE_STRIP, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, q);
+}

@@ -65,6 +65,10 @@ void tlb_reset(void);
 #define VI_PERIOD (COUNT_HZ / 60)          /* NTSC retrace */
 extern uint64_t g_now;                    /* emulated time, Count ticks */
 extern uint32_t g_vi_count;
+extern uint32_t g_vi_mode;          /* last osViSetMode (OSViMode address), 0 before */
+extern float g_vi_xscale, g_vi_yscale; /* osViSetXScale / osViSetYScale, 1 before */
+int vi_is_screen(uint32_t addr, uint32_t bytes);   /* os.c: an image osViSwapBuffer showed (1), not (0), no swap yet (-1) */
+uint32_t vi_shown_fb(void);                         /* address of the last osViSwapBuffer (physical) */
 extern uint32_t g_stop_vi;
 void sched_boot(void (*boot)(void));      /* runs boot() as the pre-thread boot context */
 void sched_preempt(void);                 /* reschedule from the running game thread */
@@ -93,7 +97,7 @@ void input_poll(void);
 
 /* perf.c */
 typedef struct {
-    uint64_t switches, spins, xlat_slow, irq_dropped, excl_us;
+    uint64_t switches, spins, xlat_slow, irq_dropped, excl_us, gfx_us;
     uint64_t dma_count, dma_bytes, dma_us;
     uint64_t loads, load_us, code_loads;
     uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;

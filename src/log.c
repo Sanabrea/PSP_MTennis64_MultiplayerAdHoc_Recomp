@@ -16,7 +16,7 @@ static uint32_t n_errors, n_warnings, n_dropped, n_open_fail, n_file_writes;
 static char last_error[160];
 static const char* const cat_names[LOG_NUM_CATS] = {
     "BOOT", "ROM", "MEM", "OS", "THR", "MQ", "EVT", "PI", "LOAD", "TLB",
-    "VI", "SP", "AI", "SI", "EEP", "PERF", "NET", "INPT", "SAVE", "TRC", "ERR",
+    "VI", "SP", "AI", "SI", "EEP", "PERF", "NET", "INPT", "SAVE", "TRC", "GFX", "ERR",
 };
 
 /* Sites whose repeats were suppressed (LOG_N), listed by log_close. */

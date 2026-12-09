@@ -34,7 +34,7 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c
 INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
@@ -54,10 +54,10 @@ PSP_CC   := $(PSPDEV)/bin/psp-gcc
 PSP_OUT  ?= build/psp
 PSP_CFLAGS := -O2 -G0 -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
 PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
-PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c) $(PSP_OUT)/rt/xlat_psp.o
+PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c src/gfx_gu.c) $(PSP_OUT)/rt/xlat_psp.o
 PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
                $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
-PSP_LIBS := -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lm
+PSP_LIBS := -lpspgu -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lm
 
 .PHONY: all psp host run-host gen size clean eboot-rom
 all: psp
@@ -121,7 +121,7 @@ size: $(PSP_OUT)/mt.elf
 HOST_OUT ?= build/host
 HOST_CC  := cc
 HOST_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(HOST_OUT)/gen/%.o,$(GEN_C))
-HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.c)
+HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.c src/gfx_sw.c)
 
 $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
@@ -133,7 +133,7 @@ $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@
 
 $(HOST_OUT)/mt_host: $(HOST_GEN_OBJS) $(HOST_RT_OBJS)
-	$(HOST_CC) -o $@ $^ -lpthread -lm
+	$(HOST_CC) -o $@ $^ -lpthread -lm -lz
 
 host: $(HOST_OUT)/mt_host
 

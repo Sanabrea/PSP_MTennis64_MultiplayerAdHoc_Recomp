@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "gfx.h"
 
 #define ARG(n) ((uint32_t)ctx->r##n)
 
@@ -66,6 +67,16 @@ void osEPiStartDma_recomp(uint8_t* rdram, recomp_context* ctx) {
 /* ---- VI ---- */
 
 static uint32_t vi_mq, vi_msg, vi_retrace = 1, fb_cur, fb_next;
+static uint32_t fb_seen[4];                 /* the last different addresses given to osViSwapBuffer (physical) */
+
+/* gfx.c: is [addr, addr + bytes) an image the game shows on the TV? Before the first swap, unknown (-1). */
+int vi_is_screen(uint32_t addr, uint32_t bytes) {
+    if (!fb_seen[0]) return -1;
+    for (int i = 0; i < 4; i++)
+        if (fb_seen[i] && fb_seen[i] >= addr && fb_seen[i] < addr + bytes) return 1;
+    return 0;
+}
+uint32_t vi_shown_fb(void) { return fb_next & 0x1FFFFFFFu; }
 
 static int eep_pending;
 static uint32_t eep_last_write_vi;
@@ -90,18 +101,37 @@ void osViSetEvent_recomp(uint8_t* rdram, recomp_context* ctx) {
     vi_mq = ARG(4); vi_msg = ARG(5); vi_retrace = ARG(6);
     LOGI(LOG_VI, "osViSetEvent(queue 0x%08X, msg 0x%08X, every %u retraces)", (unsigned)vi_mq, (unsigned)vi_msg, (unsigned)vi_retrace);
 }
+uint32_t g_vi_mode;
 void osViSetMode_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
     uint32_t m = ARG(4);
-    LOG_N(8, LV_INFO, LOG_VI, "osViSetMode(0x%08X: type %u, width %u)", (unsigned)m, (unsigned)rd8(m), (unsigned)rd32(m + 0x08));
+    g_vi_mode = m;
+    /* OSViMode: comRegs at 4 (width +8, hStart +0x1C, xScale +0x20), field 1 regs at 0x28 (yScale +0x2C, vStart +0x30) */
+    LOG_N(8, LV_INFO, LOG_VI, "osViSetMode(0x%08X: type %u, width %u, hStart %08X, xScale %08X, yScale %08X, vStart %08X)",
+          (unsigned)m, (unsigned)rd8(m), (unsigned)rd32(m + 0x08), (unsigned)rd32(m + 0x1C), (unsigned)rd32(m + 0x20),
+          (unsigned)rd32(m + 0x2C), (unsigned)rd32(m + 0x30));
 }
 void osViBlack_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; LOG_N(8, LV_INFO, LOG_VI, "osViBlack(%u)", (unsigned)(ARG(4) & 0xFF)); }
 void osViSetSpecialFeatures_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; LOG_N(8, LV_INFO, LOG_VI, "osViSetSpecialFeatures(0x%X)", (unsigned)ARG(4)); }
-void osViSetXScale_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }
-void osViSetYScale_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }
+float g_vi_xscale = 1.0f, g_vi_yscale = 1.0f;    /* osViSetXScale / osViSetYScale (gfx.c: the picture's shape) */
+void osViSetXScale_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    g_vi_xscale = ctx->f12.fl;
+    LOG_N(8, LV_INFO, LOG_VI, "osViSetXScale(%.3f)", (double)g_vi_xscale);
+}
+void osViSetYScale_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    g_vi_yscale = ctx->f12.fl;
+    LOG_N(8, LV_INFO, LOG_VI, "osViSetYScale(%.3f)", (double)g_vi_yscale);
+}
 void osViSwapBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
     fb_next = ARG(4);
+    uint32_t pa = fb_next & 0x1FFFFFFFu;
+    if (fb_seen[0] != pa && fb_seen[1] != pa && fb_seen[2] != pa && fb_seen[3] != pa) {
+        memmove(fb_seen + 1, fb_seen, 3 * sizeof(fb_seen[0]));
+        fb_seen[0] = pa;
+    }
     g_perf.swaps++;
     LOG_N(10, LV_INFO, LOG_VI, "osViSwapBuffer(0x%08X)", (unsigned)fb_next);
 }
@@ -118,9 +148,13 @@ void __osSpSetPc_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ret3
 void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
     uint32_t task = ARG(4), type = rd32(task);
-    if (type == 1) {                    /* M_GFXTASK: the renderer will go here */
+    if (type == 1) {                    /* M_GFXTASK: drawn by gfx.c (never writes game RAM) */
         g_perf.gfx_tasks++;
         perf_gfx_task();
+        uint64_t g0 = plat_time_us();
+        gfx_run_task(task);
+        g_perf.gfx_us += plat_time_us() - g0;
+        g_perf.excl_us += plat_time_us() - g0;     /* the game's CPU time stays comparable with older builds */
         LOG_N(5, LV_INFO, LOG_SP, "graphics task 0x%08X (display list 0x%08X, 0x%X bytes)", (unsigned)task, (unsigned)rd32(task + 0x30), (unsigned)rd32(task + 0x34));
         event_raise_later(OS_EVENT_SP);
         event_raise_later(OS_EVENT_DP);

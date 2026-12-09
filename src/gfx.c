@@ -1,0 +1,1215 @@
+/* F3DEX2 display lists -> the GE (gfx_gu.c) or the Mac's software renderer (gfx_sw.c).
+ *
+ * The game builds display lists for the RSP's F3DEX2 microcode (fifo/xbus 2.08) in its RAM; we read
+ * them like the RSP would (physical addresses, 16 segments) and never write the game's RAM, so
+ * drawing cannot change the game's state (needed for ad hoc lockstep).
+ *
+ *  - Vertices: the modelview is applied here (skinned models mix vertices loaded under different
+ *    matrices in one triangle), the projection by the backend. Lighting, texture generation and fog
+ *    are computed here as the RSP does. Triangles that cross the near or far plane or leave a guard
+ *    band are clipped here: the GE drops any triangle with a vertex outside its depth range.
+ *  - Textures: TMEM is emulated (LOADBLOCK with its odd-line word swap, LOADTILE, LOADTLUT), tiles
+ *    are decoded to RGBA8888 and cached by the hash of the TMEM bytes they use.
+ *  - Colour combiner: the GE has one texture stage with fixed functions, so each N64 combiner
+ *    formula (two cycles) is reduced to "texel * M + K" per vertex and drawn as MODULATE (K = 0),
+ *    ADD (M = 1), BLEND (M + K uniform) or MODULATE with M (approximation). See reduce().
+ *
+ * Not done yet (G1): drawing into images the game reads back as textures (shadow silhouettes,
+ * score digits, replay capture), fog blending, the 304-wide menu layout centring, two-texture
+ * combiners (TEXEL1 is taken as TEXEL0), LOD. */
+#include <math.h>
+#include <stdlib.h>
+#ifdef __psp__
+#include <malloc.h>
+#endif
+#include <string.h>
+#include "rt.h"
+#include "gfx.h"
+#include "gfx_be.h"
+
+/* ---------- RDRAM as the RSP/RDP see it: physical addresses, our word-swapped layout ---------- */
+
+#define PMASK (RDRAM_SIZE - 1u)
+static uint32_t bad_addr;
+static inline uint32_t chk(uint32_t pa) { if (pa >= RDRAM_SIZE) bad_addr = pa; return pa & PMASK; }
+static inline uint32_t P32(uint32_t pa) { return *(const uint32_t*)(g_rdram + (chk(pa) & ~3u)); }
+static inline uint32_t P16(uint32_t pa) { return *(const uint16_t*)(g_rdram + ((chk(pa) ^ 2) & ~1u)); }
+static inline uint32_t P8(uint32_t pa) { return g_rdram[chk(pa) ^ 3]; }
+
+/* ---------- RSP state ---------- */
+
+typedef struct { float m[4][4]; } Mat;
+#define MV_DEPTH 32
+static Mat mv[MV_DEPTH], proj, mp;
+static int mv_top, mp_dirty = 1, lights_dirty = 1;
+static uint32_t seg[16];
+static uint32_t geom;
+static float vp_sx, vp_sy, vp_sz, vp_tx, vp_ty, vp_tz;     /* N64 pixels (x, y), raw z units */
+static int nlights = 1;
+static uint8_t light_col[8][3];
+static int8_t light_dir[8][3], lookat_dir[2][3];
+static float light_coef[8][3], lookat_coef[2][3];
+static int16_t fog_mul, fog_off;
+static struct { int on, tile, level; uint32_t sc, tc; } texs;
+
+/* F3DEX2 geometry mode */
+#define G_ZBUFFER      0x00000001u
+#define G_SHADE        0x00000004u
+#define G_CULL_FRONT   0x00000200u
+#define G_CULL_BACK    0x00000400u
+#define G_FOG          0x00010000u
+#define G_LIGHTING     0x00020000u
+#define G_TEXTURE_GEN  0x00040000u
+#define G_TEXTURE_GEN_LINEAR 0x00080000u
+
+/* ---------- RDP state ---------- */
+
+static uint32_t om_h, om_l, cc_hi, cc_lo;
+static uint8_t prim_rgba[4], env_rgba[4], fog_rgba[4], blend_rgba[4], prim_lod;
+static uint32_t fill_color, prim_z;
+static struct { uint32_t fmt, siz, width, addr; } timg, cimg;
+static uint32_t zimg;
+typedef struct { uint32_t fmt, siz, line, tmem, pal, cms, cmt, masks, maskt, shifts, shiftt, uls, ult, lrs, lrt; } Tile;
+static Tile tiles[8];
+static uint8_t tmem[4096];                  /* TMEM bytes in N64 order */
+static uint32_t tmem_gen;
+static int scis_x0, scis_y0, scis_x1, scis_y1;  /* N64 pixels */
+
+#define CYC_1 0
+#define CYC_2 1
+#define CYC_COPY 2
+#define CYC_FILL 3
+#define CYCLE_TYPE() ((om_h >> 20) & 3)
+
+/* ---------- vertices ---------- */
+
+typedef struct {
+    float vx, vy, vz;              /* camera space */
+    float cx, cy, cz, cw;          /* clip space */
+    float s, t;                    /* texels (before the tile's shift and origin) */
+    uint8_t c[4];                  /* shade colour after lighting / fog */
+    uint8_t rej, clip;             /* outside the frustum (bits per plane); needs clipping */
+    uint16_t ge;                   /* index in the backend's vertex arena */
+    uint32_t ver;                  /* colour version of that copy (0: none) */
+} V;
+#define NV 64
+static V vb[NV];
+
+static GbVertex* arena;
+static int arena_cap, arena_used;
+static uint16_t batch[3 * 2048];
+static int batch_n;
+static uint32_t color_ver = 1;
+static int state_dirty = 1, on_screen, drew_screen, frame_open, inited, init_failed;
+static uint32_t task_vi;
+
+/* ---------- the N64 picture on the PSP's 16:9 screen ----------
+ *
+ * The game draws a 384x224 image that the N64's video interface shows across a 4:3 TV (its
+ * picture shape comes from the video mode, see aspect_from_vi). Like MK64 Portable:
+ *  - wide (default): the 3D view gets a wider field of view (the projection's x is scaled down),
+ *    so the PSP shows more of the scene with correct proportions instead of stretching it;
+ *    2D (menus, scores, text) keeps its proportions, centred; things that span the whole N64
+ *    width (clears, full-screen scissors and viewports) span the whole PSP width.
+ *  - 4:3: the picture with correct proportions between black bars.
+ *  - stretch: the picture stretched to 480x272.
+ * The game still decides what to draw for its own 4:3 view, so objects can appear late at the
+ * sides in wide mode. */
+enum { ASPECT_WIDE, ASPECT_43, ASPECT_STRETCH };
+static int aspect = ASPECT_WIDE;
+static float n64_w = 384, n64_h = 224;
+static float kx, ky, x_org;       /* proportional N64 x -> PSP x = x_org + x * kx; y -> y * ky */
+static float wide = 1;            /* projection x factor (wide mode < 1) */
+static uint32_t aspect_mode_seen = 0xFFFFFFFFu;
+static float pic_aspect = 0;      /* width / height of the N64 picture on a TV */
+static uint32_t cimg_w_seen;      /* image width the mapping was made for */
+static float n64_x0, n64_y0;      /* first pixel the TV shows (the VI origin) */
+
+static void aspect_update(void) {
+    uint32_t m = g_vi_mode;
+    if (m != aspect_mode_seen) {
+        aspect_mode_seen = m;
+        pic_aspect = 0;
+        if (m) {
+            /* OSViMode: hStart at +0x1C (start << 16 | end, in 1/640 of the line), field 1 vStart
+             * at +0x30 (half-lines). A 4:3 TV picture is 640 dots wide and 240 lines high. */
+            uint32_t h = rd32(m + 0x1C), v = rd32(m + 0x30), ys = rd32(m + 0x2C) & 0xFFF;
+            float dots = (float)((h & 0x3FF) - ((h >> 16) & 0x3FF)), lines = (float)((v & 0x3FF) - ((v >> 16) & 0x3FF)) * 0.5f;
+            float fb_lines = lines * (float)ys / 1024.0f;    /* framebuffer lines shown */
+            if (dots > 300 && dots <= 800 && lines > 150 && lines <= 300) pic_aspect = (dots / 640.0f * 4.0f / 3.0f * 240.0f) / lines;
+            if (fb_lines >= 160 && fb_lines <= 480) n64_h = (float)(int)(fb_lines + 0.5f);
+            LOGI(LOG_GFX, "video mode 0x%08X (origin +0x%X): %.0f dots x %.0f lines showing %.0f image lines, picture %.3f:1 (%s)", (unsigned)m, (unsigned)rd32(m + 0x28), dots, lines,
+                 fb_lines, pic_aspect ? pic_aspect : 4.0f / 3.0f, pic_aspect ? "from the mode" : "assumed 4:3");
+        }
+        if (pic_aspect < 1.2f || pic_aspect > 1.8f) pic_aspect = 4.0f / 3.0f;
+    }
+    /* The TV shows the first width * xscale pixels of each line (osViSetXScale: 0.792 of 384 = 304). */
+    if (cimg.width >= 300 && cimg.width <= 640) {
+        cimg_w_seen = cimg.width;
+        float xs = g_vi_xscale > 0.3f && g_vi_xscale <= 1.0f ? g_vi_xscale : 1.0f;
+        n64_w = (float)(int)((float)cimg.width * xs + 0.5f);
+        /* The TV starts at the swapped address + the mode's origin: here one line into the image. */
+        uint32_t fb = vi_shown_fb();
+        if (g_vi_mode && fb >= cimg.addr && fb < cimg.addr + cimg.width * 2 * 8) {
+            uint32_t off = (fb - cimg.addr + rd32(g_vi_mode + 0x28)) / 2;
+            if (off < cimg.width * 8) { n64_x0 = (float)(off % cimg.width); n64_y0 = (float)(off / cimg.width); }
+        }
+    }
+    ky = (float)GB_H / n64_h;
+    float pw = (float)GB_H * pic_aspect;            /* PSP width of the picture with correct proportions */
+    if (pw > GB_W) pw = GB_W;
+    if (aspect == ASPECT_STRETCH) { kx = (float)GB_W / n64_w; x_org = 0; wide = 1; }
+    else { kx = pw / n64_w; x_org = ((float)GB_W - pw) * 0.5f; wide = aspect == ASPECT_WIDE ? pw / (float)GB_W : 1; }
+}
+static inline float map_x(float x) { return x_org + (x - n64_x0) * kx; }
+/* A frame that draws a 2D picture before its first triangle (menus: a background, then 3D
+ * characters over it) keeps its 3D inside the 4:3 picture too, or models would show in the bars. */
+static int layout2d, frame_tris;
+static float frame_rect_area;
+static void set_scissor(void);
+static inline float map_y(float y) { return (y - n64_y0) * ky; }
+/* Edges of things that may span the whole width: in wide mode the N64 screen edges become the PSP's. */
+static inline float map_x0(float x) { return aspect == ASPECT_WIDE && x <= n64_x0 + 0.5f ? 0 : map_x(x); }
+static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x0 + n64_w - 0.5f ? (float)GB_W : map_x(x); }
+
+/* ---------- statistics (PERF window) ---------- */
+
+static struct {
+    uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
+             tex_bytes_peak, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak;
+    uint64_t us;
+} st;
+
+/* ---------- matrices ---------- */
+
+static void mat_mul(Mat* r, const Mat* a, const Mat* b) {         /* r = a * b (row vectors) */
+    Mat t;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            t.m[i][j] = a->m[i][0] * b->m[0][j] + a->m[i][1] * b->m[1][j] + a->m[i][2] * b->m[2][j] + a->m[i][3] * b->m[3][j];
+    *r = t;
+}
+static void mat_ident(Mat* m) { memset(m, 0, sizeof(*m)); m->m[0][0] = m->m[1][1] = m->m[2][2] = m->m[3][3] = 1; }
+static void mat_read(Mat* m, uint32_t a) {
+    for (int k = 0; k < 16; k++) {
+        int32_t hi = (int16_t)P16(a + 2 * k);
+        uint32_t lo = P16(a + 32 + 2 * k);
+        m->m[k >> 2][k & 3] = (float)(int32_t)(((uint32_t)hi << 16) | lo) * (1.0f / 65536.0f);
+    }
+}
+
+static Mat proj_ge;                /* the projection with the wide-screen x factor */
+static void update_proj(void) {
+    proj_ge = proj;
+    for (int i = 0; i < 4; i++) proj_ge.m[i][0] *= wide;
+    gb_projection((const float*)proj_ge.m);
+}
+static void update_mp(void) { mat_mul(&mp, &mv[mv_top], &proj_ge); mp_dirty = 0; }
+
+/* Light directions into model space (the RSP dots them with the untransformed normal). */
+static void dir_coef(const int8_t d[3], float out[3]) {
+    const Mat* m = &mv[mv_top];
+    for (int i = 0; i < 3; i++) out[i] = d[0] * m->m[i][0] + d[1] * m->m[i][1] + d[2] * m->m[i][2];
+    float l = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    if (l > 0) { out[0] /= l; out[1] /= l; out[2] /= l; }
+}
+static void update_lights(void) {
+    for (int i = 0; i < nlights && i < 7; i++) dir_coef(light_dir[i], light_coef[i]);
+    dir_coef(lookat_dir[0], lookat_coef[0]);
+    dir_coef(lookat_dir[1], lookat_coef[1]);
+    lights_dirty = 0;
+}
+
+/* ---------- colour combiner reduction ---------- */
+
+/* Each value is m * texel + k per channel (texel colour for r, g, b; texel alpha for a). */
+typedef struct { float m[4], k[4]; } Aff;
+typedef struct { float shade[4], prim[4], env[4]; } CcIn;
+static float ta_color = 1.0f;     /* texel alpha used in a colour slot: 1, or 0 while working out a DECAL's vertex colour */
+
+static void cc_input(Aff* o, int code, int slot, int alpha, const CcIn* in, const Aff* comb) {
+    /* slot: 0 A, 1 B, 2 C, 3 D. Returns the value for channels 0-2 (colour) or 3 (alpha). */
+    memset(o, 0, sizeof(*o));
+    float v = 0; int tex = 0, use_comb = 0, ch = alpha ? 3 : -1;
+    if (!alpha) {
+        switch (code) {
+        case 0: use_comb = 1; break;
+        case 1: case 2: tex = 1; break;
+        case 3: for (int i = 0; i < 3; i++) o->k[i] = in->prim[i]; return;
+        case 4: for (int i = 0; i < 3; i++) o->k[i] = in->shade[i]; return;
+        case 5: for (int i = 0; i < 3; i++) o->k[i] = in->env[i]; return;
+        case 6: v = slot == 0 || slot == 3 ? 1.0f : 0.0f; break;    /* A, D: ONE; B: KEY_CENTER; C: KEY_SCALE */
+        case 7:
+            if (slot == 0) v = 0.5f;                                 /* NOISE */
+            else if (slot == 2) { for (int i = 0; i < 3; i++) { o->m[i] = comb->m[3]; o->k[i] = comb->k[3]; } return; }
+            else v = 0;
+            break;
+        default:
+            if (slot != 2) { v = 0; break; }
+            switch (code) {
+            case 8: case 9: v = ta_color; break;                     /* texel alpha in a colour slot: taken as 1 (but see DECAL) */
+            case 10: v = in->prim[3]; break;
+            case 11: v = in->shade[3]; break;
+            case 12: v = in->env[3]; break;
+            case 14: v = prim_lod / 255.0f; break;
+            default: v = 0; break;
+            }
+        }
+        if (use_comb) { for (int i = 0; i < 3; i++) { o->m[i] = comb->m[i]; o->k[i] = comb->k[i]; } return; }
+        for (int i = 0; i < 3; i++) { if (tex) o->m[i] = 1.0f; else o->k[i] = v; }
+        return;
+    }
+    if (slot == 2) {                                                 /* alpha C */
+        switch (code) {
+        case 0: v = 0; break;                                        /* LOD_FRACTION */
+        case 1: case 2: tex = 1; break;
+        case 3: v = in->prim[3]; break;
+        case 4: v = in->shade[3]; break;
+        case 5: v = in->env[3]; break;
+        case 6: v = prim_lod / 255.0f; break;
+        default: v = 0; break;
+        }
+    } else {
+        switch (code) {
+        case 0: o->m[ch] = comb->m[3]; o->k[ch] = comb->k[3]; return;
+        case 1: case 2: tex = 1; break;
+        case 3: v = in->prim[3]; break;
+        case 4: v = in->shade[3]; break;
+        case 5: v = in->env[3]; break;
+        case 6: v = 1.0f; break;
+        default: v = 0; break;
+        }
+    }
+    if (tex) o->m[ch] = 1.0f; else o->k[ch] = v;
+}
+
+static void aff_combine(Aff* r, const Aff* a, const Aff* b, const Aff* c, const Aff* d, int lo, int hi) {
+    for (int i = lo; i < hi; i++) {
+        float sm = a->m[i] - b->m[i], sk = a->k[i] - b->k[i];
+        /* (sm T + sk)(cm T + ck): T^2 is taken as T */
+        r->m[i] = sm * c->m[i] + sm * c->k[i] + sk * c->m[i] + d->m[i];
+        r->k[i] = sk * c->k[i] + d->k[i];
+    }
+}
+
+static void cc_eval(Aff* out, const CcIn* in) {
+    int cyc = CYCLE_TYPE() == CYC_2 ? 2 : 1;
+    Aff comb; memset(&comb, 0, sizeof(comb));
+    for (int c = 0; c < cyc; c++) {
+        int a, b, cc, d, aa, ab, ac, ad;
+        if (c == 0) {
+            a = (cc_hi >> 20) & 0xF; cc = (cc_hi >> 15) & 0x1F; b = (cc_lo >> 28) & 0xF; d = (cc_lo >> 15) & 7;
+            aa = (cc_hi >> 12) & 7; ac = (cc_hi >> 9) & 7; ab = (cc_lo >> 12) & 7; ad = (cc_lo >> 9) & 7;
+        } else {
+            a = (cc_hi >> 5) & 0xF; cc = cc_hi & 0x1F; b = (cc_lo >> 24) & 0xF; d = (cc_lo >> 6) & 7;
+            aa = (cc_lo >> 21) & 7; ac = (cc_lo >> 18) & 7; ab = (cc_lo >> 3) & 7; ad = cc_lo & 7;
+        }
+        Aff A, B, C, D, r;
+        cc_input(&A, a, 0, 0, in, &comb); cc_input(&B, b, 1, 0, in, &comb);
+        cc_input(&C, cc, 2, 0, in, &comb); cc_input(&D, d, 3, 0, in, &comb);
+        aff_combine(&r, &A, &B, &C, &D, 0, 3);
+        cc_input(&A, aa, 0, 1, in, &comb); cc_input(&B, ab, 1, 1, in, &comb);
+        cc_input(&C, ac, 2, 1, in, &comb); cc_input(&D, ad, 3, 1, in, &comb);
+        aff_combine(&r, &A, &B, &C, &D, 3, 4);
+        comb = r;
+    }
+    *out = comb;
+}
+
+/* How the current combiner is drawn, from three probes with different shade, prim and env. */
+static struct {
+    uint32_t hi, lo, cyc;
+    int tex_rgb, tex_a, tfx, use_k_rgb, use_k_a, blend_env, decal;
+    int uses_t1_only;
+} red;
+
+static void reduce(void) {
+    uint32_t cyc = CYCLE_TYPE();
+    if (red.hi == cc_hi && red.lo == cc_lo && red.cyc == cyc) return;
+    red.hi = cc_hi; red.lo = cc_lo; red.cyc = cyc;
+    static const CcIn probe[3] = {
+        { { .2f, .4f, .6f, .3f }, { .7f, .5f, .3f, .8f }, { .1f, .9f, .4f, .6f } },
+        { { .9f, .1f, .5f, .7f }, { .7f, .5f, .3f, .8f }, { .1f, .9f, .4f, .6f } },
+        { { .2f, .4f, .6f, .3f }, { .3f, .6f, .9f, .2f }, { .8f, .2f, .7f, .4f } },
+    };
+    Aff r[3];
+    for (int p = 0; p < 3; p++) cc_eval(&r[p], &probe[p]);
+    const float e = 1e-4f;
+    int tex_rgb = 0, k0 = 1, m1 = 1, top_uni = 1, tex_a = 0;
+    for (int p = 0; p < 3; p++) {
+        for (int i = 0; i < 3; i++) {
+            if (fabsf(r[p].m[i]) > e) tex_rgb = 1;
+            if (fabsf(r[p].k[i]) > e) k0 = 0;
+            if (fabsf(r[p].m[i] - 1) > e) m1 = 0;
+        }
+        if (fabsf(r[p].m[3]) > e) tex_a = 1;
+    }
+    for (int i = 0; i < 3; i++)       /* probes 0 and 1 differ only in shade */
+        if (fabsf((r[0].m[i] + r[0].k[i]) - (r[1].m[i] + r[1].k[i])) > e) top_uni = 0;
+    red.tex_rgb = tex_rgb; red.tex_a = tex_a; red.blend_env = 0;
+    if (!tex_rgb) { red.tfx = GB_TFX_MODULATE; red.use_k_rgb = 1; }            /* white texture colour (if alpha is textured) */
+    else if (k0) { red.tfx = GB_TFX_MODULATE; red.use_k_rgb = 0; }
+    else if (m1) { red.tfx = GB_TFX_ADD; red.use_k_rgb = 1; }
+    else if (top_uni) { red.tfx = GB_TFX_BLEND; red.use_k_rgb = 1; red.blend_env = 1; }
+    else { red.tfx = GB_TFX_MODULATE; red.use_k_rgb = 0; }
+    red.use_k_a = !tex_a;
+    /* (TEXEL0 - X) * TEXEL0_ALPHA + X with X = prim, shade or env: the GE's DECAL with vertex colour X */
+    {
+        uint32_t a0 = (cc_hi >> 20) & 0xF, c0 = (cc_hi >> 15) & 0x1F, b0 = (cc_lo >> 28) & 0xF, d0 = (cc_lo >> 15) & 7;
+        uint32_t a1 = (cc_hi >> 5) & 0xF, c1 = cc_hi & 0x1F, b1 = (cc_lo >> 24) & 0xF, d1 = (cc_lo >> 6) & 7;
+        int pass2 = cyc != CYC_2 || (d1 == 0 && (c1 >= 16 || a1 == b1));
+        red.decal = pass2 && a0 == 1 && c0 == 8 && b0 == d0 && b0 >= 3 && b0 <= 5;
+        if (red.decal) { red.tfx = GB_TFX_DECAL; red.use_k_rgb = 1; red.blend_env = 0; red.tex_rgb = 1; }
+    }
+    /* TEXEL1 alone (no TEXEL0): sample tile + 1 */
+    uint32_t c0 = (cc_hi >> 20) & 0xF, c1 = (cc_hi >> 15) & 0x1F, c2 = (cc_lo >> 28) & 0xF, c3 = (cc_lo >> 15) & 7;
+    int t0 = c0 == 1 || c1 == 1 || c1 == 8 || c2 == 1 || c3 == 1, t1 = c0 == 2 || c1 == 2 || c1 == 9 || c2 == 2 || c3 == 2;
+    red.uses_t1_only = t1 && !t0;
+    LOG_N(60, LV_INFO, LOG_GFX, "combiner %06X:%08X (%s): texel %s%s, drawn as %s%s",
+          (unsigned)cc_hi, (unsigned)cc_lo, cyc == CYC_2 ? "2-cycle" : "1-cycle",
+          tex_rgb ? "colour" : "", tex_a ? (tex_rgb ? "+alpha" : "alpha") : (tex_rgb ? "" : "unused"),
+          red.tfx == GB_TFX_ADD ? "ADD" : red.tfx == GB_TFX_BLEND ? "BLEND" : red.tfx == GB_TFX_DECAL ? "DECAL" : "MODULATE",
+          tex_rgb && !k0 && !m1 && !top_uni && !red.decal ? " (approximate)" : "");
+}
+
+static inline uint8_t f2b(float f) { return f <= 0 ? 0 : f >= 1 ? 255 : (uint8_t)(f * 255.0f + 0.5f); }
+
+/* The GE vertex colour of a shade colour under the current combiner. */
+static uint32_t ge_color(const uint8_t sh[4]) {
+    CcIn in;
+    for (int i = 0; i < 4; i++) {
+        in.shade[i] = sh[i] * (1.0f / 255); in.prim[i] = prim_rgba[i] * (1.0f / 255); in.env[i] = env_rgba[i] * (1.0f / 255);
+    }
+    Aff r;
+    ta_color = red.decal ? 0.0f : 1.0f;
+    cc_eval(&r, &in);
+    ta_color = 1.0f;
+    uint8_t o[4];
+    for (int i = 0; i < 3; i++) o[i] = f2b(red.use_k_rgb ? r.k[i] : r.m[i]);
+    o[3] = f2b(red.use_k_a ? r.k[3] : r.m[3]);
+    return o[0] | (uint32_t)o[1] << 8 | (uint32_t)o[2] << 16 | (uint32_t)o[3] << 24;
+}
+static uint32_t blend_env_color(void) {
+    CcIn in; memset(&in, 0, sizeof(in));
+    for (int i = 0; i < 4; i++) { in.prim[i] = prim_rgba[i] * (1.0f / 255); in.env[i] = env_rgba[i] * (1.0f / 255); }
+    Aff r; cc_eval(&r, &in);
+    return f2b(r.m[0] + r.k[0]) | (uint32_t)f2b(r.m[1] + r.k[1]) << 8 | (uint32_t)f2b(r.m[2] + r.k[2]) << 16 | 0xFF000000u;
+}
+
+/* ---------- textures ---------- */
+
+typedef struct TexEnt {
+    uint32_t key[4];
+    uint32_t* px;
+    int w, h;
+    uint32_t bytes, used;
+    struct TexEnt* next;
+} TexEnt;
+#define TEX_HASH 1024
+#define TEX_BUDGET (2u << 20)
+static TexEnt* tex_tab[TEX_HASH];
+static uint32_t tex_total;
+
+static inline uint32_t tm8(uint32_t a) { return tmem[a & 0xFFF]; }
+static inline uint32_t tm16(uint32_t a) { return (uint32_t)tmem[a & 0xFFF] << 8 | tmem[(a + 1) & 0xFFF]; }
+static inline uint32_t rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return r | g << 8 | b << 16 | a << 24; }
+static inline uint32_t c5551(uint32_t c) {
+    uint32_t r = (c >> 11) & 31, g = (c >> 6) & 31, b = (c >> 1) & 31;
+    return rgba(r << 3 | r >> 2, g << 3 | g >> 2, b << 3 | b >> 2, (c & 1) ? 255 : 0);
+}
+static inline uint32_t tlut_entry(uint32_t i) {
+    uint32_t c = tm16(0x800 + i * 8);
+    return ((om_h >> 14) & 3) == 3 ? rgba(c >> 8, c >> 8, c >> 8, c & 0xFF) : c5551(c);
+}
+
+/* One texel of a tile at (x, y) (x, y inside the tile, already wrapped). */
+static uint32_t texel(const Tile* t, uint32_t x, uint32_t y) {
+    uint32_t stride = t->line * 8 * (t->siz == 3 ? 2 : 1);
+    uint32_t base = t->tmem * 8 + y * stride, sw = (y & 1) ? 4 : 0, v;
+    switch (t->siz) {
+    case 0: v = tm8((base + x / 2) ^ sw); v = (x & 1) ? v & 0xF : v >> 4; break;
+    case 1: v = tm8((base + x) ^ sw); break;
+    case 2: v = tm16((base + 2 * x) ^ sw); break;
+    default: {
+        uint32_t a = (base + 4 * x) ^ sw;
+        return rgba(tm8(a), tm8(a + 1), tm8(a + 2), tm8(a + 3));
+    }
+    }
+    switch (t->fmt) {
+    case 0:                                         /* RGBA */
+        if (t->siz == 2) return c5551(v);
+        return rgba(v, v, v, v);
+    case 2:                                         /* CI */
+        return t->siz == 0 ? tlut_entry(t->pal * 16 + v) : tlut_entry(v & 0xFF);
+    case 3:                                         /* IA */
+        if (t->siz == 0) { uint32_t i = (v >> 1) * 0x24 + ((v >> 1) >> 1); return rgba(i, i, i, (v & 1) ? 255 : 0); }
+        if (t->siz == 1) { uint32_t i = (v >> 4) * 17, a = (v & 15) * 17; return rgba(i, i, i, a); }
+        return rgba(v >> 8, v >> 8, v >> 8, v & 0xFF);
+    case 4:                                         /* I */
+        if (t->siz == 0) v *= 17;
+        else if (t->siz == 2) v >>= 8;
+        return rgba(v, v, v, v);
+    default:                                        /* YUV: not used by the game */
+        return rgba(v & 0xFF, v & 0xFF, v & 0xFF, 255);
+    }
+}
+
+static int npow2(int v) { int p = 8; while (p < v && p < 512) p <<= 1; return p; }
+
+typedef struct { const uint32_t* px; int w, h, wrap_s, wrap_t; float su, sv, ou, ov; int dec_w, dec_h; } TexUse;
+
+static uint32_t tex_hash(const Tile* t, int rows) {
+    uint32_t stride = t->line * 8 * (t->siz == 3 ? 2 : 1), n = stride * (uint32_t)rows;
+    if (n > 4096 || n == 0) n = 4096;
+    uint32_t a = (t->tmem * 8) & 0xFFF, h = 2166136261u;
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w; memcpy(&w, &tmem[(a + i) & 0xFFC], 4);
+        h = (h ^ w) * 16777619u;
+    }
+    if (t->fmt == 2) {                               /* the palette */
+        uint32_t from = t->siz == 0 ? 0x800 + t->pal * 128 : 0x800, len = t->siz == 0 ? 128 : 2048;
+        for (uint32_t i = 0; i < len; i += 8) h = (h ^ (tmem[(from + i) & 0xFFF] << 8 | tmem[(from + i + 1) & 0xFFF])) * 16777619u;
+        h ^= (om_h >> 14) & 3;
+    }
+    return h;
+}
+
+static void tex_evict(uint32_t need) {
+    uint32_t now = gb_frame();
+    while (tex_total + need > TEX_BUDGET) {
+        TexEnt** best = NULL; uint32_t best_used = 0xFFFFFFFFu;
+        for (int i = 0; i < TEX_HASH; i++)
+            for (TexEnt** p = &tex_tab[i]; *p; p = &(*p)->next)
+                if ((*p)->used + 2 <= now && (*p)->used < best_used) { best = p; best_used = (*p)->used; }
+        if (!best) return;                           /* everything is in use by the last two frames */
+        TexEnt* e = *best; *best = e->next;
+        tex_total -= e->bytes; free(e->px); free(e);
+    }
+}
+
+static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
+    const Tile* t = &tiles[ti & 7];
+    int tw = (int)((t->lrs - t->uls) >> 2) + 1, th = (int)((t->lrt - t->ult) >> 2) + 1;
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    int clamp_s = (t->cms & 2) || !t->masks, clamp_t = (t->cmt & 2) || !t->maskt;
+    int mir_s = (t->cms & 1) && t->masks, mir_t = (t->cmt & 1) && t->maskt;
+    int w = clamp_s ? tw : 1 << t->masks, h = clamp_t ? th : 1 << t->maskt;
+    if (t->masks && w > (1 << t->masks)) w = 1 << t->masks;
+    if (t->maskt && h > (1 << t->maskt)) h = 1 << t->maskt;
+    int dw = w << mir_s, dh = h << mir_t;
+    if (dw > 512) dw = 512;
+    if (dh > 512) dh = 512;
+    int pw = npow2(dw), ph = npow2(dh);
+    uint32_t key[4] = { tex_hash(t, h), t->fmt | t->siz << 3 | white_rgb << 5 | mir_s << 6 | mir_t << 7 | t->pal << 8 | ((om_h >> 14) & 3) << 12,
+                        (uint32_t)dw | (uint32_t)dh << 16, t->line | t->tmem << 9 | t->siz << 18 };
+    uint32_t slot = (key[0] ^ key[1] * 31 ^ key[2] * 131) & (TEX_HASH - 1);
+    TexEnt* e;
+    for (e = tex_tab[slot]; e; e = e->next)
+        if (!memcmp(e->key, key, sizeof(key))) break;
+    if (e) st.tex_hits++;
+    else {
+        uint32_t bytes = (uint32_t)(pw * ph * 4);
+        tex_evict(bytes);
+        e = calloc(1, sizeof(*e));
+        uint32_t* px = NULL;
+#ifdef __psp__
+        px = memalign(16, bytes);
+#else
+        if (posix_memalign((void**)&px, 16, bytes)) px = NULL;
+#endif
+        if (!e || !px) { free(e); free(px); LOG_N(5, LV_ERROR, LOG_GFX, "out of memory for a %dx%d texture (cache %u KB)", pw, ph, (unsigned)(tex_total >> 10)); return 0; }
+        for (int y = 0; y < ph; y++) {
+            int yy = !clamp_t ? y % dh : y < dh ? y : dh - 1;
+            int sy = mir_t && yy >= h ? 2 * h - 1 - yy : yy;
+            for (int x = 0; x < pw; x++) {
+                int xx = !clamp_s ? x % dw : x < dw ? x : dw - 1;
+                int sx = mir_s && xx >= w ? 2 * w - 1 - xx : xx;
+                uint32_t c = texel(t, (uint32_t)sx, (uint32_t)sy);
+                if (white_rgb) c |= 0x00FFFFFFu;
+                px[y * pw + x] = c;
+            }
+        }
+        gb_texture_ready(px, (int)bytes);
+        memcpy(e->key, key, sizeof(key));
+        e->px = px; e->w = pw; e->h = ph; e->bytes = bytes;
+        e->next = tex_tab[slot]; tex_tab[slot] = e;
+        tex_total += bytes;
+        if (tex_total > st.tex_bytes_peak) st.tex_bytes_peak = tex_total;
+        st.tex_decoded++;
+    }
+    e->used = gb_frame();
+    u->px = e->px; u->w = e->w; u->h = e->h; u->dec_w = dw; u->dec_h = dh;
+    u->wrap_s = !clamp_s; u->wrap_t = !clamp_t;
+    /* texel coordinate = (s scaled by the tile's shift) - tile origin; then normalised */
+    float fs = t->shifts == 0 ? 1.0f : t->shifts <= 10 ? 1.0f / (float)(1 << t->shifts) : (float)(1 << (16 - t->shifts));
+    float ft = t->shiftt == 0 ? 1.0f : t->shiftt <= 10 ? 1.0f / (float)(1 << t->shiftt) : (float)(1 << (16 - t->shiftt));
+    int lin = ((om_h >> 12) & 3) == 2 && CYCLE_TYPE() != CYC_COPY;
+    float half = lin && !for_rect ? 0.5f : 0.0f;
+    u->su = fs / (float)u->w; u->sv = ft / (float)u->h;
+    u->ou = (-(float)t->uls * 0.25f + half) / (float)u->w;
+    u->ov = (-(float)t->ult * 0.25f + half) / (float)u->h;
+    return 1;
+}
+
+/* ---------- draw state ---------- */
+
+static void flush_batch(void) {
+    if (batch_n) { gb_draw(batch, batch_n); st.batches++; batch_n = 0; }
+}
+
+static TexUse cur_tex;
+static int cur_tex_on, rect_tile, rect_depth;
+static int for_rect_tile(void) { return rect_tile; }
+
+static void blender(int* blend, int* alpha_test, int* alpha_ref) {
+    int cyc = CYCLE_TYPE(), p, a, m, b;
+    uint32_t l = om_l;
+    if (cyc == CYC_2) { p = (l >> 28) & 3; a = (l >> 24) & 3; m = (l >> 20) & 3; b = (l >> 16) & 3; }
+    else { p = (l >> 30) & 3; a = (l >> 26) & 3; m = (l >> 22) & 3; b = (l >> 18) & 3; }
+    *blend = (l & 0x4000) && p == 0 && m == 1 && b == 0 && a == 0;
+    *alpha_test = 0; *alpha_ref = 0;
+    if ((l & 3) == 1) { *alpha_test = 1; *alpha_ref = blend_rgba[3] ? blend_rgba[3] - 1 : 0; }
+    else if (!*blend && (l & 0x1000) && (l & 0x2000)) { *alpha_test = 1; *alpha_ref = 0x3F; }   /* texture edge */
+    else if (*blend) { *alpha_test = 1; *alpha_ref = 0; }
+    (void)p;
+}
+
+static int prim_depth_value(void) {
+    float z = (float)(prim_z & 0x7FFF) / 32.0f;
+    float ndc = vp_sz != 0 ? (z - vp_tz) / vp_sz : 0;
+    float d = (1.0f - ndc) * 32767.5f;
+    return d < 0 ? 0 : d > 65535 ? 65535 : (int)d;
+}
+
+/* GE state for triangles (rect = 0) or rectangles. */
+static void make_state(GbState* s, int rect) {
+    memset(s, 0, sizeof(*s));
+    rect_depth = 0;
+    int cyc = CYCLE_TYPE();
+    int blend, at, ar;
+    blender(&blend, &at, &ar);
+    s->blend = cyc < CYC_COPY && blend;
+    s->alpha_test = at; s->alpha_ref = ar;
+    if (cyc == CYC_FILL) { s->alpha_test = 0; s->blend = 0; cur_tex_on = 0; return; }
+    if (cyc == CYC_COPY) {
+        int ti = for_rect_tile();
+        cur_tex_on = get_texture(ti, 0, 1, &cur_tex);
+        s->tfx = GB_TFX_REPLACE; s->tex_alpha = 1;
+        s->alpha_test = (om_l & 3) != 0; s->alpha_ref = 0;
+    } else {
+        reduce();
+        int need_tex = (red.tex_rgb || red.tex_a) && (rect || texs.on);
+        int ti = (rect ? for_rect_tile() : texs.tile) + red.uses_t1_only;
+        cur_tex_on = need_tex && get_texture(ti, !red.tex_rgb, rect, &cur_tex);
+        s->tfx = red.tfx; s->tex_alpha = red.tex_a;
+        if (red.blend_env) s->env = blend_env_color();
+    }
+    if (cur_tex_on) {
+        s->tex = cur_tex.px; s->tw = cur_tex.w; s->th = cur_tex.h;
+        s->wrap_s = cur_tex.wrap_s; s->wrap_t = cur_tex.wrap_t;
+        s->linear = ((om_h >> 12) & 3) == 2 && cyc != CYC_COPY;
+        s->su = cur_tex.su; s->sv = cur_tex.sv; s->ou = cur_tex.ou; s->ov = cur_tex.ov;
+    }
+    int zcmp = (om_l & 0x10) != 0, zupd = (om_l & 0x20) != 0, zprim = (om_l & 4) != 0;
+    if (rect) {
+        s->depth_test = zcmp && zprim; s->depth_write = zupd && zprim;
+    } else {
+        s->depth_test = zcmp && (geom & G_ZBUFFER); s->depth_write = zupd && (geom & G_ZBUFFER);
+    }
+    if (rect && zprim && (s->depth_test || s->depth_write)) rect_depth = prim_depth_value();
+    if (((om_l >> 10) & 3) == 3) s->depth_bias = 8;
+}
+
+static void prepare_tris(void) {
+    if (!state_dirty) return;
+    flush_batch();
+    GbState s; make_state(&s, 0);
+    gb_state(&s);
+    state_dirty = 0;
+}
+
+/* ---------- triangles ---------- */
+
+#define WMIN 0.01f
+#define GUARD 4.0f
+
+static void vtx_codes(V* v) {
+    uint8_t c = 0;
+    if (v->cx < -v->cw) c |= 1;
+    if (v->cx > v->cw) c |= 2;
+    if (v->cy < -v->cw) c |= 4;
+    if (v->cy > v->cw) c |= 8;
+    if (v->cz < -v->cw) c |= 16;
+    if (v->cz > v->cw) c |= 32;
+    if (v->cw < WMIN) c |= 64;
+    v->rej = c;
+    v->clip = (c & (16 | 32 | 64)) || fabsf(v->cx) > GUARD * v->cw || fabsf(v->cy) > GUARD * v->cw;
+}
+
+static int emit(const GbVertex* g) {
+    if (arena_used >= arena_cap) { st.arena_full++; return -1; }
+    arena[arena_used] = *g;
+    return arena_used++;
+}
+
+static int ge_index(V* v) {
+    if (v->ver != color_ver) {
+        GbVertex g = { v->s, v->t, ge_color(v->c), v->vx, v->vy, v->vz };
+        int i = emit(&g);
+        if (i < 0) return -1;
+        v->ge = (uint16_t)i; v->ver = color_ver;
+    }
+    return v->ge;
+}
+
+static void push3(int a, int b, int c) {
+    if (a < 0 || b < 0 || c < 0) return;
+    if (batch_n + 3 > (int)(sizeof(batch) / sizeof(batch[0]))) flush_batch();
+    batch[batch_n++] = (uint16_t)a; batch[batch_n++] = (uint16_t)b; batch[batch_n++] = (uint16_t)c;
+}
+
+/* Clipping in homogeneous space against near (and w > 0), far and a guard band. */
+typedef struct { float v[14]; } CV;   /* vx vy vz cx cy cz cw s t r g b a (0..1) */
+static float plane_dist(const CV* p, int k) {
+    float x = p->v[3], y = p->v[4], z = p->v[5], w = p->v[6];
+    switch (k) {
+    case 0: return w - WMIN;
+    case 1: return z + w;
+    case 2: return w - z;
+    case 3: return x + GUARD * w;
+    case 4: return GUARD * w - x;
+    case 5: return y + GUARD * w;
+    default: return GUARD * w - y;
+    }
+}
+static void clip_tri(V* a, V* b, V* c) {
+    CV buf[2][16]; int n = 3, cur = 0;
+    V* src[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        CV* p = &buf[0][i]; V* s = src[i];
+        uint32_t col = ge_color(s->c);
+        float f[13] = { s->vx, s->vy, s->vz, s->cx, s->cy, s->cz, s->cw, s->s, s->t,
+                        (col & 0xFF) / 255.0f, ((col >> 8) & 0xFF) / 255.0f, ((col >> 16) & 0xFF) / 255.0f, (col >> 24) / 255.0f };
+        memcpy(p->v, f, sizeof(f));
+    }
+    for (int k = 0; k < 7 && n >= 3; k++) {
+        CV* in = buf[cur]; CV* out = buf[cur ^ 1]; int m = 0;
+        for (int i = 0; i < n; i++) {
+            CV* p = &in[i]; CV* q = &in[(i + 1) % n];
+            float dp = plane_dist(p, k), dq = plane_dist(q, k);
+            if (dp >= 0 && m < 15) out[m++] = *p;
+            if ((dp >= 0) != (dq >= 0) && m < 15) {
+                float t = dp / (dp - dq);
+                for (int j = 0; j < 13; j++) out[m].v[j] = p->v[j] + (q->v[j] - p->v[j]) * t;
+                m++;
+            }
+        }
+        n = m; cur ^= 1;
+    }
+    if (n < 3) return;
+    st.clipped++;
+    int idx[16];
+    for (int i = 0; i < n; i++) {
+        const float* f = buf[cur][i].v;
+        GbVertex g = { f[7], f[8], (uint32_t)f2b(f[9]) | (uint32_t)f2b(f[10]) << 8 | (uint32_t)f2b(f[11]) << 16 | (uint32_t)f2b(f[12]) << 24,
+                       f[0], f[1], f[2] };
+        idx[i] = emit(&g);
+    }
+    for (int i = 1; i + 1 < n; i++) push3(idx[0], idx[i], idx[i + 1]);
+}
+
+static void tri(int i0, int i1, int i2) {
+    if ((unsigned)i0 >= NV || (unsigned)i1 >= NV || (unsigned)i2 >= NV) { st.bad_cmd++; return; }
+    V *a = &vb[i0], *b = &vb[i1], *c = &vb[i2];
+    if (!on_screen) { st.offscreen++; return; }
+    if (a->rej & b->rej & c->rej) { st.rejected++; return; }
+    if ((geom & (G_CULL_FRONT | G_CULL_BACK)) && !((a->rej | b->rej | c->rej) & 64)) {
+        float ax = a->cx / a->cw, ay = a->cy / a->cw, bx = b->cx / b->cw, by = b->cy / b->cw, cx = c->cx / c->cw, cy = c->cy / c->cw;
+        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (((geom & G_CULL_BACK) && area <= 0) || ((geom & G_CULL_FRONT) && area >= 0)) { st.culled++; return; }
+    }
+    prepare_tris();
+    st.tris++;
+    frame_tris++;
+    if (a->clip | b->clip | c->clip) { clip_tri(a, b, c); return; }
+    push3(ge_index(a), ge_index(b), ge_index(c));
+}
+
+/* ---------- vertices ---------- */
+
+static void load_vertices(uint32_t addr, int n, int dest) {
+    if (dest < 0 || n < 0 || dest + n > NV) { st.bad_cmd++; return; }
+    if (mp_dirty) update_mp();
+    if (lights_dirty && (geom & (G_LIGHTING | G_TEXTURE_GEN))) update_lights();
+    const Mat* M = &mv[mv_top];
+    float tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f), ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
+    for (int i = 0; i < n; i++, addr += 16) {
+        uint32_t w0 = P32(addr), w1 = P32(addr + 4), w2 = P32(addr + 8), w3 = P32(addr + 12);
+        float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
+        V* v = &vb[dest + i];
+        v->vx = x * M->m[0][0] + y * M->m[1][0] + z * M->m[2][0] + M->m[3][0];
+        v->vy = x * M->m[0][1] + y * M->m[1][1] + z * M->m[2][1] + M->m[3][1];
+        v->vz = x * M->m[0][2] + y * M->m[1][2] + z * M->m[2][2] + M->m[3][2];
+        v->cx = x * mp.m[0][0] + y * mp.m[1][0] + z * mp.m[2][0] + mp.m[3][0];
+        v->cy = x * mp.m[0][1] + y * mp.m[1][1] + z * mp.m[2][1] + mp.m[3][1];
+        v->cz = x * mp.m[0][2] + y * mp.m[1][2] + z * mp.m[2][2] + mp.m[3][2];
+        v->cw = x * mp.m[0][3] + y * mp.m[1][3] + z * mp.m[2][3] + mp.m[3][3];
+        uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
+        float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
+        if (geom & G_LIGHTING) {
+            float nx = (int8_t)r, ny = (int8_t)g, nz = (int8_t)b;
+            float cr = light_col[nlights][0], cg = light_col[nlights][1], cb = light_col[nlights][2];
+            for (int l = 0; l < nlights && l < 7; l++) {
+                float d = (nx * light_coef[l][0] + ny * light_coef[l][1] + nz * light_coef[l][2]) * (1.0f / 127.0f);
+                if (d > 0) { cr += d * light_col[l][0]; cg += d * light_col[l][1]; cb += d * light_col[l][2]; }
+            }
+            v->c[0] = cr > 255 ? 255 : (uint8_t)cr; v->c[1] = cg > 255 ? 255 : (uint8_t)cg; v->c[2] = cb > 255 ? 255 : (uint8_t)cb;
+            if (geom & G_TEXTURE_GEN) {
+                float dx = (nx * lookat_coef[0][0] + ny * lookat_coef[0][1] + nz * lookat_coef[0][2]) * (1.0f / 127.0f);
+                float dy = (nx * lookat_coef[1][0] + ny * lookat_coef[1][1] + nz * lookat_coef[1][2]) * (1.0f / 127.0f);
+                if (geom & G_TEXTURE_GEN_LINEAR) { dx = acosf(-dx) * (0.5f / 3.14159265f); dy = acosf(-dy) * (0.5f / 3.14159265f); }
+                else { dx = (dx + 1.0f) * 0.25f; dy = (dy + 1.0f) * 0.25f; }
+                s = dx * 65536.0f; t = dy * 65536.0f;    /* the RSP: S10.5 coordinate = d * scale */
+            }
+        } else {
+            v->c[0] = r; v->c[1] = g; v->c[2] = b;
+        }
+        v->c[3] = al;
+        v->s = s * tsc; v->t = t * ttc;
+        if (geom & G_FOG) {
+            float w = v->cw > 0.001f ? v->cw : 0.001f;
+            float f = v->cz / w * (float)fog_mul + (float)fog_off;
+            v->c[3] = f < 0 ? 0 : f > 255 ? 255 : (uint8_t)f;
+        }
+        vtx_codes(v);
+        v->ver = 0;
+    }
+    st.vtx += (uint32_t)n;
+}
+
+/* ---------- rectangles (2D, screen space) ---------- */
+
+static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
+    if (!on_screen) { st.offscreen++; return; }
+    flush_batch();
+    rect_tile = tile;
+    GbState s; make_state(&s, 1);
+    uint32_t col;
+    int cyc = CYCLE_TYPE();
+    if (cyc == CYC_FILL) {
+        uint32_t c = cimg.siz == 3 ? fill_color : fill_color >> 16;
+        col = cimg.siz == 3 ? rgba(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, 255) : (c5551(c) | 0xFF000000u);
+        s.tex = NULL;
+    } else if (cyc == CYC_COPY) {
+        col = 0xFFFFFFFFu;
+    } else {
+        static const uint8_t white[4] = { 255, 255, 255, 255 };
+        col = ge_color(white);
+    }
+    if (!textured) s.tex = NULL;
+    gb_state(&s);
+    state_dirty = 1;
+    GbVertex v[2];
+    float w = x1 - x0, h = y1 - y0;
+    if (textured) { v[0].x = map_x(x0); v[1].x = map_x(x1); }     /* pictures keep their proportions */
+    else { v[0].x = map_x0(x0); v[1].x = map_x1(x1); }             /* fills reach the screen edges */
+    v[0].y = map_y(y0); v[1].y = map_y(y1);
+    v[0].z = v[1].z = (float)rect_depth; v[0].color = v[1].color = col;
+    if (s.tex) {
+        const Tile* t = &tiles[tile & 7];
+        float u0 = s0 - (float)t->uls * 0.25f, vv0 = t0 - (float)t->ult * 0.25f;
+        v[0].u = u0; v[0].v = vv0;
+        if (!flip) { v[1].u = u0 + w * dsdx; v[1].v = vv0 + h * dtdy; }
+        else { v[1].u = u0 + h * dsdx; v[1].v = vv0 + w * dtdy; }
+    } else {
+        v[0].u = v[0].v = v[1].u = v[1].v = 0;
+    }
+    if (textured) {
+        /* The TV shows only part of each line (x n64_x0 .. + n64_w): pictures outside it stay hidden. */
+        float l = map_x(n64_x0), r = map_x(n64_x0 + n64_w), sx = v[1].x - v[0].x;
+        if (v[1].x <= l || v[0].x >= r || sx <= 0) { st.rects++; return; }
+        float* a0 = flip ? &v[0].v : &v[0].u;
+        float* a1 = flip ? &v[1].v : &v[1].u;
+        float da = (*a1 - *a0) / sx;
+        if (v[0].x < l) { *a0 += (l - v[0].x) * da; v[0].x = l; }
+        if (v[1].x > r) { *a1 -= (v[1].x - r) * da; v[1].x = r; }
+        if (!frame_tris) {
+            frame_rect_area += (v[1].x - v[0].x) * (v[1].y - v[0].y);
+            if (!layout2d && frame_rect_area > 0.5f * (r - l) * (float)GB_H) { layout2d = 1; set_scissor(); gb_state(&s); }
+        }
+    }
+    gb_rect(v, flip);
+    st.rects++;
+}
+
+/* ---------- loads into TMEM ---------- */
+
+static void load_block(uint32_t w0, uint32_t w1) {
+    Tile* t = &tiles[(w1 >> 24) & 7];
+    uint32_t uls = (w0 >> 12) & 0xFFF, ult = w0 & 0xFFF, lrs = (w1 >> 12) & 0xFFF, dxt = w1 & 0xFFF;
+    t->uls = uls << 2; t->ult = ult << 2; t->lrs = lrs << 2; t->lrt = ult << 2;
+    uint32_t texels = lrs - uls + 1, bytes = (texels << timg.siz) >> 1;
+    if (bytes > 4096) bytes = 4096;
+    uint32_t src = timg.addr + (((ult * timg.width + uls) << timg.siz) >> 1), dst = t->tmem * 8;
+    uint32_t words = (bytes + 7) / 8;
+    for (uint32_t i = 0; i < words; i++) {
+        uint32_t sw = dxt && (((i * dxt) >> 11) & 1) ? 4 : 0;
+        uint32_t hi = P32(src + i * 8), lo = P32(src + i * 8 + 4);
+        uint32_t d = (dst + i * 8) & 0xFFF;
+        uint32_t a = sw ? lo : hi, b = sw ? hi : lo;
+        tmem[d] = a >> 24; tmem[(d + 1) & 0xFFF] = a >> 16; tmem[(d + 2) & 0xFFF] = a >> 8; tmem[(d + 3) & 0xFFF] = a;
+        tmem[(d + 4) & 0xFFF] = b >> 24; tmem[(d + 5) & 0xFFF] = b >> 16; tmem[(d + 6) & 0xFFF] = b >> 8; tmem[(d + 7) & 0xFFF] = b;
+    }
+    tmem_gen++;
+}
+
+static void load_tile(uint32_t w0, uint32_t w1) {
+    Tile* t = &tiles[(w1 >> 24) & 7];
+    uint32_t uls = (w0 >> 12) & 0xFFF, ult = w0 & 0xFFF, lrs = (w1 >> 12) & 0xFFF, lrt = w1 & 0xFFF;
+    t->uls = uls; t->ult = ult; t->lrs = lrs; t->lrt = lrt;
+    uint32_t x0 = uls >> 2, y0 = ult >> 2, x1 = lrs >> 2, y1 = lrt >> 2;
+    if (x1 < x0 || y1 < y0) return;
+    uint32_t siz = timg.siz, stride = t->line * 8 * (siz == 3 ? 2 : 1);
+    uint32_t rowbytes = ((x1 - x0 + 1) << siz) >> 1;
+    for (uint32_t y = y0; y <= y1 && (y - y0) < 1024; y++) {
+        uint32_t src = timg.addr + (((y * timg.width + x0) << siz) >> 1);
+        uint32_t dst = t->tmem * 8 + (y - y0) * stride, sw = ((y - y0) & 1) ? 4 : 0;
+        for (uint32_t i = 0; i < rowbytes && i < 4096; i++) tmem[((dst + i) ^ sw) & 0xFFF] = (uint8_t)P8(src + i);
+    }
+    tmem_gen++;
+}
+
+static void load_tlut(uint32_t w0, uint32_t w1) {
+    Tile* t = &tiles[(w1 >> 24) & 7];
+    uint32_t uls = (w0 >> 14) & 0x3FF, lrs = (w1 >> 14) & 0x3FF;
+    if (lrs < uls) return;
+    uint32_t n = lrs - uls + 1, src = timg.addr + uls * 2, dst = t->tmem * 8;
+    for (uint32_t i = 0; i < n && i < 256; i++) {
+        uint32_t c = P16(src + 2 * i);
+        tmem[(dst + i * 8) & 0xFFF] = c >> 8; tmem[(dst + i * 8 + 1) & 0xFFF] = c & 0xFF;
+    }
+    tmem_gen++;
+}
+
+/* ---------- the display list ---------- */
+
+static inline uint32_t segaddr(uint32_t a) { return (seg[(a >> 24) & 0xF] + (a & 0x00FFFFFFu)) & 0x00FFFFFFu; }
+
+static void send_viewport(void) {
+    gb_viewport(map_x(vp_tx), map_y(vp_ty), vp_sx * kx / wide, vp_sy * ky);
+}
+
+static void set_viewport(uint32_t a) {
+    vp_sx = (float)(int16_t)P16(a) / 4.0f; vp_sy = (float)(int16_t)P16(a + 2) / 4.0f; vp_sz = (float)(int16_t)P16(a + 4);
+    vp_tx = (float)(int16_t)P16(a + 8) / 4.0f; vp_ty = (float)(int16_t)P16(a + 10) / 4.0f; vp_tz = (float)(int16_t)P16(a + 12);
+    flush_batch();
+    send_viewport();
+    state_dirty = 1;
+}
+
+static void set_scissor(void) {
+    flush_batch();
+    float x0 = layout2d ? map_x((float)scis_x0) : map_x0((float)scis_x0), x1 = layout2d ? map_x((float)scis_x1) : map_x1((float)scis_x1);
+    float l = map_x(n64_x0), r = map_x(n64_x0 + n64_w);
+    if (layout2d && x0 < l) x0 = l;
+    if (layout2d && x1 > r) x1 = r;
+    gb_scissor((int)(x0 + 0.5f), (int)(map_y((float)scis_y0) + 0.5f), (int)(x1 + 0.5f), (int)(map_y((float)scis_y1) + 0.5f));
+}
+
+static void set_cimg(uint32_t w0, uint32_t w1) {
+    flush_batch();
+    cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
+    int shown = vi_is_screen(cimg.addr, cimg.width * 2 * 8);   /* the TV's picture starts a few lines in */
+    uint32_t vi_w = g_vi_mode ? rd32(g_vi_mode + 0x08) : 0;            /* the video mode's line width */
+    on_screen = cimg.addr != zimg && cimg.siz >= 2 && (shown == 1 || cimg.width == vi_w || (shown < 0 && cimg.width >= 300));
+    /* Each image the game draws into, once (the screen's two or three buffers, the depth buffer
+     * cleared as a colour image, and the small images it later reads as textures). */
+    static uint32_t seen[32]; static int nseen;
+    uint32_t key = cimg.addr | (cimg.width & 0x3FF) << 22;
+    int k = 0;
+    while (k < nseen && seen[k] != key) k++;
+    if (k == nseen && nseen < 32) {
+        seen[nseen++] = key;
+        LOGI(LOG_GFX, "draws into 0x%06X, %u wide, format %u/%u: %s", (unsigned)cimg.addr, (unsigned)cimg.width,
+             (unsigned)cimg.fmt, (unsigned)cimg.siz, cimg.addr == zimg ? "the depth buffer (cleared)" : on_screen ? "the screen" : "an image the game reuses: skipped for now");
+    }
+    if (on_screen && (uint32_t)cimg.width != cimg_w_seen) { aspect_update(); update_proj(); mp_dirty = 1; send_viewport(); set_scissor(); }
+}
+
+static void run_dl(uint32_t pc) {
+    uint32_t stack[18]; int sp = 0;
+    uint32_t half1 = 0;
+    for (uint32_t guard = 0; guard < 400000; guard++) {
+        uint32_t w0 = P32(pc), w1 = P32(pc + 4);
+        pc += 8;
+        st.cmds++;
+        switch (w0 >> 24) {
+        case 0x00: break;                                               /* G_NOOP */
+        case 0x01: {                                                    /* G_VTX */
+            int n = (w0 >> 12) & 0xFF, end = (w0 >> 1) & 0x7F;
+            load_vertices(segaddr(w1), n, end - n);
+            break;
+        }
+        case 0x02: {                                                    /* G_MODIFYVTX */
+            int where = (w0 >> 16) & 0xFF, i = (w0 & 0xFFFF) / 2;
+            if (i >= NV) break;
+            if (where == 0x10) { vb[i].c[0] = w1 >> 24; vb[i].c[1] = w1 >> 16; vb[i].c[2] = w1 >> 8; vb[i].c[3] = w1; vb[i].ver = 0; }
+            else if (where == 0x14) { vb[i].s = (float)(int16_t)(w1 >> 16) / 32.0f; vb[i].t = (float)(int16_t)w1 / 32.0f; vb[i].ver = 0; }
+            else LOG_N(5, LV_INFO, LOG_GFX, "G_MODIFYVTX 0x%02X not handled", where);
+            break;
+        }
+        case 0x03: {                                                    /* G_CULLDL */
+            int v0 = (w0 & 0xFFFF) / 2, v1 = (w1 & 0xFFFF) / 2;
+            uint8_t all = 0xFF;
+            for (int i = v0; i <= v1 && i < NV; i++) all &= vb[i].rej;
+            if (all & 63) { if (sp == 0) return; pc = stack[--sp]; }
+            break;
+        }
+        case 0x04:                                                      /* G_BRANCH_Z: always take the near branch */
+            if (sp == 0 && half1 == 0) break;
+            pc = segaddr(half1);
+            break;
+        case 0x05:                                                      /* G_TRI1 */
+            tri(((w0 >> 16) & 0xFF) / 2, ((w0 >> 8) & 0xFF) / 2, (w0 & 0xFF) / 2);
+            break;
+        case 0x06: case 0x07:                                           /* G_TRI2, G_QUAD */
+            tri(((w0 >> 16) & 0xFF) / 2, ((w0 >> 8) & 0xFF) / 2, (w0 & 0xFF) / 2);
+            tri(((w1 >> 16) & 0xFF) / 2, ((w1 >> 8) & 0xFF) / 2, (w1 & 0xFF) / 2);
+            break;
+        case 0xD7:                                                      /* G_TEXTURE */
+            texs.level = (w0 >> 11) & 7; texs.tile = (w0 >> 8) & 7; texs.on = (w0 >> 1) & 0x7F;
+            texs.sc = w1 >> 16; texs.tc = w1 & 0xFFFF;
+            state_dirty = 1;
+            break;
+        case 0xD8: {                                                    /* G_POPMTX */
+            int n = (int)(w1 / 64);
+            mv_top = mv_top >= n ? mv_top - n : 0;
+            mp_dirty = lights_dirty = 1;
+            break;
+        }
+        case 0xD9:                                                      /* G_GEOMETRYMODE */
+            geom = (geom & (w0 | 0xFF000000u)) | w1;
+            state_dirty = 1; color_ver++;
+            break;
+        case 0xDA: {                                                    /* G_MTX */
+            uint32_t p = (w0 & 0xFF) ^ 1;
+            Mat m; mat_read(&m, segaddr(w1));
+            if (p & 4) {
+                if (p & 2) proj = m; else mat_mul(&proj, &m, &proj);
+                flush_batch();
+                update_proj();
+            } else {
+                if ((p & 1) && mv_top + 1 < MV_DEPTH) { mv[mv_top + 1] = mv[mv_top]; mv_top++; }
+                if (p & 2) mv[mv_top] = m; else mat_mul(&mv[mv_top], &m, &mv[mv_top]);
+                lights_dirty = 1;
+            }
+            mp_dirty = 1;
+            break;
+        }
+        case 0xDB: {                                                    /* G_MOVEWORD */
+            uint32_t idx = (w0 >> 16) & 0xFF, off = w0 & 0xFFFF;
+            switch (idx) {
+            case 0x02: nlights = (int)(w1 / 24); if (nlights > 7) nlights = 7; lights_dirty = 1; break;
+            case 0x06: seg[(off / 4) & 15] = w1 & 0x00FFFFFFu; break;
+            case 0x08: fog_mul = (int16_t)(w1 >> 16); fog_off = (int16_t)w1; break;
+            case 0x0A: {
+                int l = (int)(off / 24);
+                if (l < 8 && (off % 24) == 0) { light_col[l][0] = w1 >> 24; light_col[l][1] = w1 >> 16; light_col[l][2] = w1 >> 8; }
+                break;
+            }
+            default: break;                                             /* clip ratio, perspnorm, forced matrix */
+            }
+            break;
+        }
+        case 0xDC: {                                                    /* G_MOVEMEM */
+            uint32_t idx = w0 & 0xFF, off = ((w0 >> 8) & 0xFF) * 8, a = segaddr(w1);
+            if (idx == 8) set_viewport(a);
+            else if (idx == 10) {
+                if (off == 0 || off == 24) {
+                    int k = off / 24;
+                    lookat_dir[k][0] = (int8_t)P8(a + 8); lookat_dir[k][1] = (int8_t)P8(a + 9); lookat_dir[k][2] = (int8_t)P8(a + 10);
+                } else {
+                    int l = (int)(off / 24) - 2;
+                    if (l >= 0 && l < 8) {
+                        for (int i = 0; i < 3; i++) { light_col[l][i] = (uint8_t)P8(a + i); light_dir[l][i] = (int8_t)P8(a + 8 + i); }
+                    }
+                }
+                lights_dirty = 1;
+            } else LOG_N(5, LV_INFO, LOG_GFX, "G_MOVEMEM %u not handled", (unsigned)idx);
+            break;
+        }
+        case 0xDD: LOG_N(3, LV_WARN, LOG_GFX, "G_LOAD_UCODE not handled"); break;
+        case 0xDE:                                                      /* G_DL */
+            if (((w0 >> 16) & 0xFF) == 0) {
+                if (sp >= 18) { st.dl_depth++; LOG_N(5, LV_ERROR, LOG_GFX, "display list nesting deeper than 18"); return; }
+                stack[sp++] = pc;
+            }
+            pc = segaddr(w1);
+            break;
+        case 0xDF:                                                      /* G_ENDDL */
+            if (sp == 0) return;
+            pc = stack[--sp];
+            break;
+        case 0xE0: break;                                               /* G_SPNOOP */
+        case 0xE1: half1 = w1; break;                                   /* G_RDPHALF_1 */
+        case 0xE2: case 0xE3: {                                         /* G_SETOTHERMODE_L/H */
+            uint32_t len = (w0 & 0xFF) + 1, shift = 32 - ((w0 >> 8) & 0xFF) - len;
+            uint32_t mask = len >= 32 ? 0xFFFFFFFFu : ((1u << len) - 1) << shift;
+            uint32_t* om = (w0 >> 24) == 0xE2 ? &om_l : &om_h;
+            *om = (*om & ~mask) | (w1 & mask);
+            state_dirty = 1; color_ver++;
+            break;
+        }
+        case 0xE4: case 0xE5: {                                         /* G_TEXRECT(FLIP) + RDPHALF_1/2 */
+            uint32_t h1 = P32(pc + 4), h2 = P32(pc + 12);
+            pc += 16;
+            float lrx = ((w0 >> 12) & 0xFFF) / 4.0f, lry = (w0 & 0xFFF) / 4.0f;
+            float ulx = ((w1 >> 12) & 0xFFF) / 4.0f, uly = (w1 & 0xFFF) / 4.0f;
+            float s = (float)(int16_t)(h1 >> 16) / 32.0f, t = (float)(int16_t)h1 / 32.0f;
+            float dsdx = (float)(int16_t)(h2 >> 16) / 1024.0f, dtdy = (float)(int16_t)h2 / 1024.0f;
+            if (CYCLE_TYPE() == CYC_COPY) { dsdx /= 4.0f; lrx += 1; lry += 1; }
+            rect(ulx, uly, lrx, lry, (w1 >> 24) & 7, s, t, dsdx, dtdy, (w0 >> 24) == 0xE5, 1);
+            break;
+        }
+        case 0xE6: case 0xE7: case 0xE8: case 0xE9: break;              /* syncs */
+        case 0xEA: case 0xEB: case 0xEC: break;                         /* key, convert */
+        case 0xED:                                                      /* G_SETSCISSOR */
+            scis_x0 = (int)(((w0 >> 12) & 0xFFF) / 4); scis_y0 = (int)((w0 & 0xFFF) / 4);
+            scis_x1 = (int)(((w1 >> 12) & 0xFFF) / 4); scis_y1 = (int)((w1 & 0xFFF) / 4);
+            set_scissor();
+            break;
+        case 0xEE: prim_z = w1 >> 16; state_dirty = 1; break;           /* G_SETPRIMDEPTH */
+        case 0xEF: om_h = (om_h & 0xFF000000u) | (w0 & 0x00FFFFFFu); om_l = w1; state_dirty = 1; color_ver++; break;
+        case 0xF0: load_tlut(w0, w1); state_dirty = 1; break;
+        case 0xF1: break;                                               /* G_RDPHALF_2 */
+        case 0xF2: {                                                    /* G_SETTILESIZE */
+            Tile* t = &tiles[(w1 >> 24) & 7];
+            t->uls = (w0 >> 12) & 0xFFF; t->ult = w0 & 0xFFF; t->lrs = (w1 >> 12) & 0xFFF; t->lrt = w1 & 0xFFF;
+            state_dirty = 1;
+            break;
+        }
+        case 0xF3: load_block(w0, w1); state_dirty = 1; break;
+        case 0xF4: load_tile(w0, w1); state_dirty = 1; break;
+        case 0xF5: {                                                    /* G_SETTILE */
+            Tile* t = &tiles[(w1 >> 24) & 7];
+            t->fmt = (w0 >> 21) & 7; t->siz = (w0 >> 19) & 3; t->line = (w0 >> 9) & 0x1FF; t->tmem = w0 & 0x1FF;
+            t->pal = (w1 >> 20) & 0xF; t->cmt = (w1 >> 18) & 3; t->maskt = (w1 >> 14) & 0xF; t->shiftt = (w1 >> 10) & 0xF;
+            t->cms = (w1 >> 8) & 3; t->masks = (w1 >> 4) & 0xF; t->shifts = w1 & 0xF;
+            state_dirty = 1;
+            break;
+        }
+        case 0xF6: {                                                    /* G_FILLRECT */
+            float lrx = (float)((w0 >> 14) & 0x3FF), lry = (float)((w0 >> 2) & 0x3FF);
+            float ulx = (float)((w1 >> 14) & 0x3FF), uly = (float)((w1 >> 2) & 0x3FF);
+            int cyc = CYCLE_TYPE();
+            if (cyc >= CYC_COPY) { lrx += 1; lry += 1; }
+            if (cimg.addr == zimg) { flush_batch(); gb_clear_depth(); break; }
+            rect(ulx, uly, lrx, lry, 0, 0, 0, 0, 0, 0, 0);
+            break;
+        }
+        case 0xF7: fill_color = w1; break;
+        case 0xF8: fog_rgba[0] = w1 >> 24; fog_rgba[1] = w1 >> 16; fog_rgba[2] = w1 >> 8; fog_rgba[3] = w1; break;
+        case 0xF9: blend_rgba[0] = w1 >> 24; blend_rgba[1] = w1 >> 16; blend_rgba[2] = w1 >> 8; blend_rgba[3] = w1; state_dirty = 1; break;
+        case 0xFA:
+            prim_lod = w0 & 0xFF;
+            prim_rgba[0] = w1 >> 24; prim_rgba[1] = w1 >> 16; prim_rgba[2] = w1 >> 8; prim_rgba[3] = w1;
+            state_dirty = 1; color_ver++;
+            break;
+        case 0xFB:
+            env_rgba[0] = w1 >> 24; env_rgba[1] = w1 >> 16; env_rgba[2] = w1 >> 8; env_rgba[3] = w1;
+            state_dirty = 1; color_ver++;
+            break;
+        case 0xFC: cc_hi = w0 & 0x00FFFFFFu; cc_lo = w1; state_dirty = 1; color_ver++; break;
+        case 0xFD: timg.fmt = (w0 >> 21) & 7; timg.siz = (w0 >> 19) & 3; timg.width = (w0 & 0xFFF) + 1; timg.addr = segaddr(w1); break;
+        case 0xFE: zimg = segaddr(w1); break;
+        case 0xFF: set_cimg(w0, w1); break;
+        default:
+            st.bad_cmd++;
+            LOG_N(10, LV_WARN, LOG_GFX, "unknown command %08X %08X at 0x%06X", (unsigned)w0, (unsigned)w1, (unsigned)(pc - 8));
+            break;
+        }
+    }
+    LOG_N(5, LV_ERROR, LOG_GFX, "display list did not end after 400000 commands");
+}
+
+/* ---------- tasks ---------- */
+
+static void reset_rsp(void) {
+    memset(seg, 0, sizeof(seg));
+    mv_top = 0; mat_ident(&mv[0]); mat_ident(&proj); mp_dirty = lights_dirty = 1;
+    geom = 0; nlights = 1; texs.on = 0;
+    for (int i = 0; i < NV; i++) { vb[i].ver = 0; vb[i].rej = 0x7F; vb[i].clip = 0; }
+    update_proj();
+}
+
+void gfx_run_task(uint32_t task) {
+    if (init_failed) return;
+    if (!inited) {
+#ifdef MT_HOST
+        const char* a = getenv("MT_ASPECT");                     /* wide (default), 43, stretch */
+        if (a) aspect = !strcmp(a, "43") ? ASPECT_43 : !strcmp(a, "stretch") ? ASPECT_STRETCH : ASPECT_WIDE;
+#endif
+        if (gb_init() != 0) { init_failed = 1; LOGE(LOG_GFX, "the screen could not be set up: no graphics"); return; }
+        inited = 1;
+        LOGI(LOG_GFX, "renderer started (F3DEX2 on %s, %dx%d)",
+#ifdef __psp__
+             "the GE",
+#else
+             "the software renderer",
+#endif
+             GB_W, GB_H);
+    }
+    uint64_t t0 = plat_time_us();
+    uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
+    aspect_update();
+    if (!frame_open) {
+        gb_begin(0xFF000000u);
+        arena = gb_arena(&arena_cap); arena_used = 0;
+        frame_open = 1; drew_screen = 0;
+        layout2d = 0; frame_tris = 0; frame_rect_area = 0;
+        color_ver++;
+        state_dirty = 1;
+        if (scis_x1 > scis_x0) set_scissor();
+        if (vp_sx != 0) send_viewport();
+    }
+    reset_rsp();
+    task_vi = g_vi_count;
+    bad_addr = 0;
+    uint32_t tris0 = st.tris, rects0 = st.rects;
+    run_dl(dl);
+    flush_batch();
+    if (bad_addr) LOG_N(10, LV_WARN, LOG_GFX, "read outside RDRAM at 0x%08X (display list 0x%06X)", (unsigned)bad_addr, (unsigned)dl);
+    if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
+    if (drew_screen) {
+        st.menu_frames += (uint32_t)layout2d;
+        if ((uint32_t)arena_used > st.arena_peak) st.arena_peak = (uint32_t)arena_used;
+        gb_present();
+        frame_open = 0;
+        st.frames++;
+    }
+    st.tasks++;
+    st.us += plat_time_us() - t0;
+}
+
+int gfx_active(void) { return inited && !init_failed; }
+
+void gfx_report(void) {
+    if (!st.tasks) return;
+    LOGI(LOG_PERF, "GFX %u tasks, %u frames shown (%u with a 2D layout: 3D kept in 4:3), %u.%u ms per task; %u commands, %u vertices, %u triangles (%u culled, %u outside, %u clipped), %u rectangles, %u batches",
+         (unsigned)st.tasks, (unsigned)st.frames, (unsigned)st.menu_frames, (unsigned)(st.us / st.tasks / 1000), (unsigned)(st.us / st.tasks / 100 % 10),
+         (unsigned)st.cmds, (unsigned)st.vtx, (unsigned)st.tris, (unsigned)st.culled, (unsigned)st.rejected, (unsigned)st.clipped,
+         (unsigned)st.rects, (unsigned)st.batches);
+    LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB); skipped %u draws into reused images; vertices per frame peak %u of %d (full %u times); bad commands %u",
+         (unsigned)st.tex_decoded, (unsigned)st.tex_hits, (unsigned)(tex_total >> 10), (unsigned)(st.tex_bytes_peak >> 10),
+         (unsigned)st.offscreen, (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd);
+#ifdef __psp__
+    LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
+         (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),
+         (unsigned)(gb_list_peak >> 10), (unsigned)gb_list_restarts, (unsigned)gb_dropped);
+    gb_sync_us = 0; gb_list_restarts = 0; gb_dropped = 0;
+#endif
+    uint32_t peak = st.tex_bytes_peak;
+    memset(&st, 0, sizeof(st));
+    st.tex_bytes_peak = peak;
+}

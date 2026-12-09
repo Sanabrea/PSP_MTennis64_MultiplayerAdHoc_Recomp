@@ -12,10 +12,16 @@
 #include "log.h"
 #include "plat.h"
 
-#define RDRAM_SIZE   0x800000u            /* what the game sees */
+/* N64 RAM the game sees. Mario Tennis is a 4 MiB game (no Expansion Pak): in 2 minutes of boot,
+ * title, demo and menus it touched nothing above 0x340000 with 8 MiB. 4 MiB lets the port fit a
+ * PSP without the extended memory (the first PSP-3000 test had 8.4 MB free). MT_RDRAM_KB=8192 for 8 MiB. */
+#ifndef MT_RDRAM_KB
+#define MT_RDRAM_KB  4096
+#endif
+#define RDRAM_SIZE   ((uint32_t)MT_RDRAM_KB * 1024u)
 #define RDRAM_EXTRA  0x10000u             /* past it: TLB trash page, cartridge handle */
-#define TRASH_PHYS   0x800000u            /* unmapped TLB accesses land here (tlb.c) */
-#define CART_HANDLE  0x80802000u          /* OSPiHandle returned by osCartRomInit */
+#define TRASH_PHYS   RDRAM_SIZE           /* unmapped TLB accesses land here (tlb.c) */
+#define CART_HANDLE  (0x80000000u + RDRAM_SIZE + 0x2000u)   /* OSPiHandle returned by osCartRomInit */
 
 extern uint8_t* g_rdram;
 

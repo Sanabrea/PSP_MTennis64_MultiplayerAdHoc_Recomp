@@ -15,7 +15,7 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
 /* Small C heap: stdio and small tables. The big blocks (N64 RAM 8 MiB, ROM 16 MiB) come from
  * plat_alloc_big; the first PSP test showed a heap of "all memory but 8 MiB" leaving 764 KB free
  * and refusing 16 MiB. */
-PSP_HEAP_SIZE_KB(4096);
+PSP_HEAP_SIZE_KB(1024);
 
 #define GAME_PRIO   0x20
 #define WRITER_PRIO 0x18   /* above the game: wakes at once, then blocks in Memory Stick I/O while the game runs */

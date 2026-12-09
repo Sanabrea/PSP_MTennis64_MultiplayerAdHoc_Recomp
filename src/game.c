@@ -56,7 +56,7 @@ static void boot(void) {
     wr32(0x8000030C, 0);              /* osResetType: cold boot */
     wr32(0x80000310, 0);              /* osCicId */
     wr32(0x80000314, 0);              /* osVersion */
-    wr32(0x80000318, RDRAM_SIZE);     /* osMemSize: 8 MiB, as upstream's runtime reports */
+    wr32(0x80000318, RDRAM_SIZE);     /* osMemSize (4 MiB, see rt.h) */
     LOGI(LOG_BOOT, "boot variables: osTvType NTSC, osMemSize %u KB", (unsigned)(RDRAM_SIZE / 1024));
     clear_ram(0x803106C0, 0x803106D0);
     clear_ram(0x80000400, BOOT_VRAM);

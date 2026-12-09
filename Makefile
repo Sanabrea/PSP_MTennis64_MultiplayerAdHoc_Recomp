@@ -26,7 +26,7 @@ INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
 # removes the recompiler's per-instruction float-register asserts.
 GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h
-RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"'
+RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"' $(EXTRA)
 
 # ---------------------------------------------------------------- PSP
 PSP_CC   := $(PSPDEV)/bin/psp-gcc

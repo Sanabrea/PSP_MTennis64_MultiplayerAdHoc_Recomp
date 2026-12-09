@@ -71,6 +71,7 @@ Findings:
 - **Deterministic:** two Mac runs of 40 emulated seconds with the same scripted input give identical RDRAM hashes every 5 seconds (`RDRAM hash` lines in PERF). Lockstep can rely on it.
 - **N64Recomp does not store `$ra` for direct calls**, so `ctx->r31` doesn't tell who called. Use a trace build instead: `make host-trace` / `make psp-trace` log each function's first call and each thread's last 64 calls.
 - The first boot writes the save in 119 blocks; they are grouped into one file write.
+- **Memory on the PSP (2026-12-09 tests on a PSP-3000, ARK):** PARAM.SFO MEMSIZE=1 was not honoured, so the game gets the standard 24 MB user memory, about 11.5 MB of it free after the 12 MB program. The port therefore runs in it: 4 MiB N64 RAM (Mario Tennis touches nothing above 0x340000; a 4 MiB and an 8 MiB run differ only in osMemSize and the cartridge-handle pointer), the ROM read from the Memory Stick when 16 MiB don't fit, a 1 MiB C heap, and big blocks from sceKernelAllocPartitionMemory. A heap of "all but 8 MiB" left 764 KB free and still refused 16 MiB.
 - Mac test build (Apple M-series, unoptimised `-O1`): about 0.1-0.3 ms of CPU per game frame in the first 30 seconds (logos, title). The PSP number is the open question.
 
 ## Next steps

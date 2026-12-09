@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* Timing report: every 5 emulated seconds (300 VI retraces) a PERF block in log.txt and a summary
  * on screen. "CPU" is real time minus the time slept waiting for the next retrace, so it is what
  * the game (plus this runtime) costs; with graphics and audio discarded that is the game alone.
@@ -82,8 +83,17 @@ static void report(void) {
     /* Determinism check (host only: 8 MiB costs too much on the PSP): two runs must print the same hashes. */
     uint64_t h = 1469598103934665603ull;
     const uint32_t* w = (const uint32_t*)g_rdram;
-    for (uint32_t i = 0; i < RDRAM_SIZE / 4; i++) h = (h ^ w[i]) * 1099511628211ull;
+    for (uint32_t i = 0; i < 0x400000u / 4; i++) if (i != 0x318 / 4) h = (h ^ w[i]) * 1099511628211ull;   /* skip osMemSize */   /* first 4 MiB: comparable across sizes */
     LOGI(LOG_PERF, "RDRAM hash at VI %u: %016llX", (unsigned)g_vi_count, (unsigned long long)h);
+    if (getenv("MT_DUMP_VI") && (uint32_t)atoi(getenv("MT_DUMP_VI")) == g_vi_count) {
+        char fn[300];
+        snprintf(fn, sizeof(fn), "%s/rdram-%u.bin", plat_dir(), (unsigned)g_vi_count);
+        FILE* df = fopen(fn, "wb");
+        if (df) { fwrite(g_rdram, 1, 0x400000, df); fclose(df); }
+    }
+    uint32_t top = 0;
+    for (uint32_t i = RDRAM_SIZE / 4; i-- > 0;) if (w[i]) { top = i * 4 + 4; break; }
+    LOGI(LOG_PERF, "RDRAM used up to 0x%06X", (unsigned)top);
 #endif
     char s[80];
     snprintf(s, sizeof(s), "Emulated time %u s   game frames %llu", (unsigned)(g_vi_count / 60), (unsigned long long)g_perf.gfx_tasks);

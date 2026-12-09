@@ -64,6 +64,12 @@ void plat_io_lock(void) { pthread_mutex_lock(&iolock); }
 void plat_io_unlock(void) { pthread_mutex_unlock(&iolock); }
 static __thread int in_writer;           /* eeprom_flush logs, which kicks the writer again */
 void plat_writer_init(void) {}
+void plat_mem_log(const char* when) { LOGI(LOG_MEM, "%s: (host build, no limit)", when); }
+void* plat_alloc_big(uint32_t size, const char* name) {
+    void* p = getenv("MT_STREAM") && strstr(name, "ROM") ? NULL : calloc(1, size);   /* MT_STREAM: test the fallback */
+    if (p) LOGI(LOG_MEM, "%s: %u KB at %p", name, (unsigned)(size / 1024), p);
+    return p;
+}
 void plat_writer_kick(void) {
     if (in_writer) return;
     in_writer = 1;

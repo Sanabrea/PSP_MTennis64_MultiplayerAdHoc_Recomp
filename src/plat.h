@@ -27,7 +27,10 @@ const char* plat_dir(void);                  /* folder of the EBOOT (or of the h
 const char* plat_eboot_path(void);           /* NULL on the host */
 void plat_status(int line, const char* text);/* on-screen text line */
 uint32_t plat_pad(int8_t* sx, int8_t* sy);   /* N64 buttons of controller 1 */
-void plat_sysinfo(void);                     /* platform lines for the log header */
+void plat_sysinfo(void);
+/* Large zeroed blocks (N64 RAM, ROM) straight from the system, not the C heap. NULL when it does not fit. */
+void* plat_alloc_big(uint32_t size, const char* name);
+void plat_mem_log(const char* when);           /* free memory, for the log */                     /* platform lines for the log header */
 int  plat_unpaced(void);                     /* run as fast as possible (host tests) */
 void plat_wait_exit(const char* msg) __attribute__((noreturn)); /* show msg, wait for a button, quit */
 void plat_exit(int code) __attribute__((noreturn));

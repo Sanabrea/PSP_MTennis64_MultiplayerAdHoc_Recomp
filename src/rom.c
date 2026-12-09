@@ -69,17 +69,6 @@ static void to_wordswapped(uint8_t* b, uint32_t n) {
     else if (rom_order == 1) for (uint32_t i = 0; i < n / 4; i++) p[i] = (p[i] << 16) | (p[i] >> 16);
 }
 
-/* Largest block malloc can still give, in KB (for the log). */
-static uint32_t largest_alloc_kb(void) {
-    uint32_t lo = 0, hi = 64 * 1024;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi + 1) / 2;
-        void* p = malloc((size_t)mid * 1024);
-        if (p) { free(p); lo = mid; } else hi = mid - 1;
-    }
-    return lo;
-}
-
 int rom_load(const char* dir) {
     char file[512] = "";
     uint32_t off = 0, size = 0;
@@ -131,7 +120,7 @@ int rom_load(const char* dir) {
 
     uint64_t t = plat_time_us();
     uint32_t crc = 0;
-    g_rom = getenv("MT_STREAM") ? NULL : (uint8_t*)malloc(ROM_SIZE);   /* MT_STREAM: test the fallback */
+    g_rom = (uint8_t*)plat_alloc_big(ROM_SIZE, "ROM");
     if (g_rom) {
         fseek(f, off, SEEK_SET);
         size_t got = fread(g_rom, 1, size, f);
@@ -141,15 +130,23 @@ int rom_load(const char* dir) {
         crc = crc32_buf(g_rom, size, 1);
         LOGI(LOG_ROM, "ROM kept in memory: read and checked in %u ms", (unsigned)((plat_time_us() - t) / 1000));
     } else {
-        LOGW(LOG_ROM, "not enough memory to keep the ROM (16 MiB; largest free block %u KB): reading it from the Memory Stick as the game needs it",
-             (unsigned)largest_alloc_kb());
+        LOGW(LOG_ROM, "not enough memory to keep the ROM (16 MiB): reading it from the Memory Stick as the game needs it");
         static uint8_t buf[0x10000];
         static uint32_t table[256];
         for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; }
         uint32_t c = 0xFFFFFFFFu;
         fseek(f, off, SEEK_SET);
         for (uint32_t done = 0; done < size; done += sizeof(buf)) {
-            if (fread(buf, 1, sizeof(buf), f) != sizeof(buf)) { LOGE(LOG_ROM, "%s: read failed at 0x%X", file, (unsigned)done); fclose(f); return 0; }
+            size_t got = fread(buf, 1, sizeof(buf), f);
+            if (got != sizeof(buf)) {
+                LOGW(LOG_ROM, "%s: short read at 0x%X (%u bytes, eof %d, error %d), retrying", file, (unsigned)done, (unsigned)got, feof(f), ferror(f));
+                clearerr(f);
+                if (fseek(f, off + done, SEEK_SET) != 0 || (got = fread(buf, 1, sizeof(buf), f)) != sizeof(buf)) {
+                    LOGE(LOG_ROM, "%s: read failed at 0x%X (%u bytes)", file, (unsigned)done, (unsigned)got);
+                    fclose(f);
+                    return 0;
+                }
+            }
             to_wordswapped(buf, sizeof(buf));
             for (uint32_t i = 0; i < sizeof(buf); i++) c = table[(c ^ buf[i ^ 3]) & 0xFF] ^ (c >> 8);
         }

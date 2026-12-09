@@ -5,14 +5,17 @@
 #include <pspkernel.h>
 #include <psppower.h>
 #include <psputils.h>
+#include <pspsysmem.h>
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
 
 PSP_MODULE_INFO("MarioTennis", PSP_MODULE_USER, 0, 1);
 PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
-/* Heap = all free memory but 8 MiB, which stays for thread stacks (game threads, writer, later ad hoc). */
-PSP_HEAP_SIZE_KB(-8192);
+/* Small C heap: stdio and small tables. The big blocks (N64 RAM 8 MiB, ROM 16 MiB) come from
+ * plat_alloc_big; the first PSP test showed a heap of "all memory but 8 MiB" leaving 764 KB free
+ * and refusing 16 MiB. */
+PSP_HEAP_SIZE_KB(4096);
 
 #define GAME_PRIO   0x20
 #define WRITER_PRIO 0x18   /* above the game: wakes at once, then blocks in Memory Stick I/O while the game runs */
@@ -105,8 +108,26 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
 void plat_sysinfo(void) {
     LOGI(LOG_BOOT, "PSP firmware 0x%08X, CPU %d MHz, bus %d MHz, battery %d%%", (unsigned)sceKernelDevkitVersion(),
          scePowerGetCpuClockFrequencyInt(), scePowerGetBusClockFrequencyInt(), scePowerGetBatteryLifePercent());
-    LOGI(LOG_MEM, "free memory %u KB (largest block %u KB)", (unsigned)(sceKernelTotalFreeMemSize() / 1024), (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+    plat_mem_log("at start");
     LOGI(LOG_BOOT, "folder %s, EBOOT %s", dir, eboot);
+}
+
+void plat_mem_log(const char* when) {
+    LOGI(LOG_MEM, "%s: free memory %u KB, largest block %u KB", when, (unsigned)(sceKernelTotalFreeMemSize() / 1024),
+         (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+}
+
+void* plat_alloc_big(uint32_t size, const char* name) {
+    SceUID id = sceKernelAllocPartitionMemory(2, name, PSP_SMEM_Low, size + 64, NULL);
+    if (id < 0) {
+        LOGW(LOG_MEM, "%s: %u KB not available (error %08X, largest free block %u KB)", name, (unsigned)(size / 1024),
+             (unsigned)id, (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+        return NULL;
+    }
+    uint8_t* p = (uint8_t*)(((uintptr_t)sceKernelGetBlockHeadAddr(id) + 63) & ~(uintptr_t)63);
+    memset(p, 0, size);
+    LOGI(LOG_MEM, "%s: %u KB at %p", name, (unsigned)(size / 1024), (void*)p);
+    return p;
 }
 
 void plat_exit(int code) { (void)code; sceKernelExitGame(); for (;;) sceKernelSleepThread(); }

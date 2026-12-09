@@ -1,0 +1,457 @@
+/* libultra threads, message queues, events and emulated time.
+ *
+ * Exactly one game thread runs at a time, chosen like libultra does: the highest-priority runnable
+ * thread, preempting at message sends. Each game thread is a real PSP thread holding a baton.
+ * Time is emulated, not real: when every game thread waits, pending RSP completions are delivered,
+ * then the clock jumps to the next event (VI retrace every 1/60 s, or a timer). The game therefore
+ * advances only on emulated events, the same way on every PSP -- what ad hoc lockstep needs.
+ * Real time is only used to pace VI retraces to 60 Hz and to measure (perf.c). */
+#include <stdio.h>
+#include <string.h>
+#include "rt.h"
+
+enum { ST_STOPPED = 1, ST_RUNNABLE = 2, ST_RUNNING = 4, ST_WAITING = 8, ST_DEAD = 0x10 };
+enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
+#define MAX_THREADS 32
+#define THREAD_STACK_KB 256
+
+typedef struct Thr {
+    int used, id, pri, state, spin, wait_kind;
+    uint32_t addr, entry, arg, sp, wait_mq;
+    uint64_t seq, cpu_us;
+    uint32_t runs;
+    plat_baton* baton;
+    recomp_context ctx;
+} Thr;
+
+static Thr thr[MAX_THREADS];
+static Thr* cur;
+static uint64_t seq_ctr, slice_start;
+static plat_baton* boot_baton;
+uint64_t g_now;
+uint32_t g_vi_count;
+uint32_t g_stop_vi;                 /* host tests: stop at this retrace (0 = never) */
+static uint64_t vi_next = VI_PERIOD;
+static uint32_t ev_mq[OS_NUM_EVENTS], ev_msg[OS_NUM_EVENTS];
+
+static const char* const state_names[] = { "?", "stopped", "runnable", "?", "running", "?", "?", "?", "waiting" };
+static const char* state_name(int s) { return s == ST_DEAD ? "dead" : s < 9 ? state_names[s] : "?"; }
+
+int sched_current_id(void) { return cur ? cur->id : -1; }
+
+static void set_state(Thr* t, int s) {
+    if (s == ST_RUNNABLE && t->state != ST_RUNNABLE && t->state != ST_RUNNING) t->seq = ++seq_ctr;
+    t->state = s;
+    if (t->addr) wr16(t->addr + 0x10, (uint16_t)(s == ST_DEAD ? ST_STOPPED : s));
+}
+
+static Thr* find_thr(uint32_t addr) {
+    if (addr == 0) return cur;
+    for (int i = 0; i < MAX_THREADS; i++) if (thr[i].used && thr[i].addr == addr) return &thr[i];
+    return NULL;
+}
+
+void sched_dump_threads(int level) {
+    for (int i = 0; i < MAX_THREADS; i++) {
+        Thr* t = &thr[i];
+        if (!t->used) continue;
+        log_write(LOG_THR, level, "thread id %d pri %d %s%s%s wait mq 0x%08X, entry 0x%08X, cpu %u ms, runs %u", t->id, t->pri,
+                  state_name(t->state), t->spin ? " (spinning)" : "", t == cur ? " (current)" : "", (unsigned)t->wait_mq,
+                  (unsigned)t->entry, (unsigned)(t->cpu_us / 1000), (unsigned)t->runs);
+        trace_dump(t->id, level);
+    }
+}
+
+/* ---- choosing and switching ---- */
+
+static Thr* pick(void) {
+    Thr* best = NULL;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        Thr* t = &thr[i];
+        if (!t->used || t->spin || (t->state != ST_RUNNABLE && t->state != ST_RUNNING)) continue;
+        if (!best || t->pri > best->pri || (t->pri == best->pri && t->seq < best->seq)) best = t;
+    }
+    return best;
+}
+
+static void account(void) {
+    uint64_t now = plat_time_us();
+    if (cur) { cur->cpu_us += now - slice_start; perf_thread_cpu(cur->id, now - slice_start); }
+    slice_start = now;
+}
+
+static void switch_to(Thr* n) {
+    if (n == cur) return;
+    Thr* prev = cur;
+    account();
+    if (prev && prev->state == ST_RUNNING) set_state(prev, ST_RUNNABLE);
+    cur = n;
+    set_state(n, ST_RUNNING);
+    n->runs++;
+    g_perf.switches++;
+    plat_baton_post(n->baton);
+    if (!prev) for (;;) plat_baton_wait(boot_baton);       /* the boot context never runs again */
+    if (prev->state == ST_DEAD) return;                     /* its PSP thread ends */
+    plat_baton_wait(prev->baton);                           /* until someone switches back to us */
+}
+
+static void clear_spin(void) { for (int i = 0; i < MAX_THREADS; i++) thr[i].spin = 0; }
+
+/* ---- interrupts ---- */
+
+static int mq_send_nb(uint32_t mq, uint32_t msg);
+#define MAX_LATER 32
+static uint32_t later_mq[MAX_LATER], later_msg[MAX_LATER];
+static int n_later;
+
+void irq_send(uint32_t mq, uint32_t msg) {
+    if (!mq) return;
+    if (mq_send_nb(mq, msg) < 0) {
+        g_perf.irq_dropped++;
+        LOG_N(20, LV_WARN, LOG_EVT, "queue 0x%08X full: event message 0x%08X dropped", (unsigned)mq, (unsigned)msg);
+    }
+}
+
+void irq_later(uint32_t mq, uint32_t msg) {
+    if (!mq) return;
+    if (n_later == MAX_LATER) { LOG_N(5, LV_ERROR, LOG_EVT, "too many pending completions"); return; }
+    later_mq[n_later] = mq; later_msg[n_later] = msg; n_later++;
+}
+
+void event_raise(int ev) { irq_send(ev_mq[ev], ev_msg[ev]); }
+void event_raise_later(int ev) { irq_later(ev_mq[ev], ev_msg[ev]); }
+int event_registered(int ev) { return ev_mq[ev] != 0; }
+
+/* ---- timers ---- */
+
+#define MAX_TIMERS 16
+static struct { uint32_t addr, mq, msg; uint64_t fire, interval; int active; } timers[MAX_TIMERS];
+
+/* ---- emulated time ---- */
+
+static uint64_t real_base;          /* real time of VI 0 for pacing */
+static uint32_t vi_since_run;       /* retraces with no game thread able to run */
+
+static void advance_time(void) {
+    uint64_t next = vi_next;
+    for (int i = 0; i < MAX_TIMERS; i++) if (timers[i].active && timers[i].fire < next) next = timers[i].fire;
+    if (next > g_now) g_now = next;
+    if (g_now >= vi_next) {
+        vi_next += VI_PERIOD;
+        g_vi_count++;
+        if (!plat_unpaced()) {
+            uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
+            if (now < target) {
+                uint32_t d = (uint32_t)(target - now);
+                plat_sleep_us(d);
+                g_perf.sleep_us += d;
+            } else if (now > target + 100000) {
+                real_base = now - (uint64_t)g_vi_count * 1000000ull / 60;   /* far behind: stop trying to catch up */
+                g_perf.late_vis++;
+            } else {
+                g_perf.late_vis++;
+            }
+        }
+        vi_on_retrace();
+        perf_vi();
+        if (g_stop_vi && g_vi_count >= g_stop_vi) {
+            perf_final("test length reached");
+            log_close("test finished");
+            plat_exit(log_errors() ? 2 : 0);
+        }
+        if (++vi_since_run == 600) {
+            LOGE(LOG_THR, "10 emulated seconds without a runnable game thread: the game is stuck");
+            sched_dump_threads(LV_ERROR);
+        }
+    }
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        if (!timers[i].active || timers[i].fire > g_now) continue;
+        LOG_N(20, LV_INFO, LOG_EVT, "timer 0x%08X fires -> queue 0x%08X", (unsigned)timers[i].addr, (unsigned)timers[i].mq);
+        irq_send(timers[i].mq, timers[i].msg);
+        if (timers[i].interval) timers[i].fire += timers[i].interval; else timers[i].active = 0;
+    }
+}
+
+/* Run the best thread; if none can run, deliver RSP completions, then advance time. */
+static void schedule(void) {
+    for (;;) {
+        Thr* n = pick();
+        if (n) { vi_since_run = 0; switch_to(n); return; }
+        if (n_later) {
+            int k = n_later; n_later = 0;
+            for (int i = 0; i < k; i++) irq_send(later_mq[i], later_msg[i]);
+            clear_spin();
+            continue;
+        }
+        account();
+        clear_spin();
+        advance_time();
+    }
+}
+
+void sched_preempt(void) { if (cur) schedule(); }
+
+/* Busy-wait hooks (tools/find_spins.py): let other threads and events run. */
+void mt_spin_yield(uint8_t* rdram, uint32_t id) {
+    (void)rdram; (void)id;
+    if (!cur) return;
+    g_perf.spins++;
+    cur->spin = 1;
+    schedule();
+    cur->spin = 0;
+}
+
+/* ---- boot ---- */
+
+static void (*boot_fn)(void);
+static void boot_main(void* arg) { (void)arg; boot_fn(); LOGE(LOG_BOOT, "the game's entry point returned"); for (;;) plat_baton_wait(boot_baton); }
+
+void sched_boot(void (*boot)(void)) {
+    boot_baton = plat_baton_new("boot");
+    boot_fn = boot;
+    real_base = plat_time_us();
+    slice_start = real_base;
+    if (plat_thread_start("mt_boot", boot_main, NULL, THREAD_STACK_KB) < 0) rt_fatal("cannot start the boot thread");
+}
+
+/* ---- message queues (OSMesgQueue in RDRAM: mtqueue, fullqueue, validCount, first, msgCount, msg) ---- */
+
+#define MQ_VALID(q) rd32((q) + 0x08)
+#define MQ_FIRST(q) rd32((q) + 0x0C)
+#define MQ_COUNT(q) rd32((q) + 0x10)
+#define MQ_MSG(q)   rd32((q) + 0x14)
+
+static Thr* waiter(uint32_t mq, int kind) {
+    Thr* best = NULL;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        Thr* t = &thr[i];
+        if (t->used && t->state == ST_WAITING && t->wait_mq == mq && t->wait_kind == kind &&
+            (!best || t->pri > best->pri || (t->pri == best->pri && t->seq < best->seq))) best = t;
+    }
+    return best;
+}
+
+static void wake(uint32_t mq, int kind) {
+    Thr* t = waiter(mq, kind);
+    if (t) { t->wait_mq = 0; t->wait_kind = WAIT_NONE; set_state(t, ST_RUNNABLE); }
+}
+
+static int mq_send_nb(uint32_t mq, uint32_t msg) {
+    uint32_t valid = MQ_VALID(mq), count = MQ_COUNT(mq);
+    if (count == 0 || valid >= count) return -1;
+    uint32_t slot = (MQ_FIRST(mq) + valid) % count;
+    wr32(MQ_MSG(mq) + 4 * slot, msg);
+    wr32(mq + 0x08, valid + 1);
+    LOG_N(150, LV_INFO, LOG_MQ, "send 0x%08X -> queue 0x%08X (%u/%u)", (unsigned)msg, (unsigned)mq, (unsigned)(valid + 1), (unsigned)count);
+    wake(mq, WAIT_RECV);
+    clear_spin();
+    return 0;
+}
+
+void osCreateMesgQueue_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t mq = (uint32_t)ctx->r4, msg = (uint32_t)ctx->r5, count = (uint32_t)ctx->r6;
+    wr32(mq + 0x00, 0); wr32(mq + 0x04, 0);
+    wr32(mq + 0x08, 0); wr32(mq + 0x0C, 0);
+    wr32(mq + 0x10, count); wr32(mq + 0x14, msg);
+    LOG_N(40, LV_INFO, LOG_MQ, "osCreateMesgQueue(0x%08X, buffer 0x%08X, %u)", (unsigned)mq, (unsigned)msg, (unsigned)count);
+}
+
+void osSendMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t mq = (uint32_t)ctx->r4, msg = (uint32_t)ctx->r5;
+    int block = (int)ctx->r6;
+    while (MQ_VALID(mq) >= MQ_COUNT(mq)) {
+        if (!block || !cur) { ret32(ctx, -1); return; }
+        cur->wait_mq = mq; cur->wait_kind = WAIT_SEND;
+        set_state(cur, ST_WAITING);
+        schedule();
+    }
+    mq_send_nb(mq, msg);
+    ret32(ctx, 0);
+    if (cur) schedule();                 /* a higher-priority receiver preempts */
+}
+
+void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t mq = (uint32_t)ctx->r4, out = (uint32_t)ctx->r5;
+    int block = (int)ctx->r6;
+    while (MQ_VALID(mq) == 0) {
+        if (!block) { ret32(ctx, -1); return; }
+        if (!cur) rt_fatal("blocking osRecvMesg before any thread runs (queue 0x%08X)", (unsigned)mq);
+        cur->wait_mq = mq; cur->wait_kind = WAIT_RECV;
+        set_state(cur, ST_WAITING);
+        schedule();
+    }
+    uint32_t first = MQ_FIRST(mq), count = MQ_COUNT(mq);
+    LOG_N(150, LV_INFO, LOG_MQ, "receive 0x%08X <- queue 0x%08X (called from 0x%08X)", (unsigned)rd32(MQ_MSG(mq) + 4 * first), (unsigned)mq, (unsigned)ctx->r31);
+    if (out) wr32(out, rd32(MQ_MSG(mq) + 4 * first));
+    wr32(mq + 0x0C, (first + 1) % count);
+    wr32(mq + 0x08, MQ_VALID(mq) - 1);
+    wake(mq, WAIT_SEND);
+    ret32(ctx, 0);
+    if (cur) schedule();
+}
+
+void osSetEventMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t ev = (uint32_t)ctx->r4;
+    if (ev >= OS_NUM_EVENTS) { LOGW(LOG_EVT, "osSetEventMesg: unknown event %u", (unsigned)ev); return; }
+    ev_mq[ev] = (uint32_t)ctx->r5; ev_msg[ev] = (uint32_t)ctx->r6;
+    LOGI(LOG_EVT, "osSetEventMesg(event %u, queue 0x%08X, msg 0x%08X)", (unsigned)ev, (unsigned)ev_mq[ev], (unsigned)ev_msg[ev]);
+}
+
+/* ---- threads (OSThread in RDRAM: next, priority, queue, tlnext, state u16, flags u16, id) ---- */
+
+static void thread_main(void* arg) {
+    Thr* t = (Thr*)arg;
+    plat_baton_wait(t->baton);          /* first switch_to() to this thread */
+    memset(&t->ctx, 0, sizeof(t->ctx));
+    t->ctx.r29 = A(t->sp);
+    t->ctx.r4 = A(t->arg);
+    t->ctx.f_odd = &t->ctx.f0.u32h;
+    LOGI(LOG_THR, "thread id %d starts at 0x%08X (arg 0x%08X, sp 0x%08X)", t->id, (unsigned)t->entry, (unsigned)t->arg, (unsigned)t->sp);
+    get_function((int32_t)t->entry)(g_rdram, &t->ctx);
+    LOGI(LOG_THR, "thread id %d returned", t->id);
+    set_state(t, ST_DEAD);
+    schedule();
+}
+
+void osCreateThread_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t addr = (uint32_t)ctx->r4;
+    Thr* t = find_thr(addr);
+    if (t && addr) {
+        if (t->state != ST_DEAD) LOGW(LOG_THR, "osCreateThread on live thread 0x%08X (id %d): its old PSP thread is abandoned", (unsigned)addr, t->id);
+        t->used = 0;
+    }
+    t = NULL;
+    for (int i = 0; i < MAX_THREADS; i++) if (!thr[i].used) { t = &thr[i]; break; }
+    if (!t) rt_fatal("more than %d game threads", MAX_THREADS);
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->addr = addr;
+    t->id = (int)ctx->r5;
+    t->entry = (uint32_t)ctx->r6;
+    t->arg = (uint32_t)ctx->r7;
+    t->sp = stack_arg(ctx, 0);
+    t->pri = (int)stack_arg(ctx, 1);
+    char name[16];
+    snprintf(name, sizeof(name), "mt_t%d", t->id);
+    t->baton = plat_baton_new(name);
+    wr32(addr + 0x00, 0); wr32(addr + 0x04, (uint32_t)t->pri); wr32(addr + 0x08, 0); wr32(addr + 0x0C, 0);
+    wr32(addr + 0x14, (uint32_t)t->id);
+    set_state(t, ST_STOPPED);
+    LOGI(LOG_THR, "osCreateThread(0x%08X, id %d, entry 0x%08X, arg 0x%08X, sp 0x%08X, pri %d)", (unsigned)addr, t->id,
+         (unsigned)t->entry, (unsigned)t->arg, (unsigned)t->sp, t->pri);
+    if (plat_thread_start(name, thread_main, t, THREAD_STACK_KB) < 0) rt_fatal("cannot start PSP thread for game thread %d", t->id);
+}
+
+void osStartThread_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    if (!t) { LOGE(LOG_THR, "osStartThread: unknown thread 0x%08X", (unsigned)ctx->r4); return; }
+    LOGI(LOG_THR, "osStartThread(id %d, pri %d)%s", t->id, t->pri, cur ? "" : " from boot");
+    if (t->state == ST_STOPPED) set_state(t, t->wait_mq ? ST_WAITING : ST_RUNNABLE);
+    if (!cur) {                          /* boot: the first thread takes over for good */
+        Thr* n = pick();
+        if (!n) rt_fatal("boot started no runnable thread");
+        switch_to(n);
+    }
+    schedule();
+}
+
+void osStopThread_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    if (!t) return;
+    LOG_N(20, LV_INFO, LOG_THR, "osStopThread(id %d)", t->id);
+    set_state(t, ST_STOPPED);
+    if (t == cur) schedule();
+}
+
+void osDestroyThread_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    if (!t) return;
+    LOGI(LOG_THR, "osDestroyThread(id %d)", t->id);
+    int self = t == cur;
+    set_state(t, ST_DEAD);
+    if (self) { schedule(); for (;;) plat_baton_wait(t->baton); }
+    /* Another thread: its PSP thread stays parked on its baton (a few KB, threads are rarely destroyed). */
+}
+
+void osSetThreadPri_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    if (!t) return;
+    LOG_N(20, LV_INFO, LOG_THR, "osSetThreadPri(id %d, %d -> %d)", t->id, t->pri, (int)ctx->r5);
+    t->pri = (int)ctx->r5;
+    if (t->addr) wr32(t->addr + 0x04, (uint32_t)t->pri);
+    schedule();
+}
+
+void osGetThreadId_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    ret32(ctx, t ? t->id : 0);
+}
+
+/* 0x80031C4C: a byte-identical copy of osStartThread linked into the game (upstream mt_libultra.cpp). */
+void func_80031C4C(uint8_t* rdram, recomp_context* ctx) { osStartThread_recomp(rdram, ctx); }
+
+/* ---- time ---- */
+
+void osGetCount_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    /* Emulated, so identical on every PSP; it creeps forward between events so polling loops end. */
+    static uint64_t last;
+    last = g_now > last + 500 ? g_now : last + 500;
+    ret32(ctx, (int32_t)(uint32_t)last);
+}
+
+void osSetTimer_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t addr = (uint32_t)ctx->r4;
+    uint64_t countdown = ((uint64_t)(uint32_t)ctx->r6 << 32) | (uint32_t)ctx->r7;
+    uint64_t interval = ((uint64_t)stack_arg(ctx, 0) << 32) | stack_arg(ctx, 1);
+    uint32_t mq = stack_arg(ctx, 2), msg = stack_arg(ctx, 3);
+    int slot = -1;
+    for (int i = 0; i < MAX_TIMERS; i++) if (timers[i].active && timers[i].addr == addr) slot = i;
+    for (int i = 0; slot < 0 && i < MAX_TIMERS; i++) if (!timers[i].active) slot = i;
+    LOG_N(30, LV_INFO, LOG_EVT, "osSetTimer(0x%08X, countdown %llu, interval %llu, queue 0x%08X)", (unsigned)addr,
+          (unsigned long long)countdown, (unsigned long long)interval, (unsigned)mq);
+    if (slot < 0) { LOGE(LOG_EVT, "too many timers"); ret32(ctx, -1); return; }
+    timers[slot].addr = addr; timers[slot].mq = mq; timers[slot].msg = msg;
+    timers[slot].fire = g_now + (countdown ? countdown : interval);
+    timers[slot].interval = interval;
+    timers[slot].active = 1;
+    ret32(ctx, 0);
+}
+
+void osGetThreadPri_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    Thr* t = find_thr((uint32_t)ctx->r4);
+    ret32(ctx, t ? t->pri : 0);
+}
+
+/* osJamMesg: like osSendMesg, but the message goes to the front of the queue. */
+void osJamMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t mq = (uint32_t)ctx->r4, msg = (uint32_t)ctx->r5;
+    int block = (int)ctx->r6;
+    while (MQ_VALID(mq) >= MQ_COUNT(mq)) {
+        if (!block || !cur) { ret32(ctx, -1); return; }
+        cur->wait_mq = mq; cur->wait_kind = WAIT_SEND;
+        set_state(cur, ST_WAITING);
+        schedule();
+    }
+    uint32_t count = MQ_COUNT(mq), first = (MQ_FIRST(mq) + count - 1) % count;
+    wr32(MQ_MSG(mq) + 4 * first, msg);
+    wr32(mq + 0x0C, first);
+    wr32(mq + 0x08, MQ_VALID(mq) + 1);
+    wake(mq, WAIT_RECV);
+    clear_spin();
+    ret32(ctx, 0);
+    if (cur) schedule();
+}

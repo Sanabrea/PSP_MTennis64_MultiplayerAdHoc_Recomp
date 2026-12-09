@@ -1,0 +1,82 @@
+/* Software TLB (port of upstream src/game/mt_tlb.cpp).
+ *
+ * Mario Tennis maps data (segment 2 at 0x02000000) and code (0x10000000 windows, 0x50000000)
+ * through the CPU TLB and dereferences those addresses. Every memory access in the recompiled
+ * code goes through mt_xlat (include/recomp.h); KSEG0 stays a single compare, the rest lands here. */
+#include <string.h>
+#include "rt.h"
+
+#define PAGE_SHIFT 12
+#define KUSEG_PAGES (0x80000000u >> PAGE_SHIFT)
+#define UNMAPPED 0xFFFFFFFFu
+#define TLB_ENTRIES 32
+
+static uint32_t page_table[KUSEG_PAGES];      /* virtual page -> physical page base (2 MiB) */
+static struct { uint32_t vaddr, size; } entries[TLB_ENTRIES];
+
+void tlb_reset(void) {
+    memset(page_table, 0xFF, sizeof(page_table));
+    memset(entries, 0, sizeof(entries));
+}
+
+static void map_range(uint32_t vaddr, uint32_t size, uint32_t phys) {
+    for (uint32_t off = 0; off < size; off += 1u << PAGE_SHIFT) {
+        uint32_t page = (vaddr + off) >> PAGE_SHIFT;
+        if (page < KUSEG_PAGES) page_table[page] = (phys + off) & ~((1u << PAGE_SHIFT) - 1);
+    }
+}
+
+static void unmap_range(uint32_t vaddr, uint32_t size) {
+    for (uint32_t off = 0; off < size; off += 1u << PAGE_SHIFT) {
+        uint32_t page = (vaddr + off) >> PAGE_SHIFT;
+        if (page < KUSEG_PAGES) page_table[page] = UNMAPPED;
+    }
+}
+
+gpr mt_xlat_slow(gpr address) {
+    uint32_t a = (uint32_t)address;
+    g_perf.xlat_slow++;
+    if ((a & 0xE0000000u) == 0xA0000000u) return A(a - 0x20000000u);        /* KSEG1 -> KSEG0 */
+    if (a < 0x80000000u) {
+        uint32_t phys = page_table[a >> PAGE_SHIFT];
+        if (phys != UNMAPPED) return A(0x80000000u | phys | (a & ((1u << PAGE_SHIFT) - 1)));
+    }
+    LOG_N(32, LV_ERROR, LOG_TLB, "access to unmapped address 0x%08X (redirected to a spare page)", (unsigned)a);
+    return A(0x80000000u | TRASH_PHYS | (a & ((1u << PAGE_SHIFT) - 1)));
+}
+
+gpr mt_xlat_func_slow(gpr address) {
+    gpr out = mt_xlat_slow(address);
+    LOG_N(20, LV_INFO, LOG_TLB, "call through mapped address 0x%08X -> 0x%08X", (unsigned)address, (unsigned)out);
+    return out;
+}
+
+/* osMapTLB(index, pagemask, vaddr, evenpaddr, oddpaddr, asid): an entry maps an even and an odd
+ * page of (pagemask + 0x2000) / 2 bytes each; -1 leaves that half invalid. */
+void osMapTLB_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t index = (uint32_t)ctx->r4 & (TLB_ENTRIES - 1);
+    uint32_t pagemask = (uint32_t)ctx->r5, vaddr = (uint32_t)ctx->r6, even = (uint32_t)ctx->r7, odd = stack_arg(ctx, 0);
+    uint32_t page_size = (pagemask + 0x2000u) >> 1;
+    LOG_N(64, LV_INFO, LOG_TLB, "osMapTLB(%u, mask 0x%X, 0x%08X -> 0x%08X / 0x%08X)", (unsigned)index, (unsigned)pagemask,
+          (unsigned)vaddr, (unsigned)even, (unsigned)odd);
+    if (entries[index].size) unmap_range(entries[index].vaddr, entries[index].size);
+    entries[index].vaddr = vaddr;
+    entries[index].size = page_size * 2;
+    if (even != 0xFFFFFFFFu) map_range(vaddr, page_size, even);
+    if (odd != 0xFFFFFFFFu) map_range(vaddr + page_size, page_size, odd);
+}
+
+void osUnmapTLBAll_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram; (void)ctx;
+    LOG_N(8, LV_INFO, LOG_TLB, "osUnmapTLBAll");
+    tlb_reset();
+}
+
+/* 0x80033160 in the game: resolves TLB-mapped model data for the RSP. */
+void mt_osVirtualToPhysical(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    uint32_t a = (uint32_t)ctx->r4;
+    uint32_t phys = (a & 0xC0000000u) == 0x80000000u ? a & 0x1FFFFFFFu : (uint32_t)mt_xlat_slow(A(a)) & 0x1FFFFFFFu;
+    ctx->r2 = A(phys);
+}

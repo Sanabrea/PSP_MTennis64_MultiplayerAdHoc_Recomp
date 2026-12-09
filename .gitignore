@@ -5,3 +5,5 @@ build/
 *.n64
 *.v64
 *.PBP
+run-host*/
+run-det*/

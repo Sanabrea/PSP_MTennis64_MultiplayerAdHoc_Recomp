@@ -1,0 +1,96 @@
+/* Mario Tennis PSP runtime: shared declarations.
+ *
+ * The recompiled game (RecompiledFuncs/funcs_N.c) runs on an emulated 8 MiB RDRAM. N64Recomp stores it
+ * as little-endian 32-bit words, so byte address a lives at g_rdram[a ^ 3] (MEM_B in recomp.h)
+ * and aligned words can be copied as is. The ROM is kept in the same layout (rom.c). */
+#ifndef RT_H
+#define RT_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "recomp.h"
+#include "log.h"
+#include "plat.h"
+
+#define RDRAM_SIZE   0x800000u            /* what the game sees */
+#define RDRAM_EXTRA  0x10000u             /* past it: TLB trash page, cartridge handle */
+#define TRASH_PHYS   0x800000u            /* unmapped TLB accesses land here (tlb.c) */
+#define CART_HANDLE  0x80802000u          /* OSPiHandle returned by osCartRomInit */
+
+extern uint8_t* g_rdram;
+
+static inline gpr A(uint32_t a) { return (gpr)(int32_t)a; }
+static inline uint32_t rd32(uint32_t a) { uint8_t* rdram = g_rdram; return (uint32_t)MEM_W(0, A(a)); }
+static inline void wr32(uint32_t a, uint32_t v) { uint8_t* rdram = g_rdram; MEM_W(0, A(a)) = (int32_t)v; }
+static inline uint16_t rd16(uint32_t a) { uint8_t* rdram = g_rdram; return (uint16_t)MEM_HU(0, A(a)); }
+static inline void wr16(uint32_t a, uint16_t v) { uint8_t* rdram = g_rdram; MEM_H(0, A(a)) = (int16_t)v; }
+static inline uint8_t rd8(uint32_t a) { uint8_t* rdram = g_rdram; return (uint8_t)MEM_BU(0, A(a)); }
+static inline void wr8(uint32_t a, uint8_t v) { uint8_t* rdram = g_rdram; MEM_B(0, A(a)) = (int8_t)v; }
+static inline void ret32(recomp_context* ctx, int32_t v) { ctx->r2 = (gpr)v; }
+/* Stack argument n (0-based, the 5th argument and on) of a libultra call. */
+static inline uint32_t stack_arg(recomp_context* ctx, int n) { return rd32((uint32_t)ctx->r29 + 0x10 + 4 * n); }
+
+void rt_fatal(const char* fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+
+/* rom.c */
+extern uint8_t* g_rom;          /* word-swapped like RDRAM */
+extern uint32_t g_rom_size;
+int  rom_load(const char* dir);
+void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len);
+
+/* overlays.c */
+void overlays_init(void);
+void overlays_activate(uint32_t vrom, uint32_t ram, uint32_t size);
+int  overlays_count_funcs(void);
+
+/* tlb.c */
+void tlb_reset(void);
+
+/* sched.c: threads, message queues, events, emulated time */
+#define OS_EVENT_SP 4
+#define OS_EVENT_SI 5
+#define OS_EVENT_AI 6
+#define OS_EVENT_VI 7
+#define OS_EVENT_PI 8
+#define OS_EVENT_DP 9
+#define OS_NUM_EVENTS 15
+#define COUNT_HZ  46875000u               /* COP0 Count rate */
+#define VI_PERIOD (COUNT_HZ / 60)          /* NTSC retrace */
+extern uint64_t g_now;                    /* emulated time, Count ticks */
+extern uint32_t g_vi_count;
+extern uint32_t g_stop_vi;
+void sched_boot(void (*boot)(void));      /* runs boot() as the pre-thread boot context */
+void sched_preempt(void);                 /* reschedule from the running game thread */
+void irq_send(uint32_t mq, uint32_t msg); /* interrupt-style, non-blocking send */
+void irq_later(uint32_t mq, uint32_t msg);/* delivered when every game thread is idle (RSP done) */
+void event_raise(int ev);                 /* send the message registered with osSetEventMesg */
+void event_raise_later(int ev);
+int  event_registered(int ev);
+int  sched_current_id(void);
+void sched_dump_threads(int level);
+
+/* trace.c (trace builds: make host-trace / psp-trace) */
+void trace_dump(int thread_id, int level);
+
+/* os.c */
+void vi_on_retrace(void);
+void eeprom_load(const char* dir);
+void input_poll(void);
+
+/* perf.c */
+typedef struct {
+    uint64_t switches, spins, xlat_slow, irq_dropped;
+    uint64_t dma_count, dma_bytes, dma_us;
+    uint64_t loads, load_us, code_loads;
+    uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;
+    uint64_t sleep_us, late_vis;
+    uint64_t eep_reads, eep_writes;
+} Perf;
+extern Perf g_perf;
+void perf_start(void);
+void perf_gfx_task(void);
+void perf_vi(void);
+void perf_final(const char* why);
+void perf_thread_cpu(int id, uint64_t us);
+
+#endif

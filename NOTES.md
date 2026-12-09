@@ -43,16 +43,40 @@ The PSP has two MIPS cores: the main CPU (Allegrex, 333 MHz, single-precision FP
 
 | Work | Where | How |
 |---|---|---|
-| Game code (recompiled C) | main CPU | the game's libultra threads as cooperative threads on one PSP thread; the scheduler switches at blocking `osRecvMesg` calls, like ultramodern |
+| Game code (recompiled C) | main CPU | each libultra thread is a PSP thread holding a baton, so exactly one runs at a time, chosen by libultra's rules (src/sched.c) |
 | Graphics (F3DEX2 display lists) | main CPU -> GE | MK64 Portable's Fast3D interpreter and sceGu backend (`gfx_pc.c`, `gfx_scegu.c`), extended from F3DEX to F3DEX2 |
 | Audio (RSP audio microcode) | **Media Engine** | the audio tasks run on the ME while the main CPU runs the game. Either the recompiled `aspMain` (needs a plain-C version of the RSP vector unit, `rsp_vu_impl.hpp` assumes SSE) or a C high-level emulation of the game's NAudio-style microcode (as mupen64plus-rsp-hle does) |
 | Ad hoc multiplayer | main CPU | MK64 Portable's lockstep (`net_adhoc.c`, `lockstep.c`): each PSP runs the whole game, only controller inputs travel, checksums of game state catch desyncs. The lessons from MK64 apply from day one: reset leftover state at session start, never let drawing change game state, compare raw state dumps when a checksum fails |
 
 Determinism matters for lockstep: the game must advance only on emulated events (VI retrace per frame, SP/DP task completion, timers), never on the PSP's real time. Audio and graphics run outside the game's state.
 
+## Runtime (2026-12-09): CPU test build
+
+`src/` replaces N64ModernRuntime with plain C, the same code on the PSP and in a Mac test build:
+
+| File | What |
+|---|---|
+| `sched.c` | libultra threads, message queues, events, timers, emulated time. One game thread runs at a time (highest priority, preemption at sends). When all wait: deliver RSP completions, then jump the clock to the next VI retrace or timer. Time is emulated, so the game advances the same way on every machine. |
+| `os.c` | PI DMA from the ROM, VI, SP tasks (completed at once and discarded for now), AI, controllers, EEPROM (`eeprom.bin`, one write per burst) |
+| `overlays.c` | vram -> function table, the game's segment-loader hooks (port of upstream `mt_game.cpp`) |
+| `tlb.c` | software TLB (port of upstream `mt_tlb.cpp`) |
+| `game.c` | boot (IPL3 copy, boot variables, LZ unpack of main), entry point, small hooks |
+| `rom.c` | ROM from DATA.PSAR entry ROM1 (personal EBOOT) or a .z64/.n64/.v64 file next to the EBOOT; checks game code and CRC32 |
+| `log.c`, `perf.c`, `trace.c` | `log.txt` (format in `docs/LOG.md`), timing report every 5 emulated seconds, call tracing for trace builds |
+| `plat_psp.c`, `plat_host.c` | PSP and desktop layers |
+
+Findings:
+
+- **osTvType must be set to NTSC** (`0x80000300` = 1, as IPL3 leaves it). With 0 (PAL), `func_80031420` sets the byte at `0x80049AA8`, the seg0 scene sees it (`func_800322E0`), runs seg285's code and loops forever on a black screen: the USA game's wrong-region path.
+- **Deterministic:** two Mac runs of 40 emulated seconds with the same scripted input give identical RDRAM hashes every 5 seconds (`RDRAM hash` lines in PERF). Lockstep can rely on it.
+- **N64Recomp does not store `$ra` for direct calls**, so `ctx->r31` doesn't tell who called. Use a trace build instead: `make host-trace` / `make psp-trace` log each function's first call and each thread's last 64 calls.
+- The first boot writes the save in 119 blocks; they are grouped into one file write.
+- Mac test build (Apple M-series, unoptimised `-O1`): about 0.1-0.3 ms of CPU per game frame in the first 30 seconds (logos, title). The PSP number is the open question.
+
 ## Next steps
 
-1. **Runtime, CPU only:** cooperative threads, message queues, VI events on a fixed frame clock, PI DMA from the ROM, overlay loading, TLB, EEPROM in a file, graphics and audio tasks completed immediately and discarded. Goal: boot to the title-screen demo and measure **game CPU time per frame on a real PSP-3000**. The game runs at 30 fps, so it must fit well under 33 ms with room for graphics.
-2. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
-3. Audio on the ME.
-4. Controls, saves, then ad hoc.
+1. **Measure on a real PSP-3000** with `builds/*/MarioTennis/EBOOT.PBP`: let it run a minute or two (the title demo plays a match), then read the PERF lines in `log.txt`. The number to look at is "CPU per game frame" against the 33.3 ms budget.
+2. Speed work depending on that number: 32-bit registers where no 64-bit instruction is used (-26% code), 32-bit division instead of `__divdi3`, the hot double-precision spots.
+3. Graphics: F3DEX2 on the GE through MK64 Portable's renderer.
+4. Audio on the Media Engine.
+5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

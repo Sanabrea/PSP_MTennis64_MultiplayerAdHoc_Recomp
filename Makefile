@@ -1,46 +1,121 @@
-# Mario Tennis (USA) for PSP -- build of the recompiled game code.
+# Mario Tennis (USA) for PSP.
 #
-#   make gen     regenerate ../MarioTennisRecomp/RecompiledFuncs from the ROM (see NOTES.md)
-#   make objs    compile the generated C for the PSP (build/*.o)
-#   make size    code size of the compiled game
+#   make gen        regenerate ../MarioTennisRecomp/RecompiledFuncs from the ROM (see NOTES.md)
+#   make            PSP build: build/psp/EBOOT.PBP (asks for the ROM next to it; safe to share)
+#   make eboot-rom  PERSONAL build with your ROM inside: build/psp/with-rom/EBOOT.PBP (never share it)
+#   make host       desktop test build: build/host/mt_host (see src/plat_host.c), then `make run-host`
 #
-# Nothing generated from the ROM is ever committed: RecompiledFuncs/, build_assets/ and
-# rsp/aspMain.cpp live in the (git-ignored) MarioTennisRecomp checkout, the ROM next to this folder.
+# Nothing generated from the ROM is committed: RecompiledFuncs/, build_assets/ and rsp/aspMain.cpp
+# live in the (git-ignored) MarioTennisRecomp checkout, the ROM next to this folder.
 
 ROOT     := $(abspath ..)
 RECOMP   := $(ROOT)/MarioTennisRecomp
 N64RECOMP:= $(ROOT)/N64Recomp/build
-GEN      := $(RECOMP)/RecompiledFuncs
+GEN      ?= $(RECOMP)/RecompiledFuncs
 ROM      ?= $(ROOT)/Mario Tennis (USA).z64
 PY       ?= $(ROOT)/.venv/bin/python
+PSPDEV   ?= $(HOME)/pspdev
+PSPSDK   := $(PSPDEV)/psp/sdk
+export PATH := $(PSPDEV)/bin:$(PATH)
 
-CC       := $(HOME)/pspdev/bin/psp-gcc
-SIZE     := $(HOME)/pspdev/bin/psp-size
-# -fno-strict-aliasing: the generated code reads and writes RDRAM through casts of a byte pointer.
-# Implicit declarations stay warnings until the runtime declares the libultra replacements.
-CFLAGS   := -O2 -G0 -fno-strict-aliasing -Wno-error=implicit-function-declaration -w \
-            -Iinclude -I$(GEN)
-
+BUILD_ID := $(shell git describe --always --dirty 2>/dev/null || echo dev)
 GEN_SRCS := $(wildcard $(GEN)/funcs_*.c)
-GEN_OBJS := $(patsubst $(GEN)/%.c,build/%.o,$(GEN_SRCS))
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c
+INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
-.PHONY: gen objs size clean
-objs: $(GEN_OBJS)
+# Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
+# removes the recompiler's per-instruction float-register asserts.
+GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h
+RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"'
 
-build/%.o: $(GEN)/%.c include/recomp.h | build
-	$(CC) $(CFLAGS) -c $< -o $@
+# ---------------------------------------------------------------- PSP
+PSP_CC   := $(PSPDEV)/bin/psp-gcc
+PSP_OUT  ?= build/psp
+PSP_CFLAGS := -O2 -G0 -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
+PSP_GEN_OBJS := $(patsubst $(GEN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_SRCS))
+PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c)
+PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
+               $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
+PSP_LIBS := -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lm
 
-build:
-	mkdir -p build
+.PHONY: all psp host run-host gen size clean eboot-rom
+all: psp
+psp: $(PSP_OUT)/EBOOT.PBP
 
+$(PSP_OUT)/gen/%.o: $(GEN)/%.c include/recomp.h
+	@mkdir -p $(dir $@)
+	$(PSP_CC) $(PSP_CFLAGS) $(GEN_FLAGS) $(INCS) -c $< -o $@
+
+$(PSP_OUT)/rt/%.o: src/%.c src/*.h include/recomp.h
+	@mkdir -p $(dir $@)
+	$(PSP_CC) $(PSP_CFLAGS) $(RT_FLAGS) $(INCS) -c $< -o $@
+
+$(PSP_OUT)/mt.elf: $(PSP_GEN_OBJS) $(PSP_RT_OBJS)
+	$(PSP_CC) $(PSP_LDFLAGS) -o $@ $^ $(PSP_LIBS)
+	$(PSPDEV)/bin/psp-fixup-imports $@
+
+$(PSP_OUT)/mt.prx: $(PSP_OUT)/mt.elf
+	$(PSPDEV)/bin/psp-prxgen $< $@
+
+$(PSP_OUT)/PARAM.SFO:
+	@mkdir -p $(dir $@)
+	$(PSPDEV)/bin/mksfoex -d MEMSIZE=1 "Mario Tennis" $@
+
+$(PSP_OUT)/data.psar: tools/make_psar.py
+	python3 tools/make_psar.py -o $@
+
+$(PSP_OUT)/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data.psar
+	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO NULL NULL NULL NULL NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data.psar
+	@ls -lh $@
+
+# Same program, the ROM packed as DATA.PSAR entry ROM1. Contains Nintendo's game: personal use only.
+$(PSP_OUT)/data-rom.psar: tools/make_psar.py
+	python3 tools/make_psar.py --rom "$(ROM)" -o $@
+$(PSP_OUT)/with-rom/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data-rom.psar
+	@mkdir -p $(dir $@)
+	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO NULL NULL NULL NULL NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data-rom.psar
+	@ls -lh $@
+eboot-rom: $(PSP_OUT)/with-rom/EBOOT.PBP
+
+size: $(PSP_OUT)/mt.elf
+	$(PSPDEV)/bin/psp-size $<
+
+# ---------------------------------------------------------------- desktop test build
+HOST_OUT ?= build/host
+HOST_CC  := cc
+HOST_GEN_OBJS := $(patsubst $(GEN)/%.c,$(HOST_OUT)/gen/%.o,$(GEN_SRCS))
+HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.c)
+
+$(HOST_OUT)/gen/%.o: $(GEN)/%.c include/recomp.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -O1 $(GEN_FLAGS) $(INCS) -c $< -o $@
+
+$(HOST_OUT)/rt/%.o: src/%.c src/*.h include/recomp.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@
+
+$(HOST_OUT)/mt_host: $(HOST_GEN_OBJS) $(HOST_RT_OBJS)
+	$(HOST_CC) -o $@ $^ -lpthread -lm
+
+host: $(HOST_OUT)/mt_host
+
+# Trace builds: every game function logs its first call and feeds a per-thread ring of recent calls
+# (src/trace.c). Needs the traced code: cd ../MarioTennisRecomp && python tools/make_trace_config.py
+# main seg win tlb mod, set output_func_path = "RecompiledFuncs-trace" in mt.trace.toml, run N64Recomp on it.
+host-trace:
+	$(MAKE) host GEN=$(RECOMP)/RecompiledFuncs-trace HOST_OUT=build/host-trace
+psp-trace:
+	$(MAKE) psp GEN=$(RECOMP)/RecompiledFuncs-trace PSP_OUT=build/psp-trace
+.PHONY: host-trace psp-trace
+run-host: host
+	MT_ROM="$(ROM)" ./$(HOST_OUT)/mt_host
+
+# ---------------------------------------------------------------- generated code
 gen:
 	cd $(RECOMP) && $(PY) tools/gen_symbols.py "$(ROM)" && $(PY) tools/check_branches.py | tail -1 && \
 	  $(PY) tools/find_spins.py | tail -1 && rm -rf RecompiledFuncs && mkdir RecompiledFuncs && \
 	  $(N64RECOMP)/N64Recomp mt.us.toml | grep -v '^\[Info\]' || true
 	cd $(RECOMP) && $(N64RECOMP)/RSPRecomp aspMain.us.toml
-
-size: objs
-	$(SIZE) -t $(GEN_OBJS) | tail -1
 
 clean:
 	rm -rf build

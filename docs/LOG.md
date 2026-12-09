@@ -1,0 +1,83 @@
+# log.txt: what it records and how to read it
+
+The game writes `log.txt` next to its EBOOT (`ms0:/PSP/GAME/MarioTennis/log.txt`). The previous run's log is kept as `log_prev.txt`, so a crash followed by a restart doesn't lose the log that matters. On the Mac test build it goes to `run-host/log.txt`.
+
+## Line format
+
+```
+   12.345 f000123 T4  PI   DMA rom 0x00958B70 -> 0x80057A30, 0x1000 bytes
+   |      |       |   |    |
+   |      |       |   |    message ("!E " = error, "!W " = warning)
+   |      |       |   category
+   |      |       game thread running (libultra thread id), "--" outside the game
+   |      emulated VI retrace (60 per emulated second; identical on every PSP)
+   real seconds since start
+```
+
+The emulated retrace count (`f…`) is the same on both PSPs for the same moment of the game. Use it to line up two logs from an ad hoc session.
+
+## Categories
+
+| Tag | What |
+|---|---|
+| BOOT | Build id and date, mode, platform, start and end of the run, totals, repeat counters |
+| ROM | Where the ROM came from (inside EBOOT.PBP or a file), read time, byte order, title, game code, CRC32 check |
+| MEM | Memory addresses and free memory, memory fills that leave RDRAM |
+| OS | libultra calls with no better category |
+| THR | Game threads: created, started, stopped, priorities, and the thread dump (state, queue waited on, CPU ms) |
+| MQ | Message queues: created, and the first 150 sends and receives |
+| EVT | Interrupt events registered with `osSetEventMesg`, timers, dropped event messages |
+| PI | Cartridge DMA (ROM reads) |
+| LOAD | Code sections loaded and unloaded, segment loads with their time |
+| TLB | TLB mappings, accesses to unmapped addresses (errors) |
+| VI | Video mode, swaps |
+| SP | RSP tasks (graphics and audio) |
+| AI | Audio frequency and buffers |
+| SI | Controllers |
+| INPT | Controller 1 button changes (the first 40) |
+| EEP | Save reads and writes |
+| SAVE | `eeprom.bin` written to the Memory Stick (one write per burst, by the background thread) |
+| PERF | Timing report, every 5 emulated seconds (see below) |
+| NET | Ad hoc (reserved; see "Ad hoc" below) |
+| TRC | Trace builds only: first call of each game function, last 64 calls of each thread |
+| ERR | Fatal errors |
+
+Busy lines are capped. After the first N lines from one place, the log prints `(further messages from file:line suppressed)`, and the end of the log lists how many were suppressed from each place.
+
+## PERF block (every 300 retraces = 5 emulated seconds)
+
+```
+PERF window VI 300-600: 150 game frames (graphics tasks 150, audio tasks 300, swaps 150), real 5003.1 ms, CPU 2310.4 ms (46%), slept 2692.7 ms, late VIs 0
+PERF CPU per game frame: avg 15.4 ms, min 10.2, max 31.0 (budget 33.3 at 30 fps); frames <16.7 ms 80, <33.3 70, <50 0, >=50 0
+PERF CPU by game thread (ms per game frame): T3 1.2 T4 12.0 T6 0.1 T17 0.3 ...
+PERF switches 3900, spin yields 750, TLB slow path 32257, DMA 209 (104 KB, 3 ms), segment loads 2 (code 0, 12 ms), dropped events 0, AI 646 KB, EEPROM r/w 0/0
+```
+
+- **CPU** is real time minus the time spent sleeping until the next retrace. It is what the game and this runtime cost.
+- **CPU per game frame** is the number that decides whether the port runs at full speed. Mario Tennis runs at 30 fps, so each frame has 33.3 ms. Graphics and audio will need part of that.
+- **late VIs** counts retraces that came later than real time allowed (the game is running slow).
+- **CPU by game thread** shows which game thread costs what. T4 is the game logic, T3 audio, T6 controllers, T17–T19 the frame scheduler, T1 idle.
+- **TLB slow path** counts memory accesses outside KSEG0 that went through the software TLB.
+
+The PSP screen shows the same summary.
+
+## When something goes wrong
+
+- **Fatal errors** print `ERR !E FATAL: …`, then a final PERF block and a dump of every thread, and are shown on screen. Press X to quit.
+- **A stuck game** (10 emulated seconds with no game thread able to run) logs an error and a thread dump.
+- **HOME → quit** writes the final summary and closes the log properly.
+- **Crash to the XMB** (a PSP exception) stops the program at once. The log keeps everything up to the last write: the boot phase and every error are written immediately; the rest within 5 emulated seconds.
+- **Trace builds** (`make psp-trace`, `make host-trace`) add the first call of every game function and each thread's last 64 calls to every thread dump. Use one to find where the game hangs or crashes. They run slower.
+
+## Writing the log without slowing the game
+
+Lines go to a 256 KB RAM ring. A background thread with a higher priority than the game wakes up, copies them out and writes them, then blocks in the Memory Stick I/O while the game runs (a lesson from FrogGBA: writes from the game thread froze the PSP for 100–300 ms). Each batch is appended and the file closed, so the file is valid even if the game crashes later. If the writer falls behind, lines are dropped and counted, never waited for.
+
+## Ad hoc (planned)
+
+The NET category will follow what worked in MK64 Portable and FrogGBA:
+
+- session: peer MAC and nickname, build id of both sides (they must match), who hosts, controller slots;
+- once a second: round-trip time, packets sent/received/re-sent, input delay, frames waited for the other PSP;
+- every 30 frames: the state checksum of both sides; on a mismatch, a raw dump of the game state that differs (a DESYNC), so the two logs can be compared side by side;
+- disconnections and timeouts with their cause.

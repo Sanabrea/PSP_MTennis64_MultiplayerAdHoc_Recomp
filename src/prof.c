@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "gfx.h"
 
 #if MT_PROF
 
@@ -81,6 +82,7 @@ NOI static void sampler(void* arg) {
         Entry* wt = win ? wtab : NULL;
         n_samples++; w_samples += win;
         if (g_prof_sleeping) { n_sleep++; w_sleep += win; continue; }
+        if (g_gfx_phase < GPH_N) g_gfx_phase_samples[g_gfx_phase]++;
         int t = g_prof_tid;
         if ((unsigned)t >= MAX_TID || stk[t].depth <= 0) { n_outside++; w_outside += win; continue; }
         n_thread[t]++; w_thread[t] += win;

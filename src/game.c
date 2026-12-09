@@ -77,7 +77,13 @@ void rt_main(const char* dir) {
 #define MT_BUILD_ID "dev"
 #endif
     LOGI(LOG_BOOT, "Mario Tennis PSP runtime, build %s (%s %s)", MT_BUILD_ID, __DATE__, __TIME__);
-    LOGI(LOG_BOOT, "mode: CPU test (graphics and audio tasks are discarded), %s", plat_unpaced() ? "unpaced" : "paced to 60 Hz");
+    LOGI(LOG_BOOT, "mode: graphics on the %s, audio tasks discarded, %s",
+#ifdef __psp__
+         "GE",
+#else
+         "Mac's software renderer",
+#endif
+         plat_unpaced() ? "unpaced" : "paced to 60 Hz");
     plat_sysinfo();
     plat_writer_init();
     /* RDRAM first: the ROM can fall back to reading from the Memory Stick, RDRAM cannot. */

@@ -149,6 +149,25 @@ Written for this port rather than taken from MK64 Portable (its renderer is buil
 - **The picture.** The game renders 384x224 but the video interface shows only x 0-303 of it (`osViSetXScale(0.792)`) from line 1 (swap address + 0x80 + mode origin 0x280 = one line), 222 lines on a 597-dot-wide area: a 1.34:1 picture. Widescreen as in MK64 Portable: the 3D gets a wider field of view (projection x scaled by 365/480) instead of being stretched; 2D keeps its proportions, centred, clipped to the visible area; fills and scissors that span the whole N64 width span the PSP's. Frames that draw a 2D background before any triangle (menus) keep their 3D inside the 4:3 picture, or models off the N64 screen would show in the bars. MK64 Portable also pins race-HUD elements to the screen edge they were designed against; to decide for the match HUD once it is seen on the PSP.
 - **Screens:** the screen buffers are 0x382000, 0x3AC000, 0x3D6000; the depth buffer 0x000400 is cleared as a colour image. Not drawn yet: 0x0D7C10 (32 wide, from the intro on) and 0x229CC0 (304 wide, character select), images the game draws and then uses as textures.
 
+**First PSP test of G1 (52949b8):** very slow (the renderer took 17-45 ms of CPU per frame, the Mac
+0.1-0.3) and many textures missing. Causes found:
+- Missing textures: decoded textures came from the 1 MiB C heap, which was full after 480 KB
+  (the GE's vertex store takes half of it). Now a 2 MiB block of their own (`plat_alloc_big`) with a
+  buddy allocator (every texture is a power of two of bytes) and LRU eviction of textures the current
+  frame does not use. Images loaded in strips keep a 1024x256 tile size: they were decoded at
+  512x256 (512 KB each, several per frame); now only what TMEM can hold (line width x the lines that
+  fit) is decoded. Screenshots identical to before on the Mac (214 of 214).
+- CPU: each drawn vertex's colour went through the whole two-cycle combiner formula (hundreds of
+  operations, memsets included); now base + slope per channel, worked out once per combiner state
+  and checked with two probes (every combiner of the game qualifies: 0 full evaluations in a 330 s
+  run). The texture lookup hashed up to 4 KB of TMEM at every state change: now remembered per tile
+  until TMEM, the tile or the cache change. LOADBLOCK copies words (`wsbw`) instead of bytes.
+  Light directions and look-at vectors are recomputed only when used.
+- The profiling build's log gets a `GFX time split` line (what the renderer was doing at each 1 ms
+  sample) to show what is left. Also measured on the PSP: in one window the GE itself was the
+  bottleneck (23.7 ms per frame waiting for it, while the character select draws into images):
+  textures are RGBA8888, unswizzled, in RAM. 16-bit textures, swizzling and VRAM are the next GE steps.
+
 ## Native float routines (2026-12-09)
 
 `src/native_math.c` replaces the ten small float routines of the profile table above (`guMtxCatF`

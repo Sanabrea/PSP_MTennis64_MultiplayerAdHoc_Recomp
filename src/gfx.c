@@ -18,6 +18,7 @@
  * score digits, replay capture), fog blending, the 304-wide menu layout centring, two-texture
  * combiners (TEXEL1 is taken as TEXEL0), LOD. */
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #ifdef __psp__
 #include <malloc.h>
@@ -26,6 +27,13 @@
 #include "rt.h"
 #include "gfx.h"
 #include "gfx_be.h"
+
+/* ---------- where the time goes (profiling build: prof.c samples g_gfx_phase) ---------- */
+
+volatile uint8_t g_gfx_phase;
+uint32_t g_gfx_phase_samples[GPH_N];
+#define PHASE(p) uint8_t ph_prev_ = g_gfx_phase; g_gfx_phase = (p)
+#define PHASE_END() (g_gfx_phase = ph_prev_)
 
 /* ---------- RDRAM as the RSP/RDP see it: physical addresses, our word-swapped layout ---------- */
 
@@ -41,7 +49,7 @@ static inline uint32_t P8(uint32_t pa) { return g_rdram[chk(pa) ^ 3]; }
 typedef struct { float m[4][4]; } Mat;
 #define MV_DEPTH 32
 static Mat mv[MV_DEPTH], proj, mp;
-static int mv_top, mp_dirty = 1, lights_dirty = 1;
+static int mv_top, mp_dirty = 1, lights_dirty = 1, lookat_dirty = 1;
 static uint32_t seg[16];
 static uint32_t geom;
 static float vp_sx, vp_sy, vp_sz, vp_tx, vp_ty, vp_tz;     /* N64 pixels (x, y), raw z units */
@@ -71,7 +79,7 @@ static struct { uint32_t fmt, siz, width, addr; } timg, cimg;
 static uint32_t zimg;
 typedef struct { uint32_t fmt, siz, line, tmem, pal, cms, cmt, masks, maskt, shifts, shiftt, uls, ult, lrs, lrt; } Tile;
 static Tile tiles[8];
-static uint8_t tmem[4096];                  /* TMEM bytes in N64 order */
+static uint8_t tmem[4096] __attribute__((aligned(8)));   /* TMEM bytes in N64 order */
 static uint32_t tmem_gen;
 static int scis_x0, scis_y0, scis_x1, scis_y1;  /* N64 pixels */
 
@@ -176,7 +184,7 @@ static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x
 
 static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
-             tex_bytes_peak, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak;
+             tex_bytes_peak, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full;
     uint64_t us;
 } st;
 
@@ -215,9 +223,12 @@ static void dir_coef(const int8_t d[3], float out[3]) {
 }
 static void update_lights(void) {
     for (int i = 0; i < nlights && i < 7; i++) dir_coef(light_dir[i], light_coef[i]);
+    lights_dirty = 0;
+}
+static void update_lookat(void) {
     dir_coef(lookat_dir[0], lookat_coef[0]);
     dir_coef(lookat_dir[1], lookat_coef[1]);
-    lights_dirty = 0;
+    lookat_dirty = 0;
 }
 
 /* ---------- colour combiner reduction ---------- */
@@ -374,20 +385,54 @@ static void reduce(void) {
 
 static inline uint8_t f2b(float f) { return f <= 0 ? 0 : f >= 1 ? 255 : (uint8_t)(f * 255.0f + 0.5f); }
 
-/* The GE vertex colour of a shade colour under the current combiner. */
-static uint32_t ge_color(const uint8_t sh[4]) {
+/* The GE vertex colour (before conversion to bytes) of a shade colour under the current combiner. */
+static void cc_vertex(const float sh[4], float out[4]) {
     CcIn in;
-    for (int i = 0; i < 4; i++) {
-        in.shade[i] = sh[i] * (1.0f / 255); in.prim[i] = prim_rgba[i] * (1.0f / 255); in.env[i] = env_rgba[i] * (1.0f / 255);
-    }
+    for (int i = 0; i < 4; i++) { in.shade[i] = sh[i]; in.prim[i] = prim_rgba[i] * (1.0f / 255); in.env[i] = env_rgba[i] * (1.0f / 255); }
     Aff r;
     ta_color = red.decal ? 0.0f : 1.0f;
     cc_eval(&r, &in);
     ta_color = 1.0f;
-    uint8_t o[4];
-    for (int i = 0; i < 3; i++) o[i] = f2b(red.use_k_rgb ? r.k[i] : r.m[i]);
-    o[3] = f2b(red.use_k_a ? r.k[3] : r.m[3]);
-    return o[0] | (uint32_t)o[1] << 8 | (uint32_t)o[2] << 16 | (uint32_t)o[3] << 24;
+    for (int i = 0; i < 3; i++) out[i] = red.use_k_rgb ? r.k[i] : r.m[i];
+    out[3] = red.use_k_a ? r.k[3] : r.m[3];
+}
+
+/* Nearly every combiner gives each channel as base + slope * the same shade channel: worked out
+ * once per combiner state (color_ver) and checked with two probes; otherwise the full formula per
+ * vertex (hundreds of operations: it was most of the PSP's vertex cost). */
+static uint32_t gc_ver;
+static int gc_lin;
+static float gc_base[4], gc_slope[4];
+static void gc_update(void) {
+    static const float zero[4] = { 0, 0, 0, 0 }, p1[4] = { .25f, .6f, .9f, .4f }, p2[4] = { .8f, .1f, .5f, .95f };
+    cc_vertex(zero, gc_base);
+    for (int i = 0; i < 4; i++) {
+        float u[4] = { 0, 0, 0, 0 }, o[4];
+        u[i] = 1;
+        cc_vertex(u, o);
+        gc_slope[i] = o[i] - gc_base[i];
+    }
+    gc_lin = 1;
+    for (int k = 0; k < 2 && gc_lin; k++) {
+        const float* p = k ? p2 : p1;
+        float o[4];
+        cc_vertex(p, o);
+        for (int i = 0; i < 4; i++)
+            if (fabsf(gc_base[i] + gc_slope[i] * p[i] - o[i]) > 1e-4f) gc_lin = 0;
+    }
+    gc_ver = color_ver;
+}
+static uint32_t ge_color(const uint8_t sh[4]) {
+    if (gc_ver != color_ver) gc_update();
+    float o[4];
+    if (gc_lin) {
+        for (int i = 0; i < 4; i++) o[i] = gc_base[i] + gc_slope[i] * (sh[i] * (1.0f / 255));
+    } else {
+        float f[4] = { sh[0] * (1.0f / 255), sh[1] * (1.0f / 255), sh[2] * (1.0f / 255), sh[3] * (1.0f / 255) };
+        cc_vertex(f, o);
+        st.color_full++;
+    }
+    return f2b(o[0]) | (uint32_t)f2b(o[1]) << 8 | (uint32_t)f2b(o[2]) << 16 | (uint32_t)f2b(o[3]) << 24;
 }
 static uint32_t blend_env_color(void) {
     CcIn in; memset(&in, 0, sizeof(in));
@@ -406,9 +451,62 @@ typedef struct TexEnt {
     struct TexEnt* next;
 } TexEnt;
 #define TEX_HASH 1024
-#define TEX_BUDGET (2u << 20)
 static TexEnt* tex_tab[TEX_HASH];
-static uint32_t tex_total;
+static uint32_t tex_total, tex_evictions;
+
+/* The decoded textures live in their own 2 MiB block (on the PSP the 1 MiB C heap was full after
+ * 480 KB of textures, so every later texture went missing; and strip-loaded images were decoded
+ * at their 1024x256 tile size, see get_texture). Every texture is a power of two of bytes
+ * (power-of-two sides, 4 bytes a texel), so a buddy allocator fits them without waste. */
+#define POOL_ORDER 21
+#define MIN_ORDER 8                               /* 256 bytes: an 8x8 texture */
+static uint8_t* pool;
+static int32_t pool_head[POOL_ORDER + 1];         /* first free block of each size (offset), -1: none */
+static uint8_t pool_free_ord[1u << (POOL_ORDER - MIN_ORDER)];   /* size order + 1 of a free block starting here */
+#define POOL_LINK(off) ((int32_t*)(pool + (off)))   /* a free block holds [0] next, [1] previous */
+
+static void pool_push(int32_t off, int k) {
+    POOL_LINK(off)[0] = pool_head[k]; POOL_LINK(off)[1] = -1;
+    if (pool_head[k] >= 0) POOL_LINK(pool_head[k])[1] = off;
+    pool_head[k] = off;
+    pool_free_ord[off >> MIN_ORDER] = (uint8_t)(k + 1);
+}
+static void pool_unlink(int32_t off, int k) {
+    int32_t n = POOL_LINK(off)[0], pr = POOL_LINK(off)[1];
+    if (pr >= 0) POOL_LINK(pr)[0] = n; else pool_head[k] = n;
+    if (n >= 0) POOL_LINK(n)[1] = pr;
+    pool_free_ord[off >> MIN_ORDER] = 0;
+}
+static int pool_order(uint32_t bytes) { int k = MIN_ORDER; while ((1u << k) < bytes) k++; return k; }
+static int pool_init(void) {
+    pool = plat_alloc_big(1u << POOL_ORDER, "texture cache");
+    if (!pool) return -1;
+    for (int k = 0; k <= POOL_ORDER; k++) pool_head[k] = -1;
+    pool_push(0, POOL_ORDER);
+    return 0;
+}
+static void* pool_alloc(uint32_t bytes) {
+    int k = pool_order(bytes), j = k;
+    if (k > POOL_ORDER) return NULL;
+    while (j <= POOL_ORDER && pool_head[j] < 0) j++;
+    if (j > POOL_ORDER) return NULL;
+    int32_t off = pool_head[j];
+    pool_unlink(off, j);
+    while (j > k) { j--; pool_push(off + (1 << j), j); }
+    return pool + off;
+}
+static void pool_release(void* p, uint32_t bytes) {
+    int k = pool_order(bytes);
+    int32_t off = (int32_t)((uint8_t*)p - pool);
+    while (k < POOL_ORDER) {
+        int32_t b = off ^ (1 << k);
+        if (pool_free_ord[b >> MIN_ORDER] != k + 1) break;
+        pool_unlink(b, k);
+        off &= ~(1 << k);
+        k++;
+    }
+    pool_push(off, k);
+}
 
 static inline uint32_t tm8(uint32_t a) { return tmem[a & 0xFFF]; }
 static inline uint32_t tm16(uint32_t a) { return (uint32_t)tmem[a & 0xFFF] << 8 | tmem[(a + 1) & 0xFFF]; }
@@ -474,26 +572,44 @@ static uint32_t tex_hash(const Tile* t, int rows) {
     return h;
 }
 
-static void tex_evict(uint32_t need) {
+/* Frees the least recently used texture that the current frame does not use (the GE has finished
+ * the earlier frames: each ends with sceGuSync). 0: nothing can go. */
+static int tex_evict_one(void) {
     uint32_t now = gb_frame();
-    while (tex_total + need > TEX_BUDGET) {
-        TexEnt** best = NULL; uint32_t best_used = 0xFFFFFFFFu;
-        for (int i = 0; i < TEX_HASH; i++)
-            for (TexEnt** p = &tex_tab[i]; *p; p = &(*p)->next)
-                if ((*p)->used + 2 <= now && (*p)->used < best_used) { best = p; best_used = (*p)->used; }
-        if (!best) return;                           /* everything is in use by the last two frames */
-        TexEnt* e = *best; *best = e->next;
-        tex_total -= e->bytes; free(e->px); free(e);
-    }
+    TexEnt** best = NULL; uint32_t best_used = 0xFFFFFFFFu;
+    for (int i = 0; i < TEX_HASH; i++)
+        for (TexEnt** p = &tex_tab[i]; *p; p = &(*p)->next)
+            if ((*p)->used < now && (*p)->used < best_used) { best = p; best_used = (*p)->used; }
+    if (!best) return 0;
+    TexEnt* e = *best; *best = e->next;
+    tex_total -= e->bytes;
+    pool_release(e->px, e->bytes);
+    free(e);
+    tex_evictions++;
+    return 1;
 }
 
+/* The last texture found for each tile, valid while TMEM, the tile and the cache are unchanged:
+ * saves hashing up to 4 KB of TMEM at every state change. */
+static struct { uint32_t gen, evictions, tlut, white; Tile tile; TexEnt* e; } tex_memo[8];
+
 static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
+    PHASE(GPH_TEX);
     const Tile* t = &tiles[ti & 7];
     int tw = (int)((t->lrs - t->uls) >> 2) + 1, th = (int)((t->lrt - t->ult) >> 2) + 1;
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
     int clamp_s = (t->cms & 2) || !t->masks, clamp_t = (t->cmt & 2) || !t->maskt;
     int mir_s = (t->cms & 1) && t->masks, mir_t = (t->cmt & 1) && t->maskt;
+    /* Images loaded in strips often keep a huge tile size (1024x256): only what TMEM holds can be
+     * sampled, a line of t->line words and as many lines as fit after the tile's start. */
+    if (t->line) {
+        int line_tx = t->siz == 3 ? (int)t->line * 4 : (int)((t->line * 16) >> t->siz);
+        int rows = (int)((4096 - (t->tmem * 8 & 0xFFF)) / (t->line * 8 * (t->siz == 3 ? 2 : 1)));
+        if (rows < 1) rows = 1;
+        if (clamp_s && tw > line_tx) tw = line_tx;
+        if (clamp_t && th > rows) th = rows;
+    }
     int w = clamp_s ? tw : 1 << t->masks, h = clamp_t ? th : 1 << t->maskt;
     if (t->masks && w > (1 << t->masks)) w = 1 << t->masks;
     if (t->maskt && h > (1 << t->maskt)) h = 1 << t->maskt;
@@ -501,24 +617,32 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
     if (dw > 512) dw = 512;
     if (dh > 512) dh = 512;
     int pw = npow2(dw), ph = npow2(dh);
+    uint32_t tlut = (om_h >> 14) & 3;
+    TexEnt* e = NULL;
+    if (tex_memo[ti & 7].gen == tmem_gen && tex_memo[ti & 7].evictions == tex_evictions && tex_memo[ti & 7].tlut == tlut &&
+        tex_memo[ti & 7].white == (uint32_t)white_rgb && !memcmp(&tex_memo[ti & 7].tile, t, sizeof(*t)))
+        e = tex_memo[ti & 7].e;
+    if (e) { st.tex_hits++; goto found; }
     uint32_t key[4] = { tex_hash(t, h), t->fmt | t->siz << 3 | white_rgb << 5 | mir_s << 6 | mir_t << 7 | t->pal << 8 | ((om_h >> 14) & 3) << 12,
                         (uint32_t)dw | (uint32_t)dh << 16, t->line | t->tmem << 9 | t->siz << 18 };
     uint32_t slot = (key[0] ^ key[1] * 31 ^ key[2] * 131) & (TEX_HASH - 1);
-    TexEnt* e;
     for (e = tex_tab[slot]; e; e = e->next)
         if (!memcmp(e->key, key, sizeof(key))) break;
     if (e) st.tex_hits++;
     else {
         uint32_t bytes = (uint32_t)(pw * ph * 4);
-        tex_evict(bytes);
-        e = calloc(1, sizeof(*e));
         uint32_t* px = NULL;
-#ifdef __psp__
-        px = memalign(16, bytes);
-#else
-        if (posix_memalign((void**)&px, 16, bytes)) px = NULL;
-#endif
-        if (!e || !px) { free(e); free(px); LOG_N(5, LV_ERROR, LOG_GFX, "out of memory for a %dx%d texture (cache %u KB)", pw, ph, (unsigned)(tex_total >> 10)); return 0; }
+        if (!pool && pool_init() != 0) { PHASE_END(); return 0; }
+        while (!(px = pool_alloc(bytes)) && tex_evict_one()) {}
+        while (!(e = calloc(1, sizeof(*e))) && tex_evict_one()) {}
+        if (!e || !px) {
+            if (px) pool_release(px, bytes);
+            free(e);
+            LOG_N(5, LV_ERROR, LOG_GFX, "no room for a %dx%d texture (cache %u KB in use by this frame)", pw, ph, (unsigned)(tex_total >> 10));
+            PHASE_END();
+            return 0;
+        }
+        g_gfx_phase = GPH_DECODE;
         for (int y = 0; y < ph; y++) {
             int yy = !clamp_t ? y % dh : y < dh ? y : dh - 1;
             int sy = mir_t && yy >= h ? 2 * h - 1 - yy : yy;
@@ -537,7 +661,11 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
         tex_total += bytes;
         if (tex_total > st.tex_bytes_peak) st.tex_bytes_peak = tex_total;
         st.tex_decoded++;
+        g_gfx_phase = GPH_TEX;
     }
+    tex_memo[ti & 7].gen = tmem_gen; tex_memo[ti & 7].evictions = tex_evictions; tex_memo[ti & 7].tlut = tlut;
+    tex_memo[ti & 7].white = (uint32_t)white_rgb; tex_memo[ti & 7].tile = *t; tex_memo[ti & 7].e = e;
+found:
     e->used = gb_frame();
     u->px = e->px; u->w = e->w; u->h = e->h; u->dec_w = dw; u->dec_h = dh;
     u->wrap_s = !clamp_s; u->wrap_t = !clamp_t;
@@ -549,13 +677,18 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
     u->su = fs / (float)u->w; u->sv = ft / (float)u->h;
     u->ou = (-(float)t->uls * 0.25f + half) / (float)u->w;
     u->ov = (-(float)t->ult * 0.25f + half) / (float)u->h;
+    PHASE_END();
     return 1;
 }
 
 /* ---------- draw state ---------- */
 
 static void flush_batch(void) {
-    if (batch_n) { gb_draw(batch, batch_n); st.batches++; batch_n = 0; }
+    if (batch_n) {
+        PHASE(GPH_GE);
+        gb_draw(batch, batch_n); st.batches++; batch_n = 0;
+        PHASE_END();
+    }
 }
 
 static TexUse cur_tex;
@@ -624,9 +757,12 @@ static void make_state(GbState* s, int rect) {
 static void prepare_tris(void) {
     if (!state_dirty) return;
     flush_batch();
+    PHASE(GPH_STATE);
     GbState s; make_state(&s, 0);
+    g_gfx_phase = GPH_GE;
     gb_state(&s);
     state_dirty = 0;
+    PHASE_END();
 }
 
 /* ---------- triangles ---------- */
@@ -724,24 +860,28 @@ static void tri(int i0, int i1, int i2) {
     V *a = &vb[i0], *b = &vb[i1], *c = &vb[i2];
     if (!on_screen) { st.offscreen++; return; }
     if (a->rej & b->rej & c->rej) { st.rejected++; return; }
+    PHASE(GPH_TRI);
     if ((geom & (G_CULL_FRONT | G_CULL_BACK)) && !((a->rej | b->rej | c->rej) & 64)) {
         float ax = a->cx / a->cw, ay = a->cy / a->cw, bx = b->cx / b->cw, by = b->cy / b->cw, cx = c->cx / c->cw, cy = c->cy / c->cw;
         float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        if (((geom & G_CULL_BACK) && area <= 0) || ((geom & G_CULL_FRONT) && area >= 0)) { st.culled++; return; }
+        if (((geom & G_CULL_BACK) && area <= 0) || ((geom & G_CULL_FRONT) && area >= 0)) { st.culled++; PHASE_END(); return; }
     }
     prepare_tris();
     st.tris++;
     frame_tris++;
-    if (a->clip | b->clip | c->clip) { clip_tri(a, b, c); return; }
-    push3(ge_index(a), ge_index(b), ge_index(c));
+    if (a->clip | b->clip | c->clip) clip_tri(a, b, c);
+    else push3(ge_index(a), ge_index(b), ge_index(c));
+    PHASE_END();
 }
 
 /* ---------- vertices ---------- */
 
 static void load_vertices(uint32_t addr, int n, int dest) {
     if (dest < 0 || n < 0 || dest + n > NV) { st.bad_cmd++; return; }
+    PHASE(GPH_VTX);
     if (mp_dirty) update_mp();
-    if (lights_dirty && (geom & (G_LIGHTING | G_TEXTURE_GEN))) update_lights();
+    if (lights_dirty && (geom & G_LIGHTING)) update_lights();
+    if (lookat_dirty && (geom & G_LIGHTING) && (geom & G_TEXTURE_GEN)) update_lookat();
     const Mat* M = &mv[mv_top];
     float tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f), ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
     for (int i = 0; i < n; i++, addr += 16) {
@@ -786,6 +926,7 @@ static void load_vertices(uint32_t addr, int n, int dest) {
         v->ver = 0;
     }
     st.vtx += (uint32_t)n;
+    PHASE_END();
 }
 
 /* ---------- rectangles (2D, screen space) ---------- */
@@ -793,6 +934,7 @@ static void load_vertices(uint32_t addr, int n, int dest) {
 static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
     if (!on_screen) { st.offscreen++; return; }
     flush_batch();
+    PHASE(GPH_RECT);
     rect_tile = tile;
     GbState s; make_state(&s, 1);
     uint32_t col;
@@ -828,7 +970,7 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
     if (textured) {
         /* The TV shows only part of each line (x n64_x0 .. + n64_w): pictures outside it stay hidden. */
         float l = map_x(n64_x0), r = map_x(n64_x0 + n64_w), sx = v[1].x - v[0].x;
-        if (v[1].x <= l || v[0].x >= r || sx <= 0) { st.rects++; return; }
+        if (v[1].x <= l || v[0].x >= r || sx <= 0) { st.rects++; PHASE_END(); return; }
         float* a0 = flip ? &v[0].v : &v[0].u;
         float* a1 = flip ? &v[1].v : &v[1].u;
         float da = (*a1 - *a0) / sx;
@@ -841,11 +983,13 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
     }
     gb_rect(v, flip);
     st.rects++;
+    PHASE_END();
 }
 
 /* ---------- loads into TMEM ---------- */
 
 static void load_block(uint32_t w0, uint32_t w1) {
+    PHASE(GPH_TMEM);
     Tile* t = &tiles[(w1 >> 24) & 7];
     uint32_t uls = (w0 >> 12) & 0xFFF, ult = w0 & 0xFFF, lrs = (w1 >> 12) & 0xFFF, dxt = w1 & 0xFFF;
     t->uls = uls << 2; t->ult = ult << 2; t->lrs = lrs << 2; t->lrt = ult << 2;
@@ -858,18 +1002,20 @@ static void load_block(uint32_t w0, uint32_t w1) {
         uint32_t hi = P32(src + i * 8), lo = P32(src + i * 8 + 4);
         uint32_t d = (dst + i * 8) & 0xFFF;
         uint32_t a = sw ? lo : hi, b = sw ? hi : lo;
-        tmem[d] = a >> 24; tmem[(d + 1) & 0xFFF] = a >> 16; tmem[(d + 2) & 0xFFF] = a >> 8; tmem[(d + 3) & 0xFFF] = a;
-        tmem[(d + 4) & 0xFFF] = b >> 24; tmem[(d + 5) & 0xFFF] = b >> 16; tmem[(d + 6) & 0xFFF] = b >> 8; tmem[(d + 7) & 0xFFF] = b;
+        uint32_t* tw = (uint32_t*)(void*)&tmem[d];     /* d is a multiple of 8: big-endian bytes, one store each */
+        tw[0] = __builtin_bswap32(a); tw[1] = __builtin_bswap32(b);
     }
     tmem_gen++;
+    PHASE_END();
 }
 
 static void load_tile(uint32_t w0, uint32_t w1) {
+    PHASE(GPH_TMEM);
     Tile* t = &tiles[(w1 >> 24) & 7];
     uint32_t uls = (w0 >> 12) & 0xFFF, ult = w0 & 0xFFF, lrs = (w1 >> 12) & 0xFFF, lrt = w1 & 0xFFF;
     t->uls = uls; t->ult = ult; t->lrs = lrs; t->lrt = lrt;
     uint32_t x0 = uls >> 2, y0 = ult >> 2, x1 = lrs >> 2, y1 = lrt >> 2;
-    if (x1 < x0 || y1 < y0) return;
+    if (x1 < x0 || y1 < y0) { PHASE_END(); return; }
     uint32_t siz = timg.siz, stride = t->line * 8 * (siz == 3 ? 2 : 1);
     uint32_t rowbytes = ((x1 - x0 + 1) << siz) >> 1;
     for (uint32_t y = y0; y <= y1 && (y - y0) < 1024; y++) {
@@ -878,6 +1024,7 @@ static void load_tile(uint32_t w0, uint32_t w1) {
         for (uint32_t i = 0; i < rowbytes && i < 4096; i++) tmem[((dst + i) ^ sw) & 0xFFF] = (uint8_t)P8(src + i);
     }
     tmem_gen++;
+    PHASE_END();
 }
 
 static void load_tlut(uint32_t w0, uint32_t w1) {
@@ -985,7 +1132,7 @@ static void run_dl(uint32_t pc) {
         case 0xD8: {                                                    /* G_POPMTX */
             int n = (int)(w1 / 64);
             mv_top = mv_top >= n ? mv_top - n : 0;
-            mp_dirty = lights_dirty = 1;
+            mp_dirty = lights_dirty = lookat_dirty = 1;
             break;
         }
         case 0xD9:                                                      /* G_GEOMETRYMODE */
@@ -994,6 +1141,7 @@ static void run_dl(uint32_t pc) {
             break;
         case 0xDA: {                                                    /* G_MTX */
             uint32_t p = (w0 & 0xFF) ^ 1;
+            g_gfx_phase = GPH_MTX;
             Mat m; mat_read(&m, segaddr(w1));
             if (p & 4) {
                 if (p & 2) proj = m; else mat_mul(&proj, &m, &proj);
@@ -1002,15 +1150,16 @@ static void run_dl(uint32_t pc) {
             } else {
                 if ((p & 1) && mv_top + 1 < MV_DEPTH) { mv[mv_top + 1] = mv[mv_top]; mv_top++; }
                 if (p & 2) mv[mv_top] = m; else mat_mul(&mv[mv_top], &m, &mv[mv_top]);
-                lights_dirty = 1;
+                lights_dirty = lookat_dirty = 1;
             }
             mp_dirty = 1;
+            g_gfx_phase = GPH_DL;
             break;
         }
         case 0xDB: {                                                    /* G_MOVEWORD */
             uint32_t idx = (w0 >> 16) & 0xFF, off = w0 & 0xFFFF;
             switch (idx) {
-            case 0x02: nlights = (int)(w1 / 24); if (nlights > 7) nlights = 7; lights_dirty = 1; break;
+            case 0x02: nlights = (int)(w1 / 24); if (nlights > 7) nlights = 7; lights_dirty = lookat_dirty = 1; break;
             case 0x06: seg[(off / 4) & 15] = w1 & 0x00FFFFFFu; break;
             case 0x08: fog_mul = (int16_t)(w1 >> 16); fog_off = (int16_t)w1; break;
             case 0x0A: {
@@ -1035,7 +1184,7 @@ static void run_dl(uint32_t pc) {
                         for (int i = 0; i < 3; i++) { light_col[l][i] = (uint8_t)P8(a + i); light_dir[l][i] = (int8_t)P8(a + 8 + i); }
                     }
                 }
-                lights_dirty = 1;
+                lights_dirty = lookat_dirty = 1;
             } else LOG_N(5, LV_INFO, LOG_GFX, "G_MOVEMEM %u not handled", (unsigned)idx);
             break;
         }
@@ -1137,7 +1286,7 @@ static void run_dl(uint32_t pc) {
 
 static void reset_rsp(void) {
     memset(seg, 0, sizeof(seg));
-    mv_top = 0; mat_ident(&mv[0]); mat_ident(&proj); mp_dirty = lights_dirty = 1;
+    mv_top = 0; mat_ident(&mv[0]); mat_ident(&proj); mp_dirty = lights_dirty = lookat_dirty = 1;
     geom = 0; nlights = 1; texs.on = 0;
     for (int i = 0; i < NV; i++) { vb[i].ver = 0; vb[i].rej = 0x7F; vb[i].clip = 0; }
     update_proj();
@@ -1161,10 +1310,13 @@ void gfx_run_task(uint32_t task) {
              GB_W, GB_H);
     }
     uint64_t t0 = plat_time_us();
+    g_gfx_phase = GPH_DL;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
     aspect_update();
     if (!frame_open) {
+        g_gfx_phase = GPH_GE;
         gb_begin(0xFF000000u);
+        g_gfx_phase = GPH_DL;
         arena = gb_arena(&arena_cap); arena_used = 0;
         frame_open = 1; drew_screen = 0;
         layout2d = 0; frame_tris = 0; frame_rect_area = 0;
@@ -1184,12 +1336,14 @@ void gfx_run_task(uint32_t task) {
     if (drew_screen) {
         st.menu_frames += (uint32_t)layout2d;
         if ((uint32_t)arena_used > st.arena_peak) st.arena_peak = (uint32_t)arena_used;
+        g_gfx_phase = GPH_END;
         gb_present();
         frame_open = 0;
         st.frames++;
     }
     st.tasks++;
     st.us += plat_time_us() - t0;
+    g_gfx_phase = GPH_NONE;
 }
 
 int gfx_active(void) { return inited && !init_failed; }
@@ -1200,14 +1354,31 @@ void gfx_report(void) {
          (unsigned)st.tasks, (unsigned)st.frames, (unsigned)st.menu_frames, (unsigned)(st.us / st.tasks / 1000), (unsigned)(st.us / st.tasks / 100 % 10),
          (unsigned)st.cmds, (unsigned)st.vtx, (unsigned)st.tris, (unsigned)st.culled, (unsigned)st.rejected, (unsigned)st.clipped,
          (unsigned)st.rects, (unsigned)st.batches);
-    LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB); skipped %u draws into reused images; vertices per frame peak %u of %d (full %u times); bad commands %u",
-         (unsigned)st.tex_decoded, (unsigned)st.tex_hits, (unsigned)(tex_total >> 10), (unsigned)(st.tex_bytes_peak >> 10),
-         (unsigned)st.offscreen, (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd);
+    LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB, %u evicted so far); skipped %u draws into reused images; vertices per frame peak %u of %d (full %u times); bad commands %u; vertex colours through the full combiner %u",
+         (unsigned)st.tex_decoded, (unsigned)st.tex_hits, (unsigned)(tex_total >> 10), (unsigned)(st.tex_bytes_peak >> 10), (unsigned)tex_evictions,
+         (unsigned)st.offscreen, (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd, (unsigned)st.color_full);
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
          (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),
          (unsigned)(gb_list_peak >> 10), (unsigned)gb_list_restarts, (unsigned)gb_dropped);
     gb_sync_us = 0; gb_list_restarts = 0; gb_dropped = 0;
+#endif
+#if MT_PROF
+    {   /* the sampler's 1 ms samples while the renderer ran, by what it was doing */
+        static const char* const name[GPH_N] = { "", "display list", "vertices", "matrices", "triangles", "rectangles",
+                                                 "state", "texture lookup", "texture decode", "TMEM loads", "GE calls", "end of frame (GE wait)" };
+        uint32_t tot = 0;
+        for (int i = 1; i < GPH_N; i++) tot += g_gfx_phase_samples[i];
+        if (tot) {
+            char buf[400]; int n = 0;
+            for (int i = 1; i < GPH_N; i++)
+                if (g_gfx_phase_samples[i] && n < (int)sizeof(buf) - 48)
+                    n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%s%s %u%%", n ? ", " : "", name[i],
+                                  (unsigned)((g_gfx_phase_samples[i] * 100 + tot / 2) / tot));
+            LOGI(LOG_PERF, "GFX time split (%u samples of 1 ms): %s", (unsigned)tot, buf);
+        }
+        memset(g_gfx_phase_samples, 0, sizeof(g_gfx_phase_samples));
+    }
 #endif
     uint32_t peak = st.tex_bytes_peak;
     memset(&st, 0, sizeof(st));

@@ -8,4 +8,11 @@ void gfx_run_task(uint32_t task);     /* an M_GFXTASK given to osSpTaskStartGo *
 void gfx_report(void);                /* PERF window line: what the renderer did and cost */
 int  gfx_active(void);                /* the screen belongs to the renderer (no debug text) */
 
+/* What the renderer is doing (one store per change), sampled every millisecond by the profiling
+ * build's sampler (prof.c) to split the renderer's time in the log. */
+enum { GPH_NONE, GPH_DL, GPH_VTX, GPH_MTX, GPH_TRI, GPH_RECT, GPH_STATE, GPH_TEX, GPH_DECODE, GPH_TMEM,
+       GPH_GE, GPH_END, GPH_N };
+extern volatile uint8_t g_gfx_phase;
+extern uint32_t g_gfx_phase_samples[GPH_N];
+
 #endif

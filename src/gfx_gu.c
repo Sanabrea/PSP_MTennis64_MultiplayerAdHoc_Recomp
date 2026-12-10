@@ -1,7 +1,8 @@
 /* The PSP's GE as gfx.c's backend (sceGu). See gfx_be.h for what each call must do.
  *
  * VRAM (2 MiB): three 512x272 RGBA8888 colour buffers (triple buffering: a finished frame waits for
- * the next vblank without making the game wait) and a 16-bit depth buffer. Textures stay in RAM.
+ * the next vblank without making the game wait), a 16-bit depth buffer, and in the rest (144 KB) the
+ * small images the game draws into and textures from (gb_target_*). Textures stay in RAM.
  * The display list runs while it is built (GU_DIRECT moves the GE's stall address at each draw),
  * so vertices and indices are written back from the CPU cache before each draw command; the
  * frame ends with sceGuSync, so the next frame may reuse the vertex store and evicted textures. */
@@ -17,7 +18,7 @@
 #include "gfx_be.h"
 
 #define BUF_W 512
-#define FB_BYTES (BUF_W * GB_H * 4)
+#define FB_BYTES (BUF_W * GB_H * 2)    /* RGB565, dithered like the N64's own 16-bit pictures */
 #define LIST_BYTES (512 * 1024)
 #define ARENA_VERTS 16384
 #define INDEX_MAX (64 * 1024)
@@ -27,6 +28,14 @@ static GbVertex* arena;
 static uint16_t* index_arena;
 static int index_used, arena_flushed;
 static uint32_t fb_rel[3], z_rel;
+/* ordered dither for the 16-bit pictures (the N64 dithers its own) */
+static ScePspIMatrix4 dither = { { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4, 0 }, { 3, -1, 2, -2 } };
+/* VRAM after the depth buffer: blocks for the images the GE draws into (first fit, 256-byte steps) */
+#define VRAM_BYTES (2u << 20)
+#define TB_N 48
+static uint32_t tb_lo, tb_off[TB_N], tb_len[TB_N];
+static int tb_n;
+static const GbTarget* bound;          /* the image draws go into; NULL: the frame's picture */
 static int draw_buf, inited, in_frame;
 static uint32_t vram_epoch = 1, vram_seen;   /* the GE may have written VRAM since gb_row last dropped the cache */
 static int synced_at = -1;            /* list size right after the last mid-frame wait */
@@ -48,9 +57,10 @@ int gb_init(void) {
     if (!arena || !index_arena) return -1;
     for (int i = 0; i < 3; i++) fb_rel[i] = (uint32_t)(i * FB_BYTES);
     z_rel = 3 * FB_BYTES;
+    tb_lo = z_rel + BUF_W * GB_H * 2;
     sceGuInit();
     sceGuStart(GU_DIRECT, list);
-    sceGuDrawBuffer(GU_PSM_8888, (void*)fb_rel[1], BUF_W);
+    sceGuDrawBuffer(GU_PSM_5650, (void*)fb_rel[1], BUF_W);
     sceGuDispBuffer(GB_W, GB_H, (void*)fb_rel[0], BUF_W);
     sceGuDepthBuffer((void*)z_rel, BUF_W);
     sceGuOffset(2048 - GB_W / 2, 2048 - GB_H / 2);
@@ -61,7 +71,8 @@ int gb_init(void) {
     sceGuEnable(GU_CLIP_PLANES);
     sceGuDisable(GU_CULL_FACE);
     sceGuDisable(GU_LIGHTING);
-    sceGuDisable(GU_DITHER);
+    sceGuSetDither(&dither);
+    sceGuEnable(GU_DITHER);
     sceGuShadeModel(GU_SMOOTH);
     sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
     sceGuClearColor(0xFF000000);
@@ -91,8 +102,9 @@ GbVertex* gb_arena(int* capacity) { *capacity = ARENA_VERTS; return arena; }
 
 static void apply_viewport(void);
 static void apply_scissor(void) {
+    int W = bound ? bound->stride : GB_W, H = bound ? bound->h : GB_H;
     int x0 = scis[0] < 0 ? 0 : scis[0], y0 = scis[1] < 0 ? 0 : scis[1];
-    int x1 = scis[2] > GB_W ? GB_W : scis[2], y1 = scis[3] > GB_H ? GB_H : scis[3];
+    int x1 = scis[2] > W ? W : scis[2], y1 = scis[3] > H ? H : scis[3];
     if (x1 <= x0 || y1 <= y0) {                       /* nothing may be drawn: end before start */
         sceGuSendCommandi(212, (1 << 10) | 1);
         sceGuSendCommandi(213, 0);
@@ -105,7 +117,9 @@ void gb_begin(uint32_t clear) {
     sceGuStart(GU_DIRECT, list);
     synced_at = -1;
     in_frame = 1;
-    sceGuDrawBuffer(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);   /* the library keeps it: see restart_list */
+    bound = NULL;
+    sceGuDrawBuffer(GU_PSM_5650, (void*)fb_rel[draw_buf], BUF_W);   /* the library keeps it: see restart_list */
+    sceGuEnable(GU_DITHER);
     sceGuScissor(0, 0, GB_W, GB_H);
     sceGuDepthMask(GU_TRUE);
     sceGuClearColor(clear);
@@ -133,7 +147,9 @@ static void restart_list(void) {
     sceGuSync(0, 0);
     gb_sync_us += plat_time_us() - t0;
     sceGuStart(GU_DIRECT, list);
-    sceGuDrawBufferList(GU_PSM_8888, (void*)fb_rel[draw_buf], BUF_W);
+    if (bound) sceGuDrawBufferList(bound->psm, (void*)((uint32_t)bound->px - 0x44000000u), bound->stride);
+    else sceGuDrawBufferList(GU_PSM_5650, (void*)fb_rel[draw_buf], BUF_W);
+    if (bound) sceGuDisable(GU_DITHER); else sceGuEnable(GU_DITHER);
     sceGuTexFlush();
     cur_valid = 0;
     vram_epoch++;
@@ -150,6 +166,7 @@ static void list_check(void) {
 
 void gb_present(void) {
     if (!in_frame) return;
+    if (bound) gb_target_bind(NULL);
     int used = sceGuFinish();
     if ((uint32_t)used > gb_list_peak) gb_list_peak = (uint32_t)used;
     uint64_t t0 = plat_time_us();
@@ -159,7 +176,7 @@ void gb_present(void) {
     vram_epoch++;
     /* the GE's own draw-buffer register: the picture this frame went into (a wrong one = flicker) */
     if ((sceGeGetCmd(0x9C) & 0xFFFFFFu) != (fb_rel[draw_buf] & 0xFFFFFFu)) gb_wrong_target++;
-    sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
     draw_buf = (draw_buf + 1) % 3;
     frames++;
 }
@@ -173,26 +190,92 @@ void gb_wait_gpu(void) {
     gb_mid_syncs++;
 }
 
-const uint32_t* gb_drawn(int* stride) {
+const void* gb_drawn(int* stride) {
     if (!in_frame) return NULL;
     gb_wait_gpu();
     *stride = BUF_W;
-    return (const uint32_t*)(0x44000000u + fb_rel[draw_buf]);
+    return (const void*)(0x44000000u + fb_rel[draw_buf]);
 }
 
 /* The same pixels through the data cache (VRAM at 0x04000000): read in 64-byte bursts instead of
  * one bus read per uncached pixel. Lines cached before the GE last wrote are dropped first (the
  * whole 16 KB cache, written back: once after each GE wait or frame, not per row). */
-const uint32_t* gb_row(const uint32_t* p, int n) {
+const void* gb_row(const void* p, int n) {
     (void)n;
     if (vram_seen != vram_epoch) { sceKernelDcacheWritebackInvalidateAll(); vram_seen = vram_epoch; }
-    return (const uint32_t*)((uintptr_t)p & ~(uintptr_t)0x40000000u);
+    return (const void*)((uintptr_t)p & ~(uintptr_t)0x40000000u);
 }
 
-const uint32_t* gb_shown(int* stride) {
+const void* gb_shown(int* stride) {
     if (!frames) return NULL;
     *stride = BUF_W;
-    return (const uint32_t*)(0x44000000u + fb_rel[(draw_buf + 2) % 3]);   /* uncached: what the GE wrote */
+    return (const void*)(0x44000000u + fb_rel[(draw_buf + 2) % 3]);   /* uncached: what the GE wrote */
+}
+
+/* ---------- images the GE draws into ---------- */
+
+int gb_target_new(GbTarget* t, int stride, int h, int psm) {
+    uint32_t bytes = (uint32_t)(stride * h * (psm == GB_PSM_8888 ? 4 : 2)), at = tb_lo;
+    int k = 0;
+    for (; k < tb_n; k++) {                          /* blocks are kept in address order */
+        if (tb_off[k] >= at + bytes) break;
+        at = (tb_off[k] + tb_len[k] + 255) & ~255u;
+    }
+    if (tb_n == TB_N || at + bytes > VRAM_BYTES) return -1;
+    memmove(&tb_off[k + 1], &tb_off[k], (size_t)(tb_n - k) * sizeof(tb_off[0]));
+    memmove(&tb_len[k + 1], &tb_len[k], (size_t)(tb_n - k) * sizeof(tb_len[0]));
+    tb_off[k] = at; tb_len[k] = bytes; tb_n++;
+    t->px = (void*)(0x44000000u + at); t->stride = stride; t->h = h; t->psm = psm;
+    return 0;
+}
+
+void gb_target_free(GbTarget* t) {
+    uint32_t at = (uint32_t)t->px - 0x44000000u;
+    for (int k = 0; k < tb_n; k++)
+        if (tb_off[k] == at) {
+            memmove(&tb_off[k], &tb_off[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_off[0]));
+            memmove(&tb_len[k], &tb_len[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_len[0]));
+            tb_n--;
+            break;
+        }
+    t->px = NULL;
+}
+
+uint32_t gb_target_free_bytes(void) {
+    uint32_t used = 0;
+    for (int k = 0; k < tb_n; k++) used += tb_len[k];
+    return VRAM_BYTES - tb_lo - used;
+}
+
+/* The draw buffer register (and its format and width); the texture cache is flushed so a texture
+ * drawn just before is read fresh, and the state is sent again. */
+void gb_target_bind(const GbTarget* t) {
+    if (!in_frame) return;
+    list_check();
+    bound = t;
+    if (t) { sceGuDrawBufferList(t->psm, (void*)((uint32_t)t->px - 0x44000000u), t->stride); sceGuDisable(GU_DITHER); }
+    else { sceGuDrawBufferList(GU_PSM_5650, (void*)fb_rel[draw_buf], BUF_W); sceGuEnable(GU_DITHER); }
+    sceGuTexFlush();
+    cur_valid = 0;
+}
+
+/* CPU writes (uncached: straight to VRAM); only for images the GE is not using in this list. */
+void gb_target_put(const GbTarget* t, int y0, int y1, const void* rows) {
+    int bpp = t->psm == GB_PSM_8888 ? 4 : 2;
+    memcpy((uint8_t*)t->px + (size_t)(y0 * t->stride * bpp), rows, (size_t)((y1 - y0) * t->stride * bpp));
+    vram_epoch++;
+}
+
+const void* gb_target_row(const GbTarget* t, int y) {
+    int bpp = t->psm == GB_PSM_8888 ? 4 : 2;
+    return gb_row((const uint32_t*)((const uint8_t*)t->px + (size_t)(y * t->stride * bpp)), t->stride * bpp / 4);
+}
+
+int gb_picture_psm(void) { return GB_PSM_5650; }
+const void* gb_picture(int drawn, int* stride) {
+    if (drawn ? !in_frame : !frames) return NULL;
+    *stride = BUF_W;
+    return (const void*)(0x44000000u + fb_rel[drawn ? draw_buf : (draw_buf + 2) % 3]);
 }
 
 void gb_clear_depth(void) {
@@ -270,7 +353,7 @@ void gb_state(const GbState* s) {
         if (s->alpha_test) { sceGuEnable(GU_ALPHA_TEST); sceGuAlphaFunc(GU_GREATER, s->alpha_ref, 0xFF); }
         else sceGuDisable(GU_ALPHA_TEST);
     }
-    if (first || s->blend != cur.blend) {
+    if (first || s->blend != cur.blend || (s->blend == GB_BLEND_FIX && s->blend_fix != cur.blend_fix)) {
         if (!s->blend) sceGuDisable(GU_BLEND);
         else {
             sceGuEnable(GU_BLEND);
@@ -278,6 +361,7 @@ void gb_state(const GbState* s) {
             case GB_BLEND_SCREEN: sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_COLOR, 0xFFFFFF, 0); break;
             case GB_BLEND_ADD: sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0xFFFFFF, 0xFFFFFF); break;
             case GB_BLEND_MUL: sceGuBlendFunc(GU_ADD, GU_DST_COLOR, GU_FIX, 0, 0); break;
+            case GB_BLEND_FIX: sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0xFFFFFF, s->blend_fix & 0xFFFFFF); break;
             default: sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0); break;
             }
         }
@@ -293,6 +377,15 @@ void gb_state(const GbState* s) {
         sceGuDepthMask(s->depth_write ? GU_FALSE : GU_TRUE);
     }
     if (first || s->depth_bias != cur.depth_bias) sceGuDepthOffset((unsigned)s->depth_bias);
+    /* The alpha of the picture drawn into is the GE's stencil: written only through stencil ops
+     * (images the game reads back with their alpha: the coverage bit, an 8-bit image's value). */
+    if (first || s->alpha_write != cur.alpha_write || s->alpha_val != cur.alpha_val) {
+        if (s->alpha_write) {
+            sceGuEnable(GU_STENCIL_TEST);
+            sceGuStencilFunc(GU_ALWAYS, s->alpha_val, 0xFF);
+            sceGuStencilOp(GU_REPLACE, GU_REPLACE, GU_REPLACE);
+        } else sceGuDisable(GU_STENCIL_TEST);
+    }
     cur = *s;
     cur_valid = 1;
 }

@@ -190,6 +190,30 @@ the recompiled original (`func_X_orig`, never taken in the runs below).
   check on each of its 128 loads and 32 stores); the native one is ~470 with its 16 results in
   registers. It was 17.2% of the match's game logic; the whole set was about a third.
 
+## Lessons from other N64 ports applied (2026-12-10)
+
+From Daedalus (PSP), the SM64/MK64 PSP ports and SSB64PSP: don't emulate TMEM byte by byte, key
+textures by their source, use the GE for images the game draws, hash once per frame.
+
+- **TMEM loads recorded, not copied.** LOADBLOCK/LOADTILE from RAM only record what was loaded
+  (address, layout, bytes); the texture is found by that key plus a content hash memoised per
+  frame. The bytes are copied only when something reads TMEM itself (CPU-drawn images, the screen
+  copies), in order, with records a later load wholly covers dropped. Match windows: ~18.7k loads
+  recorded, ~1.6k copied, every match texture found by source.
+- **More images on the GE.** The 384x224 transition snapshot (0x238040) and the 304-wide attract
+  image (0x229CC0) are drawn by the GE now (images up to 512 wide; 64 images, 64 CPU images): the
+  transitions no longer read back 1.5 MB per window. GE tile loads may start at any x.
+- **RAM over an image.** Cartridge DMAs (`gfx_note_dma`) and CPU writes (RAM checked in bands of
+  16 rows) put only the rewritten rows back from RAM; the rest keep what the GE drew. A read with
+  another width or texel size than the image is RAM data, not the image. This removed the
+  translucent boxes that showed over the court and the stands in replays (the game reuses the
+  snapshot's memory for its data) and the duplicated strip at the right in wide mode (side strips
+  of a full-width GE image are drawn from its edge column; VRAM rows run on past the picture).
+- **Screen rows:** a texture up to 4 rows taller than the rows already in TMEM is still taken
+  from the picture; a write over the start of the rows drops them instead of copying them out
+  (GE waits in transitions: ~90-238 per window down to 1-2).
+- Mac check passes (5 scenes, RAM hashes unchanged). Not checked on the Mac: PSP speed.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

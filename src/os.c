@@ -54,6 +54,7 @@ void osEPiStartDma_recomp(uint8_t* rdram, recomp_context* ctx) {
     } else {
         uint64_t t = plat_time_us();
         rom_to_rdram(dram, rom, size);
+        gfx_note_dma(dram, size);
         g_perf.dma_us += plat_time_us() - t;
         g_perf.dma_count++;
         g_perf.dma_bytes += size;

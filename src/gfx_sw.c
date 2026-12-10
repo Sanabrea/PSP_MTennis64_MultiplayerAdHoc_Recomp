@@ -14,6 +14,9 @@
 #include "gfx_be.h"
 
 static uint32_t fb[GB_W * GB_H];        /* 0xAABBGGRR */
+/* where draws go: the screen (fb, with depth) or an image (gb_target_bind), in its own format */
+static void* cb = fb;
+static int cb_stride = GB_W, cb_w = GB_W, cb_h = GB_H, cb_psm = GB_PSM_8888, cb_screen = 1;
 static uint16_t zb[GB_W * GB_H];
 static GbVertex arena[65535];
 static GbState S;
@@ -24,6 +27,7 @@ static uint32_t frames;
 uint64_t gb_sync_us;
 uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target;
 
+static uint32_t shown[GB_W * GB_H];
 static uint32_t shot_list[64];
 static int shot_n, shot_i;
 static uint32_t shot_every, shot_next;
@@ -47,6 +51,7 @@ void gb_texture_ready(const void* p, int bytes) { (void)p; (void)bytes; }
 GbVertex* gb_arena(int* capacity) { *capacity = (int)(sizeof(arena) / sizeof(arena[0])); return arena; }
 
 void gb_begin(uint32_t clear) {
+    gb_target_bind(NULL);
     for (int i = 0; i < GB_W * GB_H; i++) fb[i] = clear;
     memset(zb, 0, sizeof(zb));
 }
@@ -60,9 +65,44 @@ void gb_fill_depth(int x0, int y0, int x1, int y1, float z) {
         for (int x = x0; x < x1; x++) zb[y * GB_W + x] = (uint16_t)z;
 }
 void gb_viewport(float cx, float cy, float hw, float hh) { vcx = cx; vcy = cy; vhw = hw; vhh = hh; }
+static int scis_req[4] = { 0, 0, GB_W, GB_H };
 void gb_scissor(int x0, int y0, int x1, int y1) {
+    scis_req[0] = x0; scis_req[1] = y0; scis_req[2] = x1; scis_req[3] = y1;
     sx0 = x0 < 0 ? 0 : x0; sy0 = y0 < 0 ? 0 : y0;
-    sx1 = x1 > GB_W ? GB_W : x1; sy1 = y1 > GB_H ? GB_H : y1;
+    sx1 = x1 > cb_w ? cb_w : x1; sy1 = y1 > cb_h ? cb_h : y1;
+    if (sx1 < sx0) sx1 = sx0;
+    if (sy1 < sy0) sy1 = sy0;
+}
+
+/* ---------- images drawn into (the PSP keeps them in VRAM) ---------- */
+
+static uint32_t tb_used;
+int gb_target_new(GbTarget* t, int stride, int h, int psm) {
+    uint32_t bytes = (uint32_t)(stride * h * (psm == GB_PSM_8888 ? 4 : 2));
+    if (tb_used + bytes > 983040u) return -1;       /* the PSP's VRAM left after the three 16-bit pictures and depth */
+    t->px = calloc(1, bytes);
+    if (!t->px) return -1;
+    t->stride = stride; t->h = h; t->psm = psm;
+    tb_used += bytes;
+    return 0;
+}
+void gb_target_free(GbTarget* t) {
+    if (!t->px) return;
+    tb_used -= (uint32_t)(t->stride * t->h * (t->psm == GB_PSM_8888 ? 4 : 2));
+    free(t->px); t->px = NULL;
+}
+uint32_t gb_target_free_bytes(void) { return 983040u - tb_used; }
+void gb_target_bind(const GbTarget* t) {
+    if (t) { cb = t->px; cb_stride = t->stride; cb_w = t->stride; cb_h = t->h; cb_psm = t->psm; cb_screen = 0; }
+    else { cb = fb; cb_stride = GB_W; cb_w = GB_W; cb_h = GB_H; cb_psm = GB_PSM_8888; cb_screen = 1; }
+    gb_scissor(scis_req[0], scis_req[1], scis_req[2], scis_req[3]);
+}
+void gb_target_put(const GbTarget* t, int y0, int y1, const void* rows) {
+    int bpp = t->psm == GB_PSM_8888 ? 4 : 2;
+    memcpy((uint8_t*)t->px + (size_t)(y0 * t->stride * bpp), rows, (size_t)((y1 - y0) * t->stride * bpp));
+}
+const void* gb_target_row(const GbTarget* t, int y) {
+    return (const uint8_t*)t->px + (size_t)(y * t->stride * (t->psm == GB_PSM_8888 ? 4 : 2));
 }
 void gb_projection(const float m[16]) { memcpy(P, m, sizeof(P)); }
 void gb_state(const GbState* s) { S = *s; }
@@ -100,11 +140,16 @@ static void write_png(const char* path) {
     free(z);
 }
 
-static uint32_t shown[GB_W * GB_H];
-const uint32_t* gb_drawn(int* stride) { *stride = GB_W; return fb; }
-const uint32_t* gb_row(const uint32_t* p, int n) { (void)n; return p; }
+const void* gb_drawn(int* stride) { *stride = GB_W; return fb; }
+int gb_picture_psm(void) { return GB_PSM_8888; }
+const void* gb_picture(int drawn, int* stride) {
+    if (!drawn && !frames) return NULL;
+    *stride = GB_W;
+    return drawn ? fb : shown;
+}
+const void* gb_row(const void* p, int n) { (void)n; return p; }
 void gb_wait_gpu(void) {}
-const uint32_t* gb_shown(int* stride) {
+const void* gb_shown(int* stride) {
     if (!frames) return NULL;
     *stride = GB_W;
     return shown;
@@ -129,11 +174,12 @@ void gb_present(void) {
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static inline uint32_t fetch(int x, int y) {
-    if (S.tbw) return ((const uint32_t*)S.tex)[clampi(y, 0, GB_H - 1) * S.tbw + clampi(x, 0, GB_W - 1)];   /* a picture */
+    if (S.pic) return ((const uint32_t*)S.tex)[clampi(y, 0, GB_H - 1) * S.tbw + clampi(x, 0, GB_W - 1)];   /* a picture */
     x = S.wrap_s ? x & (S.tw - 1) : clampi(x, 0, S.tw - 1);
     y = S.wrap_t ? y & (S.th - 1) : clampi(y, 0, S.th - 1);
-    if (S.psm == GB_PSM_8888) return ((const uint32_t*)S.tex)[y * S.tw + x];
-    uint32_t c = ((const uint16_t*)S.tex)[y * S.tw + x];
+    int row = S.tbw ? S.tbw : S.tw;
+    if (S.psm == GB_PSM_8888) return ((const uint32_t*)S.tex)[y * row + x];
+    uint32_t c = ((const uint16_t*)S.tex)[y * row + x];
     if (S.psm == GB_PSM_5551) {
         uint32_t r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
         return (r << 3 | r >> 2) | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) << 16 | ((c >> 15) ? 0xFF000000u : 0);
@@ -157,12 +203,19 @@ static uint32_t sample(float u, float v) {
 }
 
 /* One pixel: vertex colour c (0..255 per channel, floats), texel coordinates, depth. */
+static inline uint32_t cb_read(int i) {
+    if (cb_psm == GB_PSM_8888) return ((const uint32_t*)cb)[i];
+    uint32_t c = ((const uint16_t*)cb)[i];
+    if (cb_psm == GB_PSM_4444) return (c & 15) * 17 | ((c >> 4) & 15) * 17 << 8 | ((c >> 8) & 15) * 17 << 16 | (c >> 12) * 17 << 24;
+    uint32_t r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+    return (r << 3 | r >> 2) | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) << 16 | ((c >> 15) ? 0xFF000000u : 0);
+}
 static void shade(int x, int y, float r, float g, float b, float a, float u, float v, float z) {
-    int idx = y * GB_W + x;
+    int idx = y * GB_W + x, ci = y * cb_stride + x;
     int zi = (int)z + S.depth_bias;
     if (zi < 0) zi = 0;
     if (zi > 65535) zi = 65535;
-    if (S.depth_test && zi < zb[idx]) return;
+    if (cb_screen && S.depth_test && zi < zb[idx]) return;
     if (S.tex) {
         uint32_t t = sample(u, v);
         float tr = (float)(t & 255), tg = (float)((t >> 8) & 255), tb = (float)((t >> 16) & 255), ta = (float)(t >> 24);
@@ -185,12 +238,17 @@ static void shade(int x, int y, float r, float g, float b, float a, float u, flo
     if (S.alpha_test && ai <= S.alpha_ref) return;
     int ri = clampi((int)(r + 0.5f), 0, 255), gi = clampi((int)(g + 0.5f), 0, 255), bi = clampi((int)(b + 0.5f), 0, 255);
     if (S.blend) {
-        uint32_t d = fb[idx];
+        uint32_t d = cb_read(ci);
         int dr = (int)(d & 255), dg = (int)((d >> 8) & 255), db = (int)((d >> 16) & 255);
         switch (S.blend) {
         case GB_BLEND_SCREEN: ri += dr * (255 - ri) / 255; gi += dg * (255 - gi) / 255; bi += db * (255 - bi) / 255; break;
         case GB_BLEND_ADD: ri = clampi(ri + dr, 0, 255); gi = clampi(gi + dg, 0, 255); bi = clampi(bi + db, 0, 255); break;
         case GB_BLEND_MUL: ri = ri * dr / 255; gi = gi * dg / 255; bi = bi * db / 255; break;
+        case GB_BLEND_FIX:
+            ri = clampi(ri + dr * (int)(S.blend_fix & 255) / 255, 0, 255);
+            gi = clampi(gi + dg * (int)(S.blend_fix >> 8 & 255) / 255, 0, 255);
+            bi = clampi(bi + db * (int)(S.blend_fix >> 16 & 255) / 255, 0, 255);
+            break;
         default:
             ri = (ri * ai + dr * (255 - ai)) / 255;
             gi = (gi * ai + dg * (255 - ai)) / 255;
@@ -198,8 +256,22 @@ static void shade(int x, int y, float r, float g, float b, float a, float u, flo
             break;
         }
     }
-    fb[idx] = (uint32_t)ri | (uint32_t)gi << 8 | (uint32_t)bi << 16 | 0xFF000000u;
-    if (S.depth_write) zb[idx] = (uint16_t)zi;
+    if (cb_screen) {
+        fb[idx] = (uint32_t)ri | (uint32_t)gi << 8 | (uint32_t)bi << 16 | 0xFF000000u;
+        if (S.depth_write) zb[idx] = (uint16_t)zi;
+        return;
+    }
+    /* an image: the alpha only through the stencil (alpha_write), as on the GE */
+    if (cb_psm == GB_PSM_8888) {
+        uint32_t al = S.alpha_write ? (uint32_t)S.alpha_val : ((const uint32_t*)cb)[ci] >> 24;
+        ((uint32_t*)cb)[ci] = (uint32_t)ri | (uint32_t)gi << 8 | (uint32_t)bi << 16 | al << 24;
+    } else if (cb_psm == GB_PSM_4444) {
+        uint32_t al = S.alpha_write ? (uint32_t)S.alpha_val >> 4 : ((const uint16_t*)cb)[ci] >> 12;
+        ((uint16_t*)cb)[ci] = (uint16_t)((uint32_t)ri >> 4 | ((uint32_t)gi >> 4) << 4 | ((uint32_t)bi >> 4) << 8 | al << 12);
+    } else {
+        uint32_t ab = S.alpha_write ? (S.alpha_val ? 1u : 0u) : ((const uint16_t*)cb)[ci] >> 15;
+        ((uint16_t*)cb)[ci] = (uint16_t)((uint32_t)ri >> 3 | ((uint32_t)gi >> 3) << 5 | ((uint32_t)bi >> 3) << 10 | ab << 15);
+    }
 }
 
 /* ---------- triangles ---------- */

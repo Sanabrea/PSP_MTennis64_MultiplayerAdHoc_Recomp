@@ -6,6 +6,7 @@
 
 void gfx_run_task(uint32_t task);     /* an M_GFXTASK given to osSpTaskStartGo */
 void gfx_report(void);                /* PERF window line: what the renderer did and cost */
+void gfx_note_dma(uint32_t addr, uint32_t bytes);   /* the game thread DMA'd from the cartridge into RAM */
 int  gfx_active(void);                /* the screen belongs to the renderer (no debug text) */
 
 /* What the renderer is doing (one store per change), sampled every millisecond by the profiling

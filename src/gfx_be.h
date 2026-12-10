@@ -18,24 +18,32 @@ typedef struct { float u, v; uint32_t color; float x, y, z; } GbVertex;   /* col
 
 enum { GB_TFX_MODULATE, GB_TFX_DECAL, GB_TFX_BLEND, GB_TFX_REPLACE, GB_TFX_ADD };   /* = GU_TFX_* */
 /* SCREEN: src + dst * (1 - src); ADD: src + dst; MUL: src * dst */
-enum { GB_BLEND_NONE, GB_BLEND_ALPHA, GB_BLEND_SCREEN, GB_BLEND_ADD, GB_BLEND_MUL };
+enum { GB_BLEND_NONE, GB_BLEND_ALPHA, GB_BLEND_SCREEN, GB_BLEND_ADD, GB_BLEND_MUL, GB_BLEND_FIX };   /* FIX: source + destination * blend_fix */
 /* texture pixel formats (= GU_PSM_*): 16-bit ones are R in the low bits, A in the top ones */
-enum { GB_PSM_5551 = 1, GB_PSM_4444 = 2, GB_PSM_8888 = 3 };
+enum { GB_PSM_5650 = 0, GB_PSM_5551 = 1, GB_PSM_4444 = 2, GB_PSM_8888 = 3 };
 
 typedef struct {
     const void* tex;              /* tw x th texels in format psm, powers of two up to 512; NULL: no texture */
     int tw, th, psm;              /* GB_PSM_*; 8888 is 0xAABBGGRR */
     int wrap_s, wrap_t;           /* 1 repeat, 0 clamp */
     int linear;
-    int tbw;                      /* texels per row when not tw: a picture (gb_shown), GB_W x GB_H of it valid */
+    int tbw;                      /* texels per row when not tw (a picture, or an image the GPU draws) */
+    int pic;                      /* the texture is a picture of the screen (gb_shown/gb_drawn): GB_W x GB_H valid */
     float su, sv, ou, ov;         /* triangles: texture coordinate = vertex uv * scale + offset (0..1 = the texture) */
     int tfx, tex_alpha;           /* GB_TFX_*, use the texel alpha */
     uint32_t env;                 /* texture environment colour (GB_TFX_BLEND) */
     int alpha_test, alpha_ref;    /* draw only alpha > ref */
     int blend;                    /* GB_BLEND_*: source alpha over destination, or the destination mixed in */
+    uint32_t blend_fix;           /* GB_BLEND_FIX: the destination's factor per channel (0xBBGGRR) */
     int depth_test, depth_write;  /* test: nearer or equal passes */
     int depth_bias;               /* decals: added to the depth before the test */
+    int alpha_write, alpha_val;   /* draws into an image (gb_target_bind): the alpha written where drawn */
 } GbState;
+
+/* Images the GPU draws into and then textures from (the N64 game draws shadows and effects into
+ * small images): the PSP renders them in VRAM. stride and h are powers of two, stride >= 64;
+ * psm GB_PSM_5551 or GB_PSM_8888. px is also the texture pointer (GbState.tex with tbw = stride). */
+typedef struct { void* px; int stride, h, psm; } GbTarget;
 
 int  gb_init(void);                         /* 0 when the screen is ready */
 void gb_begin(uint32_t clear_color);        /* start a frame: colour cleared, depth 0 */
@@ -53,9 +61,19 @@ void gb_clear_depth(void);
 void gb_fill_depth(int x0, int y0, int x1, int y1, float z);   /* depth z (0 far .. 65535 near) in PSP pixels, colour kept */
 void gb_texture_ready(const void* p, int bytes);  /* the CPU wrote a texture: make it visible to the GPU */
 uint32_t gb_frame(void);                    /* frames presented so far */
-const uint32_t* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */
-const uint32_t* gb_drawn(int* stride);
-const uint32_t* gb_row(const uint32_t* p, int n);   /* n pixels from p (of gb_shown/gb_drawn), read at CPU speed */
+const void* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */
+const void* gb_drawn(int* stride);
+const void* gb_row(const void* p, int n);   /* n pixels from p (of gb_shown/gb_drawn), read at CPU speed */
+int  gb_target_new(GbTarget* t, int stride, int h, int psm);   /* 0: done; the pixels are undefined */
+void gb_target_free(GbTarget* t);
+void gb_target_bind(const GbTarget* t);    /* draws go into t from here (NULL: the frame's picture); send the
+                                            * scissor, viewport and state again after it (t's pixels) */
+void gb_target_put(const GbTarget* t, int y0, int y1, const void* rows);   /* CPU pixels into rows [y0, y1), t's format */
+const void* gb_target_row(const GbTarget* t, int y);    /* row y as the CPU reads it (after gb_wait_gpu) */
+uint32_t gb_target_free_bytes(void);
+int gb_picture_psm(void);                 /* the pictures' format: GB_PSM_5650 (PSP) or GB_PSM_8888 */
+const void* gb_picture(int drawn, int* stride);   /* the picture being drawn (1) or the last shown, for the GPU to
+                                                       * texture from later in this frame: no wait */
 void gb_wait_gpu(void);                     /* the GPU has drawn everything sent so far (textures it used may be reused) */      /* the frame being drawn, with everything sent so far drawn (RGBA8888); NULL outside a frame */
 
 /* Backend statistics for the log: time waiting for the GPU at the end of frames, display list

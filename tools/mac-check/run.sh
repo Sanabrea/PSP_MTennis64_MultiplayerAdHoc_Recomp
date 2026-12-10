@@ -21,6 +21,7 @@ bin="$port/build/host/mt_host"
 MAX_RB=12000000      # pixels copied from the screen per window
 MAX_EVICT=4000       # textures evicted per window
 MAX_SKIP=2000        # rectangles not emulated per window
+MAX_SLOW=200000      # TMEM words loaded the slow way (word by word, over images the CPU holds) per window
 mkdir -p "$out"
 
 bowser="$(cat "$here/press-bowser.txt")"
@@ -36,10 +37,12 @@ run exhibition 330 150 "$(cat "$here/press-exhibition.txt")" &
 run bowser 203 20 "$bowser" &
 run piranha 170 600 "$(cat "$here/press-piranha.txt")" &
 run ringshot 226 500 "$(cat "$here/press-ringshot.txt")" &
+# exhibition, pause, End Game, the menus and a new match (the menus' pictures land on the pause's snapshot)
+run quit 340 300 "$(cat "$here/press-quit.txt")" &
 wait
 
 fail=0
-for s in attract exhibition bowser piranha ringshot; do
+for s in attract exhibition bowser piranha ringshot quit; do
     log="$out/$s/log.txt"
     bad=()
     [ "$(cat "$out/$s/exit.txt")" = 0 ] || bad+=("exit code $(cat "$out/$s/exit.txt")")
@@ -58,6 +61,8 @@ for s in attract exhibition bowser piranha ringshot; do
     [ "$rb" -le $MAX_RB ] || bad+=("screen copies peak $rb px/window")
     [ "$ev" -le $MAX_EVICT ] || bad+=("texture evictions peak $ev/window")
     [ "$sk" -le $MAX_SKIP ] || bad+=("draws not emulated peak $sk/window")
+    sl=$(grep -o "[0-9]* TMEM words read back" "$log" | awk '{if ($1>m) m=$1} END {print m+0}')
+    [ "$sl" -le $MAX_SLOW ] || bad+=("slow loads peak $sl words/window")
     printf '%-11s copies %9s px  evictions %5s  rects not emulated %5s  shadow tris %6s  hashes %3s  ' "$s" "$rb" "$ev" "$sk" "$tr" "$(echo "$got" | grep -c .)"
     if [ ${#bad[@]} = 0 ]; then echo "ok"; else echo "FAIL: ${bad[*]}"; fail=1; fi
     grep -h "!W\|!E\|no memory\|wrote its RAM there\|left to the game's RAM" "$log" | grep -v "draws 3D into it" | sed -E 's/^ +[0-9.]+ //' | cut -c1-150 | sort | uniq -c | head -5 | sed 's/^/      /'

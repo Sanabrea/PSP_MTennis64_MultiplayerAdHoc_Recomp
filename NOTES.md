@@ -234,6 +234,35 @@ and 40-60 in matches; the user also saw noisy pictures after a while.
 - Mac: renderer samples -23% on the scripted match; the Mac VRAM now starts with noise and uses the
   PSP's allocator (no difference in any scene: not the noise). Mac check passes, screenshots equal.
 
+## PSP test of 6894626's builds: noise and slowness after a mode change (2026-12-10)
+
+The Bowser build was right until the user quit the match and chose another mode: then every
+picture (backgrounds too) was noise and the game slow again. The exhibition build was slow from
+its first menu. Reproduced on the Mac (new `quit` scene: exhibition, pause, Save → End Game →
+Menu, the menus again, a new match). Causes and fixes:
+- **Image copies left over game data.** A load the GE can't texture from VRAM (rows of the 304-wide
+  menu background read 64 texels from x 248, a CI texture loaded as a block) copied the *whole*
+  image back to the CPU (152 KB for 0x229CC0, 344 KB for the pause snapshot 0x238040), VRAM rows
+  the CPU had written over included. The copy stayed: the menu's pictures, unpacked over the
+  snapshot's memory, came out as the snapshot (noise), and every later load there went word by
+  word (3.4 million words a window on the Mac, 0.4-2.7 million on the PSP) and hashed the whole
+  copy every frame. Now a spill copies only the rows the load reads, only rows drawn and not
+  written by the CPU since; it is hashed when made; an image the CPU wrote all over is freed
+  (`images written all over` in the PERF line) and loads only of rows the CPU took back go the
+  normal way. Where CPU copies overlap, the one drawn last wins.
+- **RAM baselines** of GE images are taken when drawn (16 words a band; full hash at the first
+  read), not at the first read: CPU writes between the draw and the read were taken for drawing.
+- **TMEM past its end:** the pause's blur loads rows 0..y+4 of the screen per 5-row strip (longer
+  than TMEM); the RDP reads the strip's rows where they wrapped to TMEM's start. The tile is now
+  moved down to the rows sampled and decoded with the wrap (the pause background was noise with
+  the players and score displaced), and rows of such loads that are loaded over are not read.
+- Side effects checked against the CPU path (`MT_GE_IMAGES=0`, same pixels): the title screen
+  lost vertical bands of shifted columns, Piranha's Court Select its noisy castle, Ring Shot's
+  court is clay again (it was green). The CPU path lacks the wall decorations of the matches
+  (3D drawn into images): the GE path is the complete one there.
+- Mac check: six scenes, new limit `MAX_SLOW` on word-by-word loads per window. Host scripts take
+  the stick too (`vi:buttons/x/y`). `MT_GI_DUMP` also dumps the CPU's images (`off-*.ppm`).
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

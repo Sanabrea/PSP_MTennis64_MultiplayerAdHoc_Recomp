@@ -200,7 +200,7 @@ static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale;
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows;
     uint64_t us;
 } st;
 
@@ -639,6 +639,10 @@ static uint32_t texel(const Tile* t, uint32_t x, uint32_t y) {
     }
 }
 
+/* Set while a rectangle samples rows its tile reaches only through TMEM's end (rect): those rows
+ * wrap to TMEM's start, as the RDP reads them. */
+static int tex_wrap;
+
 static int npow2(int v) { int p = 8; while (p < v && p < 512) p <<= 1; return p; }
 
 typedef struct { const void* px; int w, h, psm, wrap_s, wrap_t; float su, sv, ou, ov; int dec_w, dec_h, tbw, scr; float sx, sy; } TexUse;
@@ -796,6 +800,7 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
     if (t->line) {
         int line_tx = t->siz == 3 ? (int)t->line * 4 : (int)((t->line * 16) >> t->siz);
         int rows = (int)((4096 - (t->tmem * 8 & 0xFFF)) / (t->line * 8 * (t->siz == 3 ? 2 : 1)));
+        if (tex_wrap) rows = (int)(4096 / (t->line * 8)) + 2;     /* the rows sampled fit TMEM; the one before may be loaded over */
         if (rows < 1) rows = 1;
         if (clamp_s && tw > line_tx) tw = line_tx;
         if (clamp_t && th > rows) th = rows;
@@ -1262,6 +1267,7 @@ typedef struct {
     uint8_t idle;                      /* drawn for IDLE_TASKS tasks and never read: not drawn until read */
     uint16_t unread;                   /* tasks it was drawn in since it was last read */
     uint32_t drawn_task;
+    uint32_t mseq;                     /* order of its last draw among these images (the newest wins where they overlap) */
 } Off;
 #define IDLE_TASKS 30
 #define OFF_N 64
@@ -1479,8 +1485,10 @@ static int off_rows(Off* o, int need) {
     return 1;
 }
 
+static uint32_t off_mseq;
 static void off_mark(Off* o, int y0, int y1) {
     uint32_t line = o->width * o->bpp;
+    o->mseq = ++off_mseq;
     for (int y = y0; y < y1; y++) o->drawn[y] = 1;
     uint32_t lo = o->addr + (uint32_t)y0 * line, hi = o->addr + (uint32_t)y1 * line;
     if (o->lo >= o->hi) { o->lo = lo; o->hi = hi; }
@@ -1500,10 +1508,17 @@ static uint32_t ram_sig(uint32_t lo, uint32_t hi) {
 /* The shadow holding the game address a (a drawn row of a valid image), or NULL. Once per task each
  * image is checked against the game's RAM under it. */
 static Off* off_at(uint32_t a) {
-    for (int i = 0; i < n_off; i++) {
-        Off* o = &offs[i];
-        if (a < o->lo || a >= o->hi || o->skip) continue;
-        if (!o->drawn[(a - o->addr) / (o->width * o->bpp)]) continue;
+    for (;;) {
+        /* Images over the same memory (the menu's 304-wide background and the pause's snapshot
+         * after it): the one drawn last is what the RAM would hold. */
+        Off* o = NULL;
+        for (int i = 0; i < n_off; i++) {
+            Off* q = &offs[i];
+            if (a < q->lo || a >= q->hi || q->skip) continue;
+            if (!q->drawn[(a - q->addr) / (q->width * q->bpp)]) continue;
+            if (!o || q->mseq > o->mseq) o = q;
+        }
+        if (!o) return NULL;
         if (o->checked != off_task) {
             o->checked = off_task;
             uint32_t h = ram_sig(o->lo, o->hi);
@@ -1523,7 +1538,6 @@ static Off* off_at(uint32_t a) {
         o->last = off_task;
         return o;
     }
-    return NULL;
 }
 /* A load touches the drawn rows of an image (checked once per load: the rest go the fast way). */
 static int off_overlaps(uint32_t a, uint32_t n) {
@@ -1832,10 +1846,11 @@ struct Gi {
     int w, live, nomem;
     uint32_t sigb[16], bchk[16];       /* the game's RAM under it, by bands of 16 rows, when last checked; the task each band was */
     uint32_t sigs[16], bfull[16];      /* 16 words of each band, and the task it was last hashed in full */
+    uint32_t bfok, bram, based;        /* bands hashed in full since the draw; bands the CPU wrote since (RAM's again); task of the baselines */
     uint32_t last, checked, drawn_task, seq;   /* task of the last draw or read; RAM checked; last draw */
     uint32_t unread;
     int rows_hint;                     /* rows it had when it went idle */
-    int dhi, sig_rows;                 /* rows 0 .. dhi - 1 drawn (what loads find here); rows the RAM check covers */
+    int dhi, sig_rows;                 /* rows 0 .. dhi - 1 drawn (what loads find here); rows the RAM checks cover (t.h when drawn) */
     uint8_t idle, used, logged;
     uint32_t fill_seq, fill_lo, fill_hi; uint8_t fill_byte;   /* the last whole-row fill whose bytes repeat */
     Off* spill;                        /* CPU copy (read back) */
@@ -1898,10 +1913,58 @@ static uint32_t gi_band_sample(const Gi* g, int b) {
     return h;
 }
 
+static void off_clear(Off* o) {
+    if (o->px && o->drawn) memset(o->drawn, 0, o->rows);
+    o->lo = o->hi = 0; o->sig_ok = 0;
+}
 static void gi_release(Gi* g) {
     if (g->live) gb_target_free(&g->t);
     g->live = 0;
-    if (g->spill) { g->spill->lo = g->spill->hi = 0; g->spill_seq = 0; }
+    if (g->spill) { off_clear(g->spill); g->spill_seq = 0; }
+}
+
+/* The game's RAM under the image as it is drawn: what later reads compare with (rows the CPU writes
+ * after the draw are its own again, as on the console where the last writer wins). 16 words a band
+ * now; the full hash at the first read in a later frame. Before, the baseline was taken at that
+ * first read: what the CPU wrote between the draw and the read (the menu's pictures unpacked over
+ * the pause's snapshot) was taken for the drawing, and those pictures came out as the snapshot. */
+static void gi_rebase(Gi* g) {
+    g->based = off_task;
+    g->sig_rows = g->t.h;
+    g->bfok = g->bram = 0;
+    for (int b = 0; b < 16 && b * 16 < g->sig_rows; b++) { g->sigs[b] = gi_band_sample(g, b); g->bchk[b] = off_task; }
+}
+
+/* Bands [b0, b1) against the game's RAM (each once a frame): the ones the CPU wrote since the draw are
+ * loaded from the RAM into VRAM and are the RAM's from then on (bram); the rest keep what was drawn. */
+static void gi_band_check(Gi* g, int b0, int b1) {
+    uint32_t rb = (uint32_t)gi_rowbytes(g);
+    int y0 = -1, y1 = 0;
+    for (int b = b0 < 0 ? 0 : b0; b < b1 && b < 16 && b * 16 < g->sig_rows; b++) {
+        if (g->bchk[b] == off_task) continue;
+        g->bchk[b] = off_task;
+        uint32_t bit = 1u << b, ss = gi_band_sample(g, b), sg;
+        if (ss == g->sigs[b]) {
+            if (!(g->bfok & bit)) { g->sigb[b] = gi_band_sig(g, b); g->bfok |= bit; g->bfull[b] = off_task; continue; }
+            if (off_task - g->bfull[b] < SC_FULL && !cpu_page_hit(g->addr + (uint32_t)b * 16 * rb, g->addr + (uint32_t)(b + 1) * 16 * rb)) continue;
+            sg = gi_band_sig(g, b);
+            g->bfull[b] = off_task;
+            if (sg == g->sigb[b]) continue;
+        } else sg = gi_band_sig(g, b);
+        g->sigs[b] = ss; g->sigb[b] = sg; g->bfok |= bit; g->bfull[b] = off_task;
+        g->bram |= bit;
+        int r0 = b * 16, r1 = r0 + 16 > g->sig_rows ? g->sig_rows : r0 + 16;
+        if (r1 > g->t.h) r1 = g->t.h;
+        if (y0 < 0) { flush_batch(); gb_wait_gpu(); y0 = r0; }
+        if (r0 < r1) gi_upload(g, r0, r1);
+        if (g->spill && g->spill->px)                /* its CPU copy: those rows from the RAM too */
+            for (int y = r0; y < r1 && y < (int)g->spill->rows; y++) g->spill->drawn[y] = 0;
+        y1 = r1;
+        st.gi_ram_rows += (uint32_t)(r1 - r0);
+    }
+    if (y0 >= 0)
+        LOG_N(30, LV_INFO, LOG_GFX, "image 0x%06X: rows %d-%d (some) written by the game %u frames after the last draw: those rows from its RAM",
+              (unsigned)g->addr, y0, y1, (unsigned)(off_task - g->drawn_task));
 }
 
 /* VRAM for rows 0 .. rows - 1 (powers of two); a bigger image gets the old rows copied over. */
@@ -2069,10 +2132,11 @@ static int gi_begin(Gi* g, int rows) {
             g->rows_hint = g->t.h;
             gi_release(g);
         }
-        if (g->spill) { g->spill->lo = g->spill->hi = 0; if (g->spill->drawn) memset(g->spill->drawn, 0, g->spill->rows); }
+        if (g->spill) off_clear(g->spill);
     }
     if (g->idle) { st.off_idle_rects++; return 0; }
     if (!gi_ensure(g, rows)) return 0;
+    if (g->based != off_task || g->sig_rows != g->t.h) gi_rebase(g);
     if (rows > g->t.h) rows = g->t.h;
     if (rows > g->dhi) g->dhi = rows;
     bind_to(g);
@@ -2101,6 +2165,7 @@ static struct {
     Gi* g;
     uint32_t lo, hi;                   /* TMEM bytes */
     int x0, y0;                        /* image pixel of the first texel */
+    uint32_t a, n;                     /* the game bytes loaded */
     uint32_t line;                     /* TMEM words per texel row */
     uint32_t w0, w1, ti;               /* the load, to do it again on the CPU */
     uint32_t seq;
@@ -2141,7 +2206,12 @@ static void gi_dma_check(void) {
             LOG_N(20, LV_INFO, LOG_GFX, "image 0x%06X: the game DMA'd data over rows %d-%d: those rows from its RAM", (unsigned)g->addr, r0, r1);
             flush_batch(); gb_wait_gpu();
             if (r0 < r1) gi_upload(g, r0, r1);
-            for (int b = r0 / 16; b < 16 && b * 16 < r1; b++) { g->sigb[b] = gi_band_sig(g, b); g->sigs[b] = gi_band_sample(g, b); g->bfull[b] = off_task; }
+            for (int b = r0 / 16; b < 16 && b * 16 < r1; b++) {
+                g->sigb[b] = gi_band_sig(g, b); g->sigs[b] = gi_band_sample(g, b); g->bfull[b] = off_task;
+                g->bfok |= 1u << b; g->bram |= 1u << b;
+                if (g->spill && g->spill->px)
+                    for (int y = b * 16; y < (b + 1) * 16 && y < (int)g->spill->rows; y++) g->spill->drawn[y] = 0;
+            }
             st.gi_dma_drops++;
         }
     }
@@ -2166,39 +2236,33 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
          * no 3D): its RAM */
         if (g->addr == zimg && timg.width != g->width) continue;
         if (g->drawn_task != off_task) {
-            if (g->sig_rows != g->dhi) {
-                g->checked = off_task;
-                g->sig_rows = g->dhi;
-                for (int b = 0; b < 16 && b * 16 < g->sig_rows; b++) {
-                    g->sigb[b] = gi_band_sig(g, b); g->sigs[b] = gi_band_sample(g, b); g->bchk[b] = g->bfull[b] = off_task;
+            /* Rows the game's CPU wrote since (it reuses the snapshot's memory for its data, or
+             * writes part of it): those rows are its RAM again; the rows it left keep what was
+             * drawn. Only the bands this load reads, each once a frame. */
+            uint32_t end = g->addr + (uint32_t)g->dhi * rb;
+            int b0 = (int)((lo > g->addr ? lo - g->addr : 0) / rb) / 16, b1 = (int)(((hi < end ? hi : end) - g->addr + rb - 1) / rb + 15) / 16;
+            /* Only rows the CPU has written since the draw: the game's data, read from its RAM the
+             * usual way (no checks against the image, no VRAM). */
+            uint32_t want = (b1 >= 32 ? ~0u : (1u << b1) - 1) & ~((1u << b0) - 1);
+            if (b0 < b1 && (g->bram & want) == want) { st.gi_ram_reads++; continue; }
+            gi_band_check(g, b0, b1);
+            /* Every band drawn written over by the CPU (the pause's snapshot after the match, under
+             * the menu's pictures): the image goes, its memory is read the fast way again. Not while
+             * a TMEM load still textures from its VRAM. */
+            int nb = (g->dhi + 15) / 16;
+            uint32_t all = nb >= 32 ? ~0u : (1u << nb) - 1;
+            if (nb && (g->bram & all) == all && g->addr != zimg) {
+                int busy = 0;
+                for (int k = 0; k < GT_N && !busy; k++) busy = gt[k].on && gt[k].g == g;
+                if (!busy) {
+                    LOGI(LOG_GFX, "image 0x%06X: the game wrote over all of it %u frames after the last draw: its RAM again, the VRAM freed",
+                         (unsigned)g->addr, (unsigned)(off_task - g->drawn_task));
+                    if (bound_gi == g) bind_to(NULL);
+                    g->rows_hint = g->t.h;
+                    gi_release(g);
+                    st.gi_ram_again++;
+                    continue;
                 }
-            } else {
-                /* Rows the game's CPU wrote since (it reuses the snapshot's memory for its data, or
-                 * writes part of it): those rows are its RAM again, as on the console where the last
-                 * writer wins; the rows it left keep what was drawn. Only the bands this load reads,
-                 * each once a frame. */
-                int y0 = -1, y1 = 0;
-                uint32_t end = g->addr + (uint32_t)g->dhi * rb;
-                int b0 = (int)((lo > g->addr ? lo - g->addr : 0) / rb) / 16, b1 = (int)(((hi < end ? hi : end) - g->addr + rb - 1) / rb + 15) / 16;
-                for (int b = b0; b < b1 && b < 16 && b * 16 < g->sig_rows; b++) {
-                    if (g->bchk[b] == off_task) continue;
-                    g->bchk[b] = off_task;
-                    uint32_t ss = gi_band_sample(g, b);
-                    if (ss == g->sigs[b] && off_task - g->bfull[b] < SC_FULL && !cpu_page_hit(g->addr + (uint32_t)b * 16 * rb, g->addr + (uint32_t)(b + 1) * 16 * rb)) continue;
-                    uint32_t sg = gi_band_sig(g, b);
-                    g->sigs[b] = ss; g->bfull[b] = off_task;
-                    if (sg == g->sigb[b]) continue;
-                    g->sigb[b] = sg;
-                    int r0 = b * 16, r1 = r0 + 16 > g->sig_rows ? g->sig_rows : r0 + 16;
-                    if (y0 < 0) { flush_batch(); gb_wait_gpu(); y0 = r0; }
-                    if (r1 > g->t.h) r1 = g->t.h;
-                    if (r0 < r1) gi_upload(g, r0, r1);
-                    y1 = r1;
-                    st.gi_ram_rows += (uint32_t)(r1 - r0);
-                }
-                if (y0 >= 0)
-                    LOG_N(30, LV_INFO, LOG_GFX, "image 0x%06X: rows %d-%d (some) written by the game %u frames after the last draw: those rows from its RAM",
-                          (unsigned)g->addr, y0, y1, (unsigned)(off_task - g->drawn_task));
             }
         }
         if (!best || g->seq > best->seq) best = g;      /* views of the same memory: the one drawn last */
@@ -2216,25 +2280,42 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
     return best;
 }
 
-/* The image's VRAM into its CPU copy (an Off image), for loads the CPU has to do. */
-static void gi_spill(Gi* g) {
-    if (g->spill && g->spill_seq == g->seq && g->spill->lo < g->spill->hi) return;
-    Off* o = g->spill ? g->spill : off_get(g->addr, g->width, g->bpp == 1 ? 1 : 2);
-    if (!o) return;
-    g->spill = o;
+/* The rows of the image a load reads [a, a + n), from VRAM into its CPU copy (an Off image), for a
+ * load the CPU has to do. Only the rows drawn (past them the RAM is the image) whose bands the CPU
+ * has not written since the draw (checked first: those are the RAM's). Before, every row of the
+ * image was copied, the CPU's writes since the draw with them, and the copy stayed over memory the
+ * game then used for other pictures: the menu after a match came out as the pause's snapshot, and
+ * every later load there went the slow way. */
+static void gi_spill(Gi* g, uint32_t a, uint32_t n) {
+    if (!g->live) return;
+    uint32_t rb = (uint32_t)gi_rowbytes(g);
+    a &= PMASK;
+    int y0 = a > g->addr ? (int)((a - g->addr) / rb) : 0, y1 = (int)((a + n - g->addr + rb - 1) / rb);
+    if (y1 > g->dhi) y1 = g->dhi;
+    if (y1 > g->t.h) y1 = g->t.h;
+    if (y0 >= y1) return;
+    gi_band_check(g, y0 / 16, (y1 + 15) / 16);
+    int need = 0;
+    Off* o = g->spill;
+    if (o && g->spill_seq != g->seq) { off_clear(o); g->spill_seq = g->seq; }   /* drawn again since: that copy is old */
+    for (int y = y0; y < y1 && !need; y++) need = !((g->bram >> (y / 16)) & 1) && !(o && o->px && y < (int)o->rows && o->drawn[y]);
+    if (!need) return;
+    if (!o && !(o = off_get(g->addr, g->width, g->bpp == 1 ? 1 : 2))) return;
+    if (g->spill != o) { g->spill = o; off_clear(o); }
+    g->spill_seq = g->seq;
     o->skip = 0;
-    flush_batch();
-    gb_wait_gpu();
-    int rows = g->t.h;
     int sy0 = scis_y0, sy1 = scis_y1, sx1 = scis_x1;
-    scis_x1 = (int)g->width + 1; scis_y1 = rows;        /* off_rows sizes the copy from the scissor */
-    int ok = off_rows(o, rows);
+    scis_x1 = (int)g->width + 1; scis_y1 = y1;          /* off_rows sizes the copy from the scissor */
+    int ok = off_rows(o, y1);
     scis_y0 = sy0; scis_y1 = sy1; scis_x1 = sx1;
     if (!ok) return;
-    if (rows > (int)o->rows) rows = (int)o->rows;
-    for (int y = 0; y < rows; y++) {
+    flush_batch();
+    gb_wait_gpu();
+    int r0 = -1, r1 = 0, rows = 0;
+    for (int y = y0; y < y1 && y < (int)o->rows; y++) {
+        if (((g->bram >> (y / 16)) & 1) || o->drawn[y]) continue;
         const uint8_t* src = gb_target_row(&g->t, y);
-        uint8_t* row = o->px + (uint32_t)y * (uint32_t)gi_rowbytes(g);
+        uint8_t* row = o->px + (uint32_t)y * rb;
         for (int x = 0; x < g->w; x++) {
             if (g->bpp == 2) {
                 uint32_t c = ((const uint16_t*)src)[x];
@@ -2243,11 +2324,21 @@ static void gi_spill(Gi* g) {
                 row[(uint32_t)x ^ 3] = (uint8_t)((((const uint16_t*)src)[x] & 15) * 17);
             }
         }
+        o->drawn[y] = 1;
+        if (r0 < 0) r0 = y;
+        r1 = y + 1;
+        rows++;
     }
-    off_mark(o, 0, rows);
-    o->sig_ok = 0;
-    g->spill_seq = g->seq;
+    if (r0 < 0) return;
+    uint32_t lo = o->addr + (uint32_t)r0 * rb, hi = o->addr + (uint32_t)r1 * rb;
+    if (o->lo >= o->hi) { o->lo = lo; o->hi = hi; }
+    else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; }
+    if (o->lo < off_lo) off_lo = o->lo;
+    if (o->hi > off_hi) off_hi = o->hi;
+    o->mseq = ++off_mseq;
+    o->sig = ram_sig(o->lo, o->hi); o->sig_ok = 1; o->checked = off_task;   /* the RAM as of now: later writes drop the copy */
     st.gi_spills++;
+    st.gi_spill_rows += (uint32_t)rows;
 }
 
 static void load_block(uint32_t w0, uint32_t w1);
@@ -2258,7 +2349,7 @@ static void gt_fill(int k) {
     gt[k].on = 0;
     LOG_N(10, LV_INFO, LOG_GFX, "image 0x%06X drawn by the GE: read back for the CPU (drawing into 0x%06X %u wide, on screen %d, %s)", (unsigned)gt[k].g->addr,
           (unsigned)cimg.addr, (unsigned)cimg.width, on_screen, off_img ? "an image the CPU draws" : "no CPU image");
-    gi_spill(gt[k].g);
+    gi_spill(gt[k].g, gt[k].a, gt[k].n);
     Tile keep = tiles[gt[k].ti];
     __typeof__(timg) keep_img = timg;
     tiles[gt[k].ti] = gt[k].tile; timg = gt[k].img;
@@ -2305,7 +2396,7 @@ static int gt_load(int block, uint32_t w0, uint32_t w1, uint32_t src, uint32_t b
     if (!fits) {
         LOG_N(20, LV_INFO, LOG_GFX, "image 0x%06X drawn by the GE: read back by the CPU (load %s of 0x%06X, %u bytes, as %u wide size %u, at x %u y %u, %u texels a row)",
               (unsigned)g->addr, block ? "block" : "tile", (unsigned)a, (unsigned)bytes, (unsigned)timg.width, (unsigned)timg.siz, (unsigned)x0, (unsigned)y0, (unsigned)cols);
-        gi_spill(g);
+        gi_spill(g, a, bytes);
         return 0;
     }
     int k = -1;
@@ -2318,7 +2409,7 @@ static int gt_load(int block, uint32_t w0, uint32_t w1, uint32_t src, uint32_t b
     }
     gt[k].seq = ++gt_seq;
     gt[k].on = 1; gt[k].block = block; gt[k].g = g; gt[k].lo = lo; gt[k].hi = hi;
-    gt[k].x0 = (int)x0; gt[k].y0 = (int)y0; gt[k].line = line;
+    gt[k].x0 = (int)x0; gt[k].y0 = (int)y0; gt[k].line = line; gt[k].a = a; gt[k].n = bytes;
     gt[k].w0 = w0; gt[k].w1 = w1; gt[k].ti = (w1 >> 24) & 7; gt[k].tile = tiles[gt[k].ti]; gt[k].img = timg;
     tmem_mark(lo, hi, 1);
     tmem_gen++;
@@ -2716,7 +2807,37 @@ static int under_mode_t1(uint32_t* nhi, uint32_t* nlo) {
 
 /* ---------- rectangles (2D, screen space) ---------- */
 
+static void rect_draw(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured);
+/* A rectangle drawn from TMEM rows past its end (the pause screen's blur: each 5-row strip of the
+ * snapshot is loaded as rows 0 .. y + 4 of the screen, 768 bytes a row, so the rows it draws have
+ * wrapped round to TMEM's start): the tile is moved down to the first row it samples (an even
+ * number of rows, the odd rows' word swap stays as loaded), and its texture is decoded with TMEM's
+ * wrap, as the RDP reads it. Before, only the rows up to TMEM's end were decoded: the strips were
+ * drawn from the wrong rows (the paused match's players and score as noise). */
 static void rect(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
+    Tile* t = &tiles[tile & 7];
+    uint32_t stride = t->line * 8;
+    if (textured && !flip && dtdy > 0 && stride && t->siz != 3 && ((t->cmt & 2) || !t->maskt)) {
+        float tsc = t->shiftt == 0 ? 1.0f : t->shiftt <= 10 ? 1.0f / (float)(1 << t->shiftt) : (float)(1 << (16 - t->shiftt));
+        float v0 = t0 * tsc - (float)t->ult * 0.25f, v1 = v0 + (y1 - y0) * dtdy * tsc;
+        uint32_t fit = (4096 - ((t->tmem * 8) & 0xFFF)) / stride;
+        if (v0 >= 2.0f && v1 > (float)fit + 0.01f && (v1 - v0) * (float)stride <= 4096.0f) {
+            uint32_t shift = (uint32_t)v0 & ~1u;
+            Tile keep = *t;
+            t->tmem = (t->tmem + shift * t->line) & 0x1FF;
+            t->ult += shift * 4;
+            if (t->lrt < t->ult) t->lrt = t->ult;
+            tex_wrap = 1;
+            st.tmem_wrap_rects++;
+            rect_draw(x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
+            tex_wrap = 0;
+            *t = keep;
+            return;
+        }
+    }
+    rect_draw(x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
+}
+static void rect_draw(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
     /* The RDP draws nothing when the lower right corner is above or left of the upper left one
      * (a sprite partly off the left or top edge: its corner wraps to 1023). Drawn, it would cover
      * the screen. */
@@ -3019,7 +3140,15 @@ static void load_tile(uint32_t w0, uint32_t w1) {
         tmem_sync(lo, hi);
         st.tl_eager++;
     }
-    for (uint32_t y = y0; y <= y1 && (y - y0) < 1024; y++) {
+    /* A load longer than TMEM (rows 0 .. y + 4 of the screen for one strip of the pause's blur):
+     * its first rows are written over by its last ones; only those that stay are read (it read
+     * the whole screen picture back for every strip). */
+    uint32_t ys = y0;
+    if (rowbytes == stride && stride && (y1 - y0 + 1) * stride > 4096) {
+        uint32_t keep_rows = (4096 + stride - 1) / stride;
+        if (y1 - y0 + 1 > keep_rows) { ys = y1 + 1 - keep_rows; st.tmem_rows_skipped += ys - y0; }
+    }
+    for (uint32_t y = ys; y <= y1 && (y - y0) < 1024; y++) {
         uint32_t src = timg.addr + (((y * timg.width + x0) << siz) >> 1);
         uint32_t dst = t->tmem * 8 + (y - y0) * stride, sw = ((y - y0) & 1) ? 4 : 0;
         uint16_t run[1024];
@@ -3483,6 +3612,21 @@ void gfx_run_task(uint32_t task) {
                 }
                 fclose(f);
             }
+            for (int i = 0; i < n_off; i++) {          /* the CPU's images too (N64 RGBA5551) */
+                Off* o = &offs[i];
+                if (!o->px || o->bpp != 2) continue;
+                char name[64]; snprintf(name, sizeof(name), "off-%06X-%d.ppm", (unsigned)o->addr, (int)o->rows);
+                FILE* f = fopen(name, "wb");
+                if (!f) continue;
+                fprintf(f, "P6 %u %u 255\n", (unsigned)o->width, (unsigned)o->rows);
+                for (uint32_t y = 0; y < o->rows; y++)
+                    for (uint32_t x = 0; x < o->width; x++) {
+                        uint32_t c = *(const uint16_t*)(o->px + ((y * o->width + x) * 2 ^ 2)); uint8_t px[3];
+                        px[0] = (uint8_t)((c >> 11 & 31) << 3); px[1] = (uint8_t)((c >> 6 & 31) << 3); px[2] = (uint8_t)((c >> 1 & 31) << 3);
+                        fwrite(px, 1, 3, f);
+                    }
+                fclose(f);
+            }
         }
     }
 #endif
@@ -3522,6 +3666,9 @@ void gfx_report(void) {
          (unsigned)st.tl_deferred, (unsigned)st.tl_applied, (unsigned)st.tl_dropped, (unsigned)st.tl_eager, (unsigned)st.tex_srckey, (unsigned)st.tex_key_mixed, (unsigned)st.tex_key_vol,
          (unsigned)st.tl_hashed, (unsigned)st.tl_sampled, tl_verify > 0 ? (st.tl_stale ? " (VERIFY: some missed a change)" : " (verify: none missed a change)") : "");
     if (tl_verify > 0 && st.tl_stale) LOGI(LOG_PERF, "GFX TMEM verify: %u sampled checks missed a change the CPU made", (unsigned)st.tl_stale);
+    if (st.tmem_wrap_rects || st.tmem_rows_skipped)
+        LOGI(LOG_PERF, "GFX TMEM past its end: %u rectangles drawn from rows that wrapped to its start, %u rows of longer loads not read (loaded over)",
+             (unsigned)st.tmem_wrap_rects, (unsigned)st.tmem_rows_skipped);
     LOGI(LOG_PERF, "GFX textures used by one frame: peak %u KB of %u KB; %u KB decoded into the cache in this window; %u made from the screen or the CPU's images (%u KB, %u waits for the GE)",
          (unsigned)(st.tex_frame_peak >> 10), (unsigned)((1u << POOL_ORDER) >> 10), (unsigned)(st.tex_frame_new >> 10),
          (unsigned)st.tex_ring, (unsigned)(st.ring_bytes >> 10), (unsigned)st.ring_waits);
@@ -3535,9 +3682,9 @@ void gfx_report(void) {
         LOGI(LOG_PERF, "GFX images the game uses as textures: %u rectangles drawn by the CPU (%u pixels), %u TMEM words read back; %u rectangles not emulated (copies of the screen); 3D drawn into images (shadows): %u triangles not drawn yet",
              (unsigned)st.off_rects, (unsigned)st.off_px, (unsigned)st.off_reads, (unsigned)st.offscreen, (unsigned)st.off_tris);
     if (st.gi_tris || st.gi_rects || st.gi_loads || st.gi_spills)
-        LOGI(LOG_PERF, "GFX images drawn by the GE in VRAM: %u triangles, %u rectangles, %u loads from them, %u draws textured straight from VRAM, %u read back by the CPU; %u depth-buffer fills into its scratch image, %u fills through another view; %u DMAs over them, %u rows the game rewrote under them; %u KB of VRAM free",
-             (unsigned)st.gi_tris, (unsigned)st.gi_rects, (unsigned)st.gi_loads, (unsigned)st.gi_tex, (unsigned)st.gi_spills,
-             (unsigned)st.gi_zfills, (unsigned)st.gi_alias_fills, (unsigned)st.gi_dma_drops, (unsigned)st.gi_ram_rows, (unsigned)(gb_target_free_bytes() >> 10));
+        LOGI(LOG_PERF, "GFX images drawn by the GE in VRAM: %u triangles, %u rectangles, %u loads from them, %u draws textured straight from VRAM, %u read back by the CPU (%u rows); %u depth-buffer fills into its scratch image, %u fills through another view; %u DMAs over them, %u rows the game rewrote under them, %u images written all over (freed); %u KB of VRAM free",
+             (unsigned)st.gi_tris, (unsigned)st.gi_rects, (unsigned)st.gi_loads, (unsigned)st.gi_tex, (unsigned)st.gi_spills, (unsigned)st.gi_spill_rows,
+             (unsigned)st.gi_zfills, (unsigned)st.gi_alias_fills, (unsigned)st.gi_dma_drops, (unsigned)st.gi_ram_rows, (unsigned)st.gi_ram_again, (unsigned)(gb_target_free_bytes() >> 10));
     if (st.pass2_tris || st.pass2_skipped)
         LOGI(LOG_PERF, "GFX two textures: %u triangles drawn again to multiply by the second texture, %u batches left with the first only (blended or cut out)",
              (unsigned)st.pass2_tris, (unsigned)st.pass2_skipped);

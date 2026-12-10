@@ -3,7 +3,8 @@
  *   MT_ROM       ROM file (default: the first .z64/.n64/.v64 in MT_DIR)
  *   MT_SECONDS   stop after this many emulated seconds (default 30)
  *   MT_PACED     pace to 60 Hz like the PSP (default: as fast as possible)
- *   MT_PRESS     "vi:buttons,vi:buttons,..." scripted controller 1 input, e.g. "600:1000,610:0" */
+ *   MT_PRESS     "vi:buttons,vi:buttons,..." scripted controller 1 input, e.g. "600:1000,610:0";
+ *                "vi:buttons/x/y" sets the stick too (-80 .. 80; y up) */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,8 +93,11 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
     uint32_t b = 0;
     while (p && *p) {             /* the last entry at or before now wins */
         unsigned vi, buttons;
+        int x = 0, y = 0;
         if (sscanf(p, "%u:%x", &vi, &buttons) != 2) break;
-        if (vi <= g_vi_count) b = buttons;
+        const char* e = strchr(p, ','), *sl = strchr(p, '/');
+        if (sl && (!e || sl < e)) sscanf(sl, "/%d/%d", &x, &y);    /* "vi:buttons/x/y": the stick too */
+        if (vi <= g_vi_count) { b = buttons; *sx = (int8_t)x; *sy = (int8_t)y; }
         p = strchr(p, ',');
         if (p) p++;
     }

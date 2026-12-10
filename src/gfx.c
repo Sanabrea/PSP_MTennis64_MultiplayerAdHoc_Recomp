@@ -200,7 +200,7 @@ static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows;
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale;
     uint64_t us;
 } st;
 
@@ -580,14 +580,19 @@ static void pool_release(void* p, uint32_t bytes) {
  * change every frame (copies of the picture, glows drawn at a new size each time): they are decoded
  * into a per-frame area instead of the cache, where they pushed out the frame's real textures. */
 static uint8_t tmem_vol[512];
+static uint32_t pal_gen = 1;          /* bumped by every write that reaches the palette half of TMEM */
 static void tmem_mark(uint32_t lo, uint32_t hi, int vol) {
+    if (hi > 0x800 || hi - lo >= 4096) pal_gen++;
     if (hi - lo >= 4096) { memset(tmem_vol, vol, sizeof(tmem_vol)); return; }
-    for (uint32_t a = lo >> 3; a < (hi + 7) >> 3; a++) tmem_vol[a & 511] = (uint8_t)vol;
+    uint32_t a = (lo >> 3) & 511, n = ((hi + 7) >> 3) - (lo >> 3);
+    if (a + n <= 512) memset(tmem_vol + a, vol, n);
+    else { memset(tmem_vol + a, vol, 512 - a); memset(tmem_vol, vol, a + n - 512); }
 }
 static int tmem_is_vol(uint32_t lo, uint32_t n) {
     if (n >= 4096) n = 4096;
-    for (uint32_t a = lo >> 3; a < (lo + n + 7) >> 3; a++) if (tmem_vol[a & 511]) return 1;
-    return 0;
+    uint32_t a = (lo >> 3) & 511, m = ((lo + n + 7) >> 3) - (lo >> 3);
+    if (a + m <= 512) return memchr(tmem_vol + a, 1, m) != NULL;
+    return memchr(tmem_vol + a, 1, 512 - a) != NULL || memchr(tmem_vol, 1, a + m - 512) != NULL;
 }
 
 static inline uint32_t tm8(uint32_t a) { return tmem[a & 0xFFF]; }
@@ -699,10 +704,15 @@ static uint32_t tex_hash(const Tile* t, int rows) {
 
 /* A CI tile's palette and the palette mode (TMEM made current first). */
 static uint32_t pal_hash(const Tile* t) {
+    static struct { uint32_t gen, h; } memo[17][4];
+    uint32_t k = t->siz == 0 ? t->pal : 16, m = (om_h >> 14) & 3;
+    if (memo[k][m].gen == pal_gen) return memo[k][m].h;
     uint32_t from = t->siz == 0 ? 0x800 + t->pal * 128 : 0x800, len = t->siz == 0 ? 128 : 2048, h = 2166136261u;
     tmem_sync(from, from + len);
     for (uint32_t i = 0; i < len; i += 8) h = (h ^ (tmem[(from + i) & 0xFFF] << 8 | tmem[(from + i + 1) & 0xFFF])) * 16777619u;
-    return (h ^ ((om_h >> 14) & 3)) * 16777619u;
+    h = (h ^ m) * 16777619u;
+    memo[k][m].gen = pal_gen; memo[k][m].h = h;
+    return h;
 }
 
 /* Frees the least recently used texture that the current frame does not use (the GE has finished
@@ -1617,7 +1627,6 @@ typedef struct {
 } TLoad;
 static TLoad tl[TL_N];
 static int tl_n, tl_on = -1;
-static struct { uint32_t task, a, b, c, d, h; } tl_memo[256];
 
 static int tl_over(uint32_t a, uint32_t b, uint32_t lo, uint32_t hi) {
     return (a < hi && lo < b) || (hi > 4096 && a < hi - 4096);
@@ -1702,23 +1711,87 @@ static inline uint32_t fnv_words(uint32_t h, uint32_t from, uint32_t to) {
     for (uint32_t a = from; a < to; a += 4) h = (h ^ *(const uint32_t*)(const void*)(g_rdram + a)) * 16777619u;
     return h;
 }
-/* The RAM bytes a load reads, hashed once per frame. */
-static uint32_t tl_content(const TLoad* r) {
-    uint32_t s = (r->a * 2654435761u ^ r->b * 40503u ^ r->c * 9973u ^ r->d) >> 24;
-    if (tl_memo[s].task == off_task + 1 && tl_memo[s].a == r->a && tl_memo[s].b == r->b && tl_memo[s].c == r->c && tl_memo[s].d == r->d)
-        return tl_memo[s].h;
-    PHASE(GPH_HASH);
+/* The RAM bytes a load reads. Hashing all of them every frame (a match loads ~150 a frame, some
+ * KB each) cost the PSP milliseconds a frame, so, as Daedalus does, each source keeps its hash
+ * across frames: hashed in full when first seen, when a cartridge DMA lands on it and every
+ * SC_FULL frames; in the frames between, 16 words spread over it are compared (sources up to 256
+ * bytes are always hashed in full). Host: MT_TL_VERIFY=1 hashes everything in full as well and
+ * counts the frames the sampled check would have shown a stale texture. */
+#define SC_N 1024
+#define SC_FULL 4
+static struct { uint32_t a, b, c, d, lo, hi, h, sh, full, seen; } sc[SC_N];
+static int tl_verify = -1;
+static uint8_t cpu_pages[RDRAM_SIZE >> 12];    /* 4 KB pages where the CPU was seen changing a texture: always hashed in full */
+static int cpu_page_hit(uint32_t lo, uint32_t hi) {
+    for (uint32_t p = lo >> 12; p <= ((hi - 1) >> 12) && p < (RDRAM_SIZE >> 12); p++) if (cpu_pages[p]) return 1;
+    return 0;
+}
+static void tl_span(const TLoad* r, uint32_t* lo, uint32_t* hi) {
+    if (r->block) { *lo = r->a; *hi = r->a + r->d; return; }
+    uint32_t x0 = r->b & 0xFFF, y0 = (r->b >> 12) & 0xFFF, siz = (r->b >> 24) & 3, width = r->c & 0xFFFF, rows = r->c >> 16;
+    *lo = r->a + (((y0 * width + x0) << siz) >> 1);
+    *hi = r->a + ((((y0 + (rows ? rows - 1 : 0)) * width + x0) << siz) >> 1) + r->d;
+}
+static uint32_t tl_full(const TLoad* r) {
     uint32_t h = 2166136261u;
-    if (r->block) h = fnv_words(h, r->a, r->a + r->d);
-    else {
-        uint32_t x0 = r->b & 0xFFF, y0 = (r->b >> 12) & 0xFFF, siz = (r->b >> 24) & 3, width = r->c & 0xFFFF, rows = r->c >> 16;
-        for (uint32_t k = 0; k < rows; k++) {
-            uint32_t a = r->a + ((((y0 + k) * width + x0) << siz) >> 1);
-            h = fnv_words(h, a & ~3u, (a + r->d + 3) & ~3u);
+    if (r->block) return fnv_words(h, r->a, r->a + r->d);
+    uint32_t x0 = r->b & 0xFFF, y0 = (r->b >> 12) & 0xFFF, siz = (r->b >> 24) & 3, width = r->c & 0xFFFF, rows = r->c >> 16;
+    for (uint32_t k = 0; k < rows; k++) {
+        uint32_t a = r->a + ((((y0 + k) * width + x0) << siz) >> 1);
+        h = fnv_words(h, a & ~3u, (a + r->d + 3) & ~3u);
+    }
+    return h;
+}
+static uint32_t tl_sample(const TLoad* r) {
+    uint32_t h = 2166136261u;
+    for (uint32_t k = 0; k < 16; k++) {
+        uint32_t a;
+        if (r->block) a = r->a + (uint32_t)(((uint64_t)r->d * (2 * k + 1)) / 32);
+        else {
+            uint32_t x0 = r->b & 0xFFF, y0 = (r->b >> 12) & 0xFFF, siz = (r->b >> 24) & 3, width = r->c & 0xFFFF, rows = r->c >> 16;
+            uint32_t row = rows ? (rows * (2 * k + 1)) / 32 : 0;
+            a = r->a + ((((y0 + row) * width + x0) << siz) >> 1) + (r->d * ((k * 5) % 16 * 2 + 1)) / 32;
+        }
+        h = (h ^ *(const uint32_t*)(const void*)(g_rdram + (a & ~3u))) * 16777619u;
+    }
+    return h;
+}
+/* A cartridge DMA over RAM [lo, hi): sources there are hashed in full when next loaded. */
+static void sc_dma(uint32_t lo, uint32_t hi) {
+    for (int i = 0; i < SC_N; i++) if (sc[i].d && sc[i].lo < hi && lo < sc[i].hi) sc[i].full = 0, sc[i].d = 0;
+}
+static uint32_t tl_content(const TLoad* r) {
+    uint32_t s = (r->a * 2654435761u ^ r->b * 40503u ^ r->c * 9973u ^ r->d) >> 22;
+    int hit = sc[s].d && sc[s].a == r->a && sc[s].b == r->b && sc[s].c == r->c && sc[s].d == r->d;
+    if (hit && sc[s].seen == off_task + 1) return sc[s].h;
+    PHASE(GPH_HASH);
+#ifdef MT_HOST
+    if (tl_verify < 0) tl_verify = getenv("MT_TL_VERIFY") && getenv("MT_TL_VERIFY")[0] == '1';
+#endif
+    uint32_t lo, hi; tl_span(r, &lo, &hi);
+    uint32_t h;
+    if (hit && hi - lo > 256 && off_task + 1 - sc[s].full < SC_FULL && !cpu_page_hit(lo, hi)) {
+        uint32_t sh = tl_sample(r);
+        if (sh == sc[s].sh) {
+            h = sc[s].h; st.tl_sampled++;
+            if (tl_verify > 0 && tl_full(r) != h) {
+                st.tl_stale++;
+                LOG_N(20, LV_INFO, LOG_GFX, "texture source 0x%06X (%u bytes): the CPU changed it, the sampled check missed it", (unsigned)lo, (unsigned)(hi - lo));
+            }
+            sc[s].seen = off_task + 1;
+            PHASE_END();
+            return h;
         }
     }
+    h = tl_full(r); st.tl_hashed++;
+    if (hit && h != sc[s].h) {                       /* changed with no DMA over it: the CPU writes it */
+        int fresh = 0;
+        for (uint32_t p = lo >> 12; p <= ((hi - 1) >> 12) && p < (RDRAM_SIZE >> 12); p++) if (!cpu_pages[p]) { cpu_pages[p] = 1; fresh = 1; }
+        if (fresh) LOG_N(40, LV_INFO, LOG_GFX, "texture source 0x%06X (%u bytes) changed by the CPU: hashed in full every frame from now on", (unsigned)lo, (unsigned)(hi - lo));
+    }
+    sc[s].a = r->a; sc[s].b = r->b; sc[s].c = r->c; sc[s].d = r->d; sc[s].lo = lo; sc[s].hi = hi;
+    sc[s].h = h; sc[s].sh = hi - lo > 256 ? tl_sample(r) : 0; sc[s].full = sc[s].seen = off_task + 1;
     PHASE_END();
-    tl_memo[s].task = off_task + 1; tl_memo[s].a = r->a; tl_memo[s].b = r->b; tl_memo[s].c = r->c; tl_memo[s].d = r->d; tl_memo[s].h = h;
     return h;
 }
 /* A texture over TMEM [lo, lo + n) all from one load still there: its key, from that load. */
@@ -1757,7 +1830,8 @@ struct Gi {
     uint32_t addr, width, bpp;         /* the N64 image: first byte, pixels per row, bytes per pixel (1 or 2) */
     GbTarget t;                        /* VRAM: its first t.h rows, the first w pixels of each */
     int w, live, nomem;
-    uint32_t sigb[16];                 /* the game's RAM under it, by bands of 16 rows, when last checked */
+    uint32_t sigb[16], bchk[16];       /* the game's RAM under it, by bands of 16 rows, when last checked; the task each band was */
+    uint32_t sigs[16], bfull[16];      /* 16 words of each band, and the task it was last hashed in full */
     uint32_t last, checked, drawn_task, seq;   /* task of the last draw or read; RAM checked; last draw */
     uint32_t unread;
     int rows_hint;                     /* rows it had when it went idle */
@@ -1810,6 +1884,20 @@ static uint32_t gi_band_sig(const Gi* g, int b) {
     return lo < hi ? ram_sig(lo, hi) : 0;
 }
 
+/* 16 words spread over band b (checked every frame; the full hash every SC_FULL frames). */
+static uint32_t gi_band_sample(const Gi* g, int b) {
+    uint32_t rb = (uint32_t)gi_rowbytes(g), y1 = (uint32_t)(b + 1) * 16;
+    if (y1 > (uint32_t)g->sig_rows) y1 = (uint32_t)g->sig_rows;
+    uint32_t lo = g->addr + (uint32_t)b * 16 * rb, hi = g->addr + y1 * rb, h = 2166136261u;
+    if (hi > RDRAM_SIZE) hi = RDRAM_SIZE;
+    if (lo >= hi) return 0;
+    for (uint32_t k = 0; k < 16; k++) {
+        uint32_t a = lo + (uint32_t)(((uint64_t)(hi - lo) * (2 * k + 1)) / 32);
+        h = (h ^ *(const uint32_t*)(const void*)(g_rdram + (a & ~3u))) * 16777619u;
+    }
+    return h;
+}
+
 static void gi_release(Gi* g) {
     if (g->live) gb_target_free(&g->t);
     g->live = 0;
@@ -1844,6 +1932,7 @@ static int gi_ensure(Gi* g, int rows) {
         LOGI(LOG_GFX, "image 0x%06X: unused for %u frames, its VRAM is given to 0x%06X", (unsigned)old->addr, (unsigned)(off_task - old->last), (unsigned)g->addr);
         if (old == bound_gi) { flush_batch(); gb_target_bind(NULL); bound_gi = NULL; }
         gi_release(old);
+        flush_batch(); gb_wait_gpu();               /* its VRAM is given back once the GE is done with it */
         ok = gb_target_new(&nt, stride, h, psm) == 0;
     }
     if (!ok) {
@@ -2034,9 +2123,13 @@ void gfx_note_dma(uint32_t addr, uint32_t bytes) {
 static void gi_dma_check(void) {
     uint32_t h = __atomic_load_n(&dma_head, __ATOMIC_ACQUIRE);
     if (h == dma_tail) return;
-    if (h - dma_tail > DMA_N) dma_tail = h - DMA_N;  /* older ones lost: the RAM check still sees changed bytes */
+    if (h - dma_tail > DMA_N) {                      /* older ones lost: the RAM check still sees changed bytes */
+        dma_tail = h - DMA_N;
+        for (int i = 0; i < SC_N; i++) sc[i].d = 0;  /* every texture source hashed in full again */
+    }
     for (; dma_tail != h; dma_tail++) {
         uint32_t lo = dma_lo[dma_tail & (DMA_N - 1)], hi = dma_hi[dma_tail & (DMA_N - 1)];
+        sc_dma(lo, hi);
         for (int i = 0; i < n_gi; i++) {
             Gi* g = &gis[i];
             if (!g->live || !g->dhi || g->addr == zimg || hi <= g->addr || lo >= g->addr + (uint32_t)g->dhi * (uint32_t)gi_rowbytes(g)) continue;
@@ -2048,7 +2141,7 @@ static void gi_dma_check(void) {
             LOG_N(20, LV_INFO, LOG_GFX, "image 0x%06X: the game DMA'd data over rows %d-%d: those rows from its RAM", (unsigned)g->addr, r0, r1);
             flush_batch(); gb_wait_gpu();
             if (r0 < r1) gi_upload(g, r0, r1);
-            for (int b = r0 / 16; b < 16 && b * 16 < r1; b++) g->sigb[b] = gi_band_sig(g, b);
+            for (int b = r0 / 16; b < 16 && b * 16 < r1; b++) { g->sigb[b] = gi_band_sig(g, b); g->sigs[b] = gi_band_sample(g, b); g->bfull[b] = off_task; }
             st.gi_dma_drops++;
         }
     }
@@ -2062,7 +2155,7 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
         Gi* g = &gis[i];
         uint32_t rb = (uint32_t)gi_rowbytes(g);
         if (!g->live) {
-            if (g->idle && hi > g->addr && lo < g->addr + (uint32_t)g->rows_hint * rb) {
+            if (g->idle && hi > g->addr && lo < g->addr + (uint32_t)g->rows_hint * rb && !(!on_screen && gi_cur == g)) {
                 g->idle = 0; g->unread = 0;
                 LOGI(LOG_GFX, "image 0x%06X: read again: drawn again", (unsigned)g->addr);
             }
@@ -2072,18 +2165,28 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
         /* the depth buffer's memory read as another picture (the game keeps data there when it draws
          * no 3D): its RAM */
         if (g->addr == zimg && timg.width != g->width) continue;
-        if (g->checked != off_task && g->drawn_task != off_task) {
-            g->checked = off_task;
+        if (g->drawn_task != off_task) {
             if (g->sig_rows != g->dhi) {
+                g->checked = off_task;
                 g->sig_rows = g->dhi;
-                for (int b = 0; b < 16 && b * 16 < g->sig_rows; b++) g->sigb[b] = gi_band_sig(g, b);
+                for (int b = 0; b < 16 && b * 16 < g->sig_rows; b++) {
+                    g->sigb[b] = gi_band_sig(g, b); g->sigs[b] = gi_band_sample(g, b); g->bchk[b] = g->bfull[b] = off_task;
+                }
             } else {
                 /* Rows the game's CPU wrote since (it reuses the snapshot's memory for its data, or
                  * writes part of it): those rows are its RAM again, as on the console where the last
-                 * writer wins; the rows it left keep what was drawn. */
+                 * writer wins; the rows it left keep what was drawn. Only the bands this load reads,
+                 * each once a frame. */
                 int y0 = -1, y1 = 0;
-                for (int b = 0; b < 16 && b * 16 < g->sig_rows; b++) {
+                uint32_t end = g->addr + (uint32_t)g->dhi * rb;
+                int b0 = (int)((lo > g->addr ? lo - g->addr : 0) / rb) / 16, b1 = (int)(((hi < end ? hi : end) - g->addr + rb - 1) / rb + 15) / 16;
+                for (int b = b0; b < b1 && b < 16 && b * 16 < g->sig_rows; b++) {
+                    if (g->bchk[b] == off_task) continue;
+                    g->bchk[b] = off_task;
+                    uint32_t ss = gi_band_sample(g, b);
+                    if (ss == g->sigs[b] && off_task - g->bfull[b] < SC_FULL && !cpu_page_hit(g->addr + (uint32_t)b * 16 * rb, g->addr + (uint32_t)(b + 1) * 16 * rb)) continue;
                     uint32_t sg = gi_band_sig(g, b);
+                    g->sigs[b] = ss; g->bfull[b] = off_task;
                     if (sg == g->sigb[b]) continue;
                     g->sigb[b] = sg;
                     int r0 = b * 16, r1 = r0 + 16 > g->sig_rows ? g->sig_rows : r0 + 16;
@@ -2106,7 +2209,9 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
         return NULL;
     }
     best->last = off_task;
-    best->unread = 0;
+    /* Read only by a draw into itself (the menus' 32x32 thumbnail of the screen is drawn over
+     * itself, and only the game's CPU looks at the result): not a reader that keeps it drawn. */
+    if (on_screen || gi_cur != best) best->unread = 0;
     if (!best->used) { best->used = 1; LOGI(LOG_GFX, "image 0x%06X drawn by the GE is used as a texture", (unsigned)best->addr); }
     return best;
 }
@@ -2624,6 +2729,7 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
         }
         int ye = (int)ceilf(y1) > scis_y1 ? scis_y1 : (int)ceilf(y1);
         if (gi_cur && gi_begin(gi_cur, ye)) img = 1;
+        else if (gi_cur && gi_cur->idle) return;      /* nothing reads it: left out (counted by gi_begin) */
         else {
             if (textured) sl_fill();
             if (off_img) off_rect(off_img, x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
@@ -3382,6 +3488,10 @@ void gfx_run_task(uint32_t task) {
 #endif
     if (bad_addr) LOG_N(10, LV_WARN, LOG_GFX, "read outside RDRAM at 0x%08X (display list 0x%06X, command %08X:%08X, texture image 0x%06X %u wide size %u, drawing into 0x%06X, phase %u)", (unsigned)bad_addr, (unsigned)dl,
                         (unsigned)bad_cmd_w0, (unsigned)bad_cmd_w1, (unsigned)bad_t.addr, (unsigned)bad_t.width, (unsigned)bad_t.siz, (unsigned)cimg.addr, (unsigned)bad_phase);
+    /* TMEM as the task left it: loads still only recorded are done now, while the RAM they read is
+     * what it was (the next task may find the game's buffers changed). At most 4 KB. */
+    tmem_sync_all();
+    tl_n = 0;                                        /* and what TMEM holds is known by its bytes only */
     if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
     if (drew_screen) {
         st.menu_frames += (uint32_t)layout2d;
@@ -3408,8 +3518,10 @@ void gfx_report(void) {
     LOGI(LOG_PERF, "GFX textures: %u decoded, %u cache hits, cache %u KB (peak %u KB, %u evicted so far); vertices per frame peak %u of %d (full %u times); bad commands %u; vertex colours through the full combiner %u",
          (unsigned)st.tex_decoded, (unsigned)st.tex_hits, (unsigned)(tex_total >> 10), (unsigned)(st.tex_bytes_peak >> 10), (unsigned)tex_evictions,
          (unsigned)st.arena_peak, arena_cap, (unsigned)st.arena_full, (unsigned)st.bad_cmd, (unsigned)st.color_full);
-    LOGI(LOG_PERF, "GFX TMEM: %u loads only recorded (%u copied later, read by the CPU; %u never needed), %u copied at once; textures found by what was loaded %u, by TMEM bytes %u (+%u from the screen or images)",
-         (unsigned)st.tl_deferred, (unsigned)st.tl_applied, (unsigned)st.tl_dropped, (unsigned)st.tl_eager, (unsigned)st.tex_srckey, (unsigned)st.tex_key_mixed, (unsigned)st.tex_key_vol);
+    LOGI(LOG_PERF, "GFX TMEM: %u loads only recorded (%u copied later, read by the CPU; %u never needed), %u copied at once; textures found by what was loaded %u, by TMEM bytes %u (+%u from the screen or images); sources hashed in full %u, checked by 16 words %u%s",
+         (unsigned)st.tl_deferred, (unsigned)st.tl_applied, (unsigned)st.tl_dropped, (unsigned)st.tl_eager, (unsigned)st.tex_srckey, (unsigned)st.tex_key_mixed, (unsigned)st.tex_key_vol,
+         (unsigned)st.tl_hashed, (unsigned)st.tl_sampled, tl_verify > 0 ? (st.tl_stale ? " (VERIFY: some missed a change)" : " (verify: none missed a change)") : "");
+    if (tl_verify > 0 && st.tl_stale) LOGI(LOG_PERF, "GFX TMEM verify: %u sampled checks missed a change the CPU made", (unsigned)st.tl_stale);
     LOGI(LOG_PERF, "GFX textures used by one frame: peak %u KB of %u KB; %u KB decoded into the cache in this window; %u made from the screen or the CPU's images (%u KB, %u waits for the GE)",
          (unsigned)(st.tex_frame_peak >> 10), (unsigned)((1u << POOL_ORDER) >> 10), (unsigned)(st.tex_frame_new >> 10),
          (unsigned)st.tex_ring, (unsigned)(st.ring_bytes >> 10), (unsigned)st.ring_waits);

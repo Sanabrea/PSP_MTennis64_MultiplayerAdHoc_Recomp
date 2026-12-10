@@ -214,6 +214,26 @@ textures by their source, use the GE for images the game draws, hash once per fr
   (GE waits in transitions: ~90-238 per window down to 1-2).
 - Mac check passes (5 scenes, RAM hashes unchanged). Not checked on the Mac: PSP speed.
 
+## PSP test of 697135c and fixes (2026-12-10)
+
+The PSP logs showed the renderer at ~30 ms a frame in the menus (19.8 before, same display lists)
+and 40-60 in matches; the user also saw noisy pictures after a while.
+- **Menus:** the game builds a 32x32 thumbnail of the screen (0x0D7C10, ~230 rectangles a frame)
+  that only its own CPU reads; the image was kept drawn because the draw over itself counted as a
+  read. A read by a draw into the same image no longer counts: the thumbnail goes idle (as in
+  5c23664) and its rectangles are left out, without copying screen lines for them.
+- **Texture sources** keep their hash across frames (Daedalus): full hash when first seen, after a
+  cartridge DMA over them and every 4 frames; 16 sampled words in between. 4 KB pages where a full
+  hash found a CPU change are hashed in full every frame from then on (`MT_TL_VERIFY=1` counts
+  sampled checks that missed a change: only the first frames of each CPU-animated texture).
+- Palette hash remembered until something writes the palette half of TMEM; image RAM checks only
+  for the 16-row bands a load reads, by sampled words between full hashes; TMEM marks by memset.
+- **Exactness:** at the end of each task the loads still only recorded are done and the records
+  dropped (a later task read them from RAM the game had changed: wrong TMEM bytes, a candidate for
+  the noise). PSP: VRAM of a freed image is given back only after the GE has run what was sent.
+- Mac: renderer samples -23% on the scripted match; the Mac VRAM now starts with noise and uses the
+  PSP's allocator (no difference in any scene: not the noise). Mac check passes, screenshots equal.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

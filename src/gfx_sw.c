@@ -76,22 +76,54 @@ void gb_scissor(int x0, int y0, int x1, int y1) {
 
 /* ---------- images drawn into (the PSP keeps them in VRAM) ---------- */
 
-static uint32_t tb_used;
+/* Laid out as on the PSP: one block of VRAM after the pictures and depth (first fit, 256-byte
+ * steps), never cleared: it starts with noise (MT_VRAM_NOISE=0: zeros) and keeps what freed images
+ * left, so a read past what was drawn or uploaded shows here as it would on the PSP. */
+#define TB_BYTES 983040u
+#define TB_N 48
+static uint8_t* tbv;                    /* TB_BYTES + slack past the end (the PSP's VRAM mirror) */
+static uint32_t tb_off[TB_N], tb_len[TB_N];
+static int tb_n;
+static void tb_init(void) {
+    if (tbv) return;
+    tbv = malloc(TB_BYTES + (1u << 20));
+    const char* e = getenv("MT_VRAM_NOISE");
+    if (e && !strcmp(e, "0")) { memset(tbv, 0, TB_BYTES + (1u << 20)); return; }
+    uint32_t r = 0x12345678u;
+    for (uint32_t i = 0; i < TB_BYTES + (1u << 20); i += 4) { r = r * 1664525u + 1013904223u; memcpy(tbv + i, &r, 4); }
+}
 int gb_target_new(GbTarget* t, int stride, int h, int psm) {
-    uint32_t bytes = (uint32_t)(stride * h * (psm == GB_PSM_8888 ? 4 : 2));
-    if (tb_used + bytes > 983040u) return -1;       /* the PSP's VRAM left after the three 16-bit pictures and depth */
-    t->px = calloc(1, bytes);
-    if (!t->px) return -1;
-    t->stride = stride; t->h = h; t->psm = psm;
-    tb_used += bytes;
+    tb_init();
+    uint32_t bytes = (uint32_t)(stride * h * (psm == GB_PSM_8888 ? 4 : 2)), at = 0;
+    int k = 0;
+    for (; k < tb_n; k++) {
+        if (tb_off[k] >= at + bytes) break;
+        at = (tb_off[k] + tb_len[k] + 255) & ~255u;
+    }
+    if (tb_n == TB_N || at + bytes > TB_BYTES) return -1;
+    memmove(&tb_off[k + 1], &tb_off[k], (size_t)(tb_n - k) * sizeof(tb_off[0]));
+    memmove(&tb_len[k + 1], &tb_len[k], (size_t)(tb_n - k) * sizeof(tb_len[0]));
+    tb_off[k] = at; tb_len[k] = bytes; tb_n++;
+    t->px = tbv + at; t->stride = stride; t->h = h; t->psm = psm;
     return 0;
 }
 void gb_target_free(GbTarget* t) {
     if (!t->px) return;
-    tb_used -= (uint32_t)(t->stride * t->h * (t->psm == GB_PSM_8888 ? 4 : 2));
-    free(t->px); t->px = NULL;
+    uint32_t at = (uint32_t)((uint8_t*)t->px - tbv);
+    for (int k = 0; k < tb_n; k++)
+        if (tb_off[k] == at) {
+            memmove(&tb_off[k], &tb_off[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_off[0]));
+            memmove(&tb_len[k], &tb_len[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_len[0]));
+            tb_n--;
+            break;
+        }
+    t->px = NULL;
 }
-uint32_t gb_target_free_bytes(void) { return 983040u - tb_used; }
+uint32_t gb_target_free_bytes(void) {
+    uint32_t used = 0;
+    for (int k = 0; k < tb_n; k++) used += tb_len[k];
+    return TB_BYTES - used;
+}
 void gb_target_bind(const GbTarget* t) {
     if (t) { cb = t->px; cb_stride = t->stride; cb_w = t->stride; cb_h = t->h; cb_psm = t->psm; cb_screen = 0; }
     else { cb = fb; cb_stride = GB_W; cb_w = GB_W; cb_h = GB_H; cb_psm = GB_PSM_8888; cb_screen = 1; }

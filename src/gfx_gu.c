@@ -34,7 +34,14 @@ static ScePspIMatrix4 dither = { { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4
 #define VRAM_BYTES (2u << 20)
 #define TB_N 48
 static uint32_t tb_lo, tb_off[TB_N], tb_len[TB_N];
+static uint8_t tb_dead[TB_N];          /* freed while the GE may still read or write it: given back after the next wait */
 static int tb_n;
+static void tb_reap(void) {             /* the GE has finished everything sent */
+    int j = 0;
+    for (int k = 0; k < tb_n; k++)
+        if (!tb_dead[k]) { tb_off[j] = tb_off[k]; tb_len[j] = tb_len[k]; tb_dead[j] = 0; j++; }
+    tb_n = j;
+}
 static const GbTarget* bound;          /* the image draws go into; NULL: the frame's picture */
 static int draw_buf, inited, in_frame;
 static uint32_t vram_epoch = 1, vram_seen;   /* the GE may have written VRAM since gb_row last dropped the cache */
@@ -146,6 +153,7 @@ static void restart_list(void) {
     uint64_t t0 = plat_time_us();
     sceGuSync(0, 0);
     gb_sync_us += plat_time_us() - t0;
+    tb_reap();
     sceGuStart(GU_DIRECT, list);
     if (bound) sceGuDrawBufferList(bound->psm, (void*)((uint32_t)bound->px - 0x44000000u), bound->stride);
     else sceGuDrawBufferList(GU_PSM_5650, (void*)fb_rel[draw_buf], BUF_W);
@@ -173,6 +181,7 @@ void gb_present(void) {
     sceGuSync(0, 0);
     gb_sync_us += plat_time_us() - t0;
     in_frame = 0;
+    tb_reap();
     vram_epoch++;
     /* the GE's own draw-buffer register: the picture this frame went into (a wrong one = flicker) */
     if ((sceGeGetCmd(0x9C) & 0xFFFFFFu) != (fb_rel[draw_buf] & 0xFFFFFFu)) gb_wrong_target++;
@@ -224,26 +233,25 @@ int gb_target_new(GbTarget* t, int stride, int h, int psm) {
     if (tb_n == TB_N || at + bytes > VRAM_BYTES) return -1;
     memmove(&tb_off[k + 1], &tb_off[k], (size_t)(tb_n - k) * sizeof(tb_off[0]));
     memmove(&tb_len[k + 1], &tb_len[k], (size_t)(tb_n - k) * sizeof(tb_len[0]));
-    tb_off[k] = at; tb_len[k] = bytes; tb_n++;
+    memmove(&tb_dead[k + 1], &tb_dead[k], (size_t)(tb_n - k) * sizeof(tb_dead[0]));
+    tb_off[k] = at; tb_len[k] = bytes; tb_dead[k] = 0; tb_n++;
     t->px = (void*)(0x44000000u + at); t->stride = stride; t->h = h; t->psm = psm;
     return 0;
 }
 
+/* Draws already sent may still read or write the block: it stays taken until the GE has run them
+ * (the next wait, at the latest the end of the frame), or a new image there would be overwritten. */
 void gb_target_free(GbTarget* t) {
     uint32_t at = (uint32_t)t->px - 0x44000000u;
     for (int k = 0; k < tb_n; k++)
-        if (tb_off[k] == at) {
-            memmove(&tb_off[k], &tb_off[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_off[0]));
-            memmove(&tb_len[k], &tb_len[k + 1], (size_t)(tb_n - k - 1) * sizeof(tb_len[0]));
-            tb_n--;
-            break;
-        }
+        if (tb_off[k] == at && !tb_dead[k]) { tb_dead[k] = 1; break; }
+    if (!in_frame) tb_reap();
     t->px = NULL;
 }
 
 uint32_t gb_target_free_bytes(void) {
     uint32_t used = 0;
-    for (int k = 0; k < tb_n; k++) used += tb_len[k];
+    for (int k = 0; k < tb_n; k++) if (!tb_dead[k]) used += tb_len[k];
     return VRAM_BYTES - tb_lo - used;
 }
 

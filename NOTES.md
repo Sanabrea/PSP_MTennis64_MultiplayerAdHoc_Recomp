@@ -263,10 +263,43 @@ Menu, the menus again, a new match). Causes and fixes:
 - Mac check: six scenes, new limit `MAX_SLOW` on word-by-word loads per window. Host scripts take
   the stick too (`vi:buttons/x/y`). `MT_GI_DUMP` also dumps the CPU's images (`off-*.ppm`).
 
+## PSP test of fcd4d28: speed in every mode (2026-12-10)
+
+Mode changes now work; the VS screen showed noise once, the first time. Exhibition is never at full
+speed; the Bowser Stage is, until a power shot. The renderer (T17) is the cost: exhibition 33.7 ms
+per task (5,186 commands, 1,905 vertices, 249 TMEM loads a frame) against a 33.3 ms frame for the
+game, its audio and the renderer together; the Bowser Stage with power shots 53-59 ms (5,000-5,700
+vertices, about 1,000 triangles into images, 1,800 triangles outside the screen). The GE waits
+0.1 ms a frame: the CPU is the limit. The phase split is flat (display list 18-21%, TMEM loads
+16-20%, vertices 11-16%, rectangles 10-13%, texture lookup 6-11%); the Mac renderer does the same
+work about a hundred times faster, so the Mac cannot rank the PSP's costs. Changes:
+- **Screen-mixing effects** (glows, sparkles, the power shots' trails): each such rectangle worked out
+  again how to draw itself with GE blending, up to ~80 runs of the combiner on probes; now once per
+  combiner, cycle type, prim, env and prim LOD (`um_lookup`).
+- **Vertices on the VFPU**: both transforms of a vertex in two `vtfm4.q`, the matrices kept in the
+  VFPU for the whole G_VTX (the MK64 port's code). Checked at the first use against the C code in
+  both register orientations; the C code stays if neither matches (logged).
+- **Frames left undrawn when the game runs late** (PSP only; `MT_FRAMESKIP=force` on the Mac skips
+  every other task that may go): the renderer never writes the game's RAM, so leaving a task
+  undrawn changes nothing but the frames shown. At most two in a row, only after a drawn task that
+  took 12 ms or more and when real time is 8 ms or more past the VI. Never a task whose display list
+  (walked first, every branch followed) draws into an image the last drawn task did not draw into
+  (snapshots drawn once and shown for many frames). Forced on the Mac: half the tasks undrawn, game
+  RAM identical, every screenshot of five scenes pixel-identical to the normal run (the demo's
+  differ by a moving detail).
+- **Image lookup by TMEM loads** walked every image's 360-byte record; the ranges they answer for
+  are now kept packed (`gr`), rebuilt when an image changes.
+- **The game's object test widened** to the wide screen (`mt_cull_x_scale` = 4:3 width / screen
+  width x 0.97 = 0.733, a constant: the same on both PSPs): the right net post and the umpire
+  vanished when the players moved left. This changes the game's RAM on purpose (it draws more):
+  new reference hashes, the same with the GE images, the CPU path and forced undrawn frames.
+- The profiling build hooks the renderer's functions too, so the next `prof.txt` splits its time
+  by function instead of only by phase.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
-2. Measure the native float routines on the PSP (`prof_report.py --compare` against the 1a7c2e5 profile); then widen the game's culling for widescreen (`mt_cull_x_scale` hook in `mt.us.toml`, changes the RAM on purpose: new reference hashes).
+2. Renderer speed from the next PSP profile (split by function now): the per-command and per-load bookkeeping, the texture lookup, lighting on the VFPU; the 128 screen-row loads a frame into the idle 32x32 thumbnail. Measure the native float routines (`prof_report.py --compare` against the 1a7c2e5 profile).
 3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
 4. Audio on the Media Engine.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

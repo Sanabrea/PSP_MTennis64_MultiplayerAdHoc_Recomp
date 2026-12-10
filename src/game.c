@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "gfx.h"
 
 uint8_t* g_rdram;
 
@@ -137,5 +138,9 @@ void mt_check_range(const char* what, uint32_t addr, uint32_t size, uint32_t ra)
     if (addr < 0x80000000u || addr + size > 0x80000000u + RDRAM_SIZE || size > RDRAM_SIZE)
         LOG_N(20, LV_ERROR, LOG_MEM, "%s(0x%08X, 0x%X) from 0x%08X leaves RDRAM", what, (unsigned)addr, (unsigned)size, (unsigned)ra);
 }
-float mt_cull_x_scale(void) { return 1.0f; }                 /* widescreen hack off: 4:3 culling */
+/* The renderer shows the 3D wider than the game's 4:3 view (the PSP's screen is 16:9): the game's
+ * visibility test (func_800346A0, the hooks before 0x8003473C/0x8003475C) is widened to match, or
+ * objects near the sides (the net post, the umpire) vanish while still on the screen. A constant,
+ * the same on both PSPs (ad hoc lockstep). */
+float mt_cull_x_scale(void) { return gfx_cull_x_scale(); }
 uint32_t mt_wide_aspect_bits(uint32_t bits) { return bits; }  /* keep the game's 4:3 aspect */

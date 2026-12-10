@@ -57,7 +57,7 @@ static inline uint32_t P8(uint32_t pa) { return g_rdram[chk(pa) ^ 3]; }
 
 typedef struct { float m[4][4]; } Mat;
 #define MV_DEPTH 32
-static Mat mv[MV_DEPTH], proj, mp;
+static Mat mv[MV_DEPTH] __attribute__((aligned(16))), proj, mp __attribute__((aligned(16)));   /* 16: the VFPU loads them */
 static int mv_top, mp_dirty = 1, lights_dirty = 1, lookat_dirty = 1;
 static uint32_t seg[16];
 static uint32_t geom;
@@ -199,9 +199,9 @@ static struct {
     uint32_t tex_srckey, tex_key_vol, tex_key_mixed, tl_deferred, tl_applied, tl_eager, tl_dropped;
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
-             off_rects, off_px, off_reads, under, under_missed, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows;
-    uint64_t us;
+             off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped;
+    uint64_t us, skip_us;
 } st;
 
 /* ---------- matrices ---------- */
@@ -1187,6 +1187,59 @@ static void tri(int i0, int i1, int i2) {
 
 /* ---------- vertices ---------- */
 
+#ifdef __psp__
+/* The VFPU: both transforms of a vertex (model-view, model-view-projection) in two vtfm4.q, the
+ * matrices kept in its registers for the whole G_VTX (as the MK64 port does). Checked against the
+ * C code the first time, in both orientations of the matrix registers: the C code stays if
+ * neither gives the same numbers. */
+static int vfpu_mode = -1;                    /* -1 not checked, 0 C code, 1 transposed (e), 2 plain (m) */
+static float vf_in[4] __attribute__((aligned(16))) = { 0, 0, 0, 1 };
+static float vf_eye[4] __attribute__((aligned(16))), vf_clip[4] __attribute__((aligned(16)));
+static void vfpu_load(const Mat* m_view, const Mat* m_proj) {
+    __asm__ volatile(
+        "lv.q c700,  0(%0)\n" "lv.q c710, 16(%0)\n" "lv.q c720, 32(%0)\n" "lv.q c730, 48(%0)\n"
+        "lv.q c400,  0(%1)\n" "lv.q c410, 16(%1)\n" "lv.q c420, 32(%1)\n" "lv.q c430, 48(%1)\n"
+        :: "r"(m_proj), "r"(m_view) : "memory");
+}
+static inline void vfpu_xform_e(void) {
+    __asm__ volatile(
+        "lv.q c200, 0(%2)\n"
+        "vtfm4.q c000, e700, c200\n" "vtfm4.q c100, e400, c200\n"
+        "sv.q c000, 0(%0)\n" "sv.q c100, 0(%1)\n"
+        :: "r"(vf_clip), "r"(vf_eye), "r"(vf_in) : "memory");
+}
+static inline void vfpu_xform_m(void) {
+    __asm__ volatile(
+        "lv.q c200, 0(%2)\n"
+        "vtfm4.q c000, m700, c200\n" "vtfm4.q c100, m400, c200\n"
+        "sv.q c000, 0(%0)\n" "sv.q c100, 0(%1)\n"
+        :: "r"(vf_clip), "r"(vf_eye), "r"(vf_in) : "memory");
+}
+static void vfpu_check(void) {
+    static Mat a __attribute__((aligned(16))), b __attribute__((aligned(16)));
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) { a.m[i][j] = (float)(i * 4 + j + 1) * 0.5f - 3.0f; b.m[i][j] = (float)((i * 7 + j * 3) % 11) - 4.5f; }
+    static const float pts[3][3] = { { 1, 2, 3 }, { -40, 17, 250 }, { 1000, -3, -77 } };
+    int ok[3] = { 0, 1, 1 };
+    for (int mode = 1; mode <= 2; mode++) {
+        vfpu_load(&a, &b);
+        for (int p = 0; p < 3; p++) {
+            float x = pts[p][0], y = pts[p][1], z = pts[p][2];
+            vf_in[0] = x; vf_in[1] = y; vf_in[2] = z; vf_in[3] = 1.0f;
+            if (mode == 1) vfpu_xform_e(); else vfpu_xform_m();
+            for (int j = 0; j < 4; j++) {
+                float e = x * a.m[0][j] + y * a.m[1][j] + z * a.m[2][j] + a.m[3][j];
+                float c = x * b.m[0][j] + y * b.m[1][j] + z * b.m[2][j] + b.m[3][j];
+                if (fabsf(vf_eye[j] - e) > 1e-3f * (1.0f + fabsf(e)) || fabsf(vf_clip[j] - c) > 1e-3f * (1.0f + fabsf(c))) ok[mode] = 0;
+            }
+        }
+    }
+    vfpu_mode = ok[1] ? 1 : ok[2] ? 2 : 0;
+    if (vfpu_mode) LOGI(LOG_GFX, "vertices transformed on the VFPU (%s matrix registers; checked against the C code)", vfpu_mode == 1 ? "transposed" : "plain");
+    else LOGW(LOG_GFX, "the VFPU's vertex transform differs from the C code: the C code is used");
+}
+#endif
+
 static void load_vertices(uint32_t addr, int n, int dest) {
     if (dest < 0 || n < 0 || dest + n > NV) { st.bad_cmd++; return; }
     /* 3D drawn into an image is not drawn here (off_tri): its vertices (the players' shadows, a
@@ -1203,17 +1256,31 @@ static void load_vertices(uint32_t addr, int n, int dest) {
     if (lookat_dirty && (geom & G_LIGHTING) && (geom & G_TEXTURE_GEN)) update_lookat();
     const Mat* M = &mv[mv_top];
     float tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f), ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
+#ifdef __psp__
+    if (vfpu_mode < 0) vfpu_check();
+    if (vfpu_mode) vfpu_load(M, &mp);
+#endif
     for (int i = 0; i < n; i++, addr += 16) {
         uint32_t w0 = P32(addr), w1 = P32(addr + 4), w2 = P32(addr + 8), w3 = P32(addr + 12);
         float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
         V* v = &vb[dest + i];
-        v->vx = x * M->m[0][0] + y * M->m[1][0] + z * M->m[2][0] + M->m[3][0];
-        v->vy = x * M->m[0][1] + y * M->m[1][1] + z * M->m[2][1] + M->m[3][1];
-        v->vz = x * M->m[0][2] + y * M->m[1][2] + z * M->m[2][2] + M->m[3][2];
-        v->cx = x * mp.m[0][0] + y * mp.m[1][0] + z * mp.m[2][0] + mp.m[3][0];
-        v->cy = x * mp.m[0][1] + y * mp.m[1][1] + z * mp.m[2][1] + mp.m[3][1];
-        v->cz = x * mp.m[0][2] + y * mp.m[1][2] + z * mp.m[2][2] + mp.m[3][2];
-        v->cw = x * mp.m[0][3] + y * mp.m[1][3] + z * mp.m[2][3] + mp.m[3][3];
+#ifdef __psp__
+        if (vfpu_mode) {
+            vf_in[0] = x; vf_in[1] = y; vf_in[2] = z; vf_in[3] = 1.0f;
+            if (vfpu_mode == 1) vfpu_xform_e(); else vfpu_xform_m();
+            v->vx = vf_eye[0]; v->vy = vf_eye[1]; v->vz = vf_eye[2];
+            v->cx = vf_clip[0]; v->cy = vf_clip[1]; v->cz = vf_clip[2]; v->cw = vf_clip[3];
+        } else
+#endif
+        {
+            v->vx = x * M->m[0][0] + y * M->m[1][0] + z * M->m[2][0] + M->m[3][0];
+            v->vy = x * M->m[0][1] + y * M->m[1][1] + z * M->m[2][1] + M->m[3][1];
+            v->vz = x * M->m[0][2] + y * M->m[1][2] + z * M->m[2][2] + M->m[3][2];
+            v->cx = x * mp.m[0][0] + y * mp.m[1][0] + z * mp.m[2][0] + mp.m[3][0];
+            v->cy = x * mp.m[0][1] + y * mp.m[1][1] + z * mp.m[2][1] + mp.m[3][1];
+            v->cz = x * mp.m[0][2] + y * mp.m[1][2] + z * mp.m[2][2] + mp.m[3][2];
+            v->cw = x * mp.m[0][3] + y * mp.m[1][3] + z * mp.m[2][3] + mp.m[3][3];
+        }
         uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
         float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
         if (geom & G_LIGHTING) {
@@ -1860,6 +1927,12 @@ struct Gi {
 static void send_viewport(void);
 static void set_scissor(void);
 static Gi gis[GI_N];
+/* What a TMEM load may find each image by, packed (16 bytes an image instead of its 360-byte
+ * record: every load looked through all the records, ~44 cache misses a load on the PSP): the
+ * bytes of its drawn rows (live) or of the rows it had (idle), and, for one only filled so far,
+ * the bytes of that fill. Rebuilt when any of those change (gr_dirty). */
+static struct { uint32_t lo, hi, flo, fhi; } gr[GI_N];
+static int gr_dirty = 1;
 static int n_gi, gi_disabled = -1, gt_replay;
 static uint32_t gt_seq;
 static uint32_t gi_seq;                /* draws into images so far (orders fills and draws) */
@@ -1919,7 +1992,7 @@ static void off_clear(Off* o) {
 }
 static void gi_release(Gi* g) {
     if (g->live) gb_target_free(&g->t);
-    g->live = 0;
+    g->live = 0; gr_dirty = 1;
     if (g->spill) { off_clear(g->spill); g->spill_seq = 0; }
 }
 
@@ -2018,7 +2091,7 @@ static int gi_ensure(Gi* g, int rows) {
         if (bound_gi == g) { gb_target_bind(NULL); bound_gi = NULL; }
         gb_target_free(&g->t);
     }
-    g->t = nt; g->live = 1;
+    g->t = nt; g->live = 1; gr_dirty = 1;
     g->w = (int)g->width < stride ? (int)g->width : stride;
     if (scratch) {                                  /* the depth buffer's memory: its last clear */
         if (keep_w < g->w) gi_fill_px(g, keep_w, 0, g->w, keep, zfill_v);
@@ -2052,6 +2125,7 @@ static Gi* gi_get(uint32_t addr, uint32_t width, uint32_t siz) {
     if (!g) return NULL;
     memset(g, 0, sizeof(*g));
     g->addr = addr; g->width = width; g->bpp = bpp; g->last = off_task;
+    gr_dirty = 1;
     return g;
 }
 
@@ -2073,7 +2147,7 @@ static void gi_fill_px(Gi* g, int x0, int y0, int x1, int y1, uint32_t v) {
     if (x1 > g->w) x1 = g->w;
     if (y1 > g->t.h) y1 = g->t.h;
     if (x0 >= x1 || y0 >= y1) return;
-    if (y1 > g->dhi) g->dhi = y1;
+    if (y1 > g->dhi) { g->dhi = y1; gr_dirty = 1; }
     Gi* keep = bound_gi;
 #ifdef MT_HOST
     if (trace_on) printf("      fill %06X/%d rows %d-%d cols %d-%d with %X\n", (unsigned)g->addr, g->bpp, y0, y1, x0, x1, (unsigned)v);
@@ -2112,7 +2186,7 @@ static void gi_aliases(Gi* g) {
 static void gi_note_fill(Gi* g, int x0, int y0, int x1, int y1, uint32_t v) {
     uint32_t b0 = g->bpp == 2 ? (v >> 8) & 0xFF : v & 0xFF, b1 = v & 0xFF;
     if (x0 <= 0 && x1 >= (int)g->width && b0 == b1 && y1 > y0) {
-        g->fill_seq = ++gi_seq; g->fill_byte = (uint8_t)b0;
+        g->fill_seq = ++gi_seq; g->fill_byte = (uint8_t)b0; gr_dirty = 1;
         g->fill_lo = g->addr + (uint32_t)(y0 < 0 ? 0 : y0) * (uint32_t)gi_rowbytes(g);
         g->fill_hi = g->addr + (uint32_t)y1 * (uint32_t)gi_rowbytes(g);
     }
@@ -2126,7 +2200,7 @@ static int gi_begin(Gi* g, int rows) {
         g->drawn_task = off_task;
         if (g->unread < 0xFFFF) g->unread++;
         if (!g->idle && g->unread >= IDLE_TASKS && g->addr != zimg) {
-            g->idle = 1;
+            g->idle = 1; gr_dirty = 1;
             LOGI(LOG_GFX, "image 0x%06X: drawn for %d frames and never read: not drawn until it is", (unsigned)g->addr, IDLE_TASKS);
             if (bound_gi == g) bind_to(NULL);
             g->rows_hint = g->t.h;
@@ -2138,7 +2212,7 @@ static int gi_begin(Gi* g, int rows) {
     if (!gi_ensure(g, rows)) return 0;
     if (g->based != off_task || g->sig_rows != g->t.h) gi_rebase(g);
     if (rows > g->t.h) rows = g->t.h;
-    if (rows > g->dhi) g->dhi = rows;
+    if (rows > g->dhi) { g->dhi = rows; gr_dirty = 1; }
     bind_to(g);
     if (g->seq != gi_seq) gi_aliases(g);
     g->seq = ++gi_seq;
@@ -2217,16 +2291,29 @@ static void gi_dma_check(void) {
     }
 }
 
+static void gr_build(void) {
+    for (int i = 0; i < n_gi; i++) {
+        const Gi* g = &gis[i];
+        uint32_t rb = (uint32_t)gi_rowbytes(g);
+        gr[i].lo = gr[i].hi = gr[i].flo = gr[i].fhi = 0;
+        if (g->live) { gr[i].lo = g->addr; gr[i].hi = g->addr + (uint32_t)g->dhi * rb; }
+        else if (g->idle) { gr[i].lo = g->addr; gr[i].hi = g->addr + (uint32_t)g->rows_hint * rb; }
+        if (!g->live && !g->used && g->fill_seq) { gr[i].flo = g->fill_lo; gr[i].fhi = g->fill_hi; }
+    }
+    gr_dirty = 0;
+}
 static Gi* gi_src(uint32_t lo, uint32_t hi) {
     lo &= PMASK; hi = lo + (hi - lo);
     gi_dma_check();
+    if (gr_dirty) gr_build();
     Gi* best = NULL;
     for (int i = 0; i < n_gi; i++) {
+        if (hi <= gr[i].lo || lo >= gr[i].hi) continue;
         Gi* g = &gis[i];
         uint32_t rb = (uint32_t)gi_rowbytes(g);
         if (!g->live) {
             if (g->idle && hi > g->addr && lo < g->addr + (uint32_t)g->rows_hint * rb && !(!on_screen && gi_cur == g)) {
-                g->idle = 0; g->unread = 0;
+                g->idle = 0; g->unread = 0; gr_dirty = 1;
                 LOGI(LOG_GFX, "image 0x%06X: read again: drawn again", (unsigned)g->addr);
             }
             continue;
@@ -2269,14 +2356,14 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
     }
     if (!best) {
         for (int i = 0; i < n_gi; i++)              /* a view only filled so far, read: drawn from now on */
-            if (!gis[i].live && !gis[i].used && gis[i].fill_seq && hi > gis[i].fill_lo && lo < gis[i].fill_hi) gis[i].used = 1;
+            if (hi > gr[i].flo && lo < gr[i].fhi && !gis[i].live && !gis[i].used && gis[i].fill_seq) { gis[i].used = 1; gr_dirty = 1; }
         return NULL;
     }
     best->last = off_task;
     /* Read only by a draw into itself (the menus' 32x32 thumbnail of the screen is drawn over
      * itself, and only the game's CPU looks at the result): not a reader that keeps it drawn. */
     if (on_screen || gi_cur != best) best->unread = 0;
-    if (!best->used) { best->used = 1; LOGI(LOG_GFX, "image 0x%06X drawn by the GE is used as a texture", (unsigned)best->addr); }
+    if (!best->used) { best->used = 1; gr_dirty = 1; LOGI(LOG_GFX, "image 0x%06X drawn by the GE is used as a texture", (unsigned)best->addr); }
     return best;
 }
 
@@ -2805,6 +2892,26 @@ static int under_mode_t1(uint32_t* nhi, uint32_t* nlo) {
     return GB_BLEND_ALPHA;
 }
 
+/* How a rectangle mixes the screen under it, worked out on probes (up to ~80 runs of the combiner:
+ * under_mode, then under_mode_fix, then under_mode_t1) once per combiner, cycle type, prim, env and
+ * prim LOD, not for every rectangle: the power shots' glows draw dozens of them a frame, each
+ * probing again (the slowdown when a power is used). */
+typedef struct { uint32_t k[5]; int kind, ub; uint32_t nhi, nlo, fix; } UmEnt;
+static UmEnt um_cache[32];
+static const UmEnt* um_lookup(void) {
+    uint32_t k[5] = { cc_hi | CYCLE_TYPE() << 24 | 1u << 31, cc_lo,
+                      (uint32_t)prim_rgba[0] << 24 | (uint32_t)prim_rgba[1] << 16 | (uint32_t)prim_rgba[2] << 8 | prim_rgba[3],
+                      (uint32_t)env_rgba[0] << 24 | (uint32_t)env_rgba[1] << 16 | (uint32_t)env_rgba[2] << 8 | env_rgba[3], prim_lod };
+    UmEnt* e = &um_cache[((k[0] ^ k[1] * 3u ^ k[2] * 5u ^ k[3] * 7u ^ k[4]) * 2654435761u) >> 27];
+    if (memcmp(e->k, k, sizeof(k)) == 0) { st.under_memo++; return e; }
+    e->nhi = e->nlo = e->fix = 0;
+    if ((e->ub = under_mode()) != 0) e->kind = 1;
+    else if ((e->ub = under_mode_fix(&e->nhi, &e->nlo, &e->fix)) != 0 || (e->ub = under_mode_t1(&e->nhi, &e->nlo)) != 0) e->kind = 2;
+    else e->kind = 0;
+    memcpy(e->k, k, sizeof(k));
+    return e;
+}
+
 /* ---------- rectangles (2D, screen space) ---------- */
 
 static void rect_draw(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured);
@@ -2871,16 +2978,17 @@ static void rect_draw(float x0, float y0, float x1, float y1, int tile, float s0
         return;
     }
     uint32_t keep_hi = cc_hi, keep_lo = cc_lo;
-    uint32_t nhi, nlo, ufix = 0;
+    uint32_t ufix = 0;
     if (textured && cyc == CYC_2 && under_aligned(tile, x0, y0, s0, t0, dsdx, dtdy, flip)) {
-        ub = under_mode();
-        if (ub) {          /* the second cycle becomes COMBINED: what is left is the source */
+        const UmEnt* e = um_lookup();
+        ub = e->ub; ufix = e->fix;
+        if (ub && e->kind == 1) {          /* the second cycle becomes COMBINED: what is left is the source */
             cc_hi = (cc_hi & ~0x1FFu) | 15u << 5 | 31u;
             cc_lo = (cc_lo & ~(0xFu << 24 | 7u << 21 | 7u << 18 | 7u << 6 | 7u << 3 | 7u)) | 15u << 24 | 7u << 21 | 7u << 18 | 7u << 3;
             color_ver++;
             st.under++;
-        } else if ((ub = under_mode_fix(&nhi, &nlo, &ufix)) != 0 || (ub = under_mode_t1(&nhi, &nlo)) != 0) {
-            cc_hi = nhi; cc_lo = nlo;
+        } else if (ub) {
+            cc_hi = e->nhi; cc_lo = e->nlo;
             color_ver++;
             st.under++;
         } else {
@@ -3275,16 +3383,20 @@ static void gi_zfill(float ulx, float uly, float lrx, float lry) {
     }
 }
 
+/* A screen-wide image the TV never showed, once the game has shown its three buffers, is a
+ * picture kept for later (0x238040: the last frame before a transition, flown away as a page over
+ * the next scene): drawn by the CPU as an image, or it would read the live screen (trails). */
+static int target_on_screen(uint32_t addr, uint32_t width, uint32_t siz, uint32_t z) {
+    int shown = vi_is_screen(addr, width * 2 * 8);                    /* the TV's picture starts a few lines in */
+    uint32_t vi_w = g_vi_mode ? rd32(g_vi_mode + 0x08) : 0;            /* the video mode's line width */
+    return addr != z && siz >= 2 && (shown == 1 || (shown < 0 && width >= 300) || (width == vi_w && vi_screens() < 3));
+}
+static void fs_note(uint32_t key);
 static void set_cimg(uint32_t w0, uint32_t w1) {
     flush_batch();
     cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
-    int shown = vi_is_screen(cimg.addr, cimg.width * 2 * 8);   /* the TV's picture starts a few lines in */
-    uint32_t vi_w = g_vi_mode ? rd32(g_vi_mode + 0x08) : 0;            /* the video mode's line width */
-    /* A screen-wide image the TV never showed, once the game has shown its three buffers, is a
-     * picture kept for later (0x238040: the last frame before a transition, flown away as a page
-     * over the next scene): drawn by the CPU as an image, or it would read the live screen (trails). */
-    on_screen = cimg.addr != zimg && cimg.siz >= 2 &&
-                (shown == 1 || (shown < 0 && cimg.width >= 300) || (cimg.width == vi_w && vi_screens() < 3));
+    on_screen = target_on_screen(cimg.addr, cimg.width, cimg.siz, zimg);
+    if (!on_screen && cimg.addr != zimg) fs_note(cimg.addr | (cimg.width & 0x3FF) << 22);
     if (on_screen && cimg.siz == 2) off_note_screen(cimg.addr, cimg.width, cimg.width * 2 * (uint32_t)(n64_h < 240 ? n64_h : 240));
     off_img = NULL; gi_cur = NULL;
     if (!on_screen) {
@@ -3526,6 +3638,81 @@ static void run_dl(uint32_t pc) {
     LOG_N(5, LV_ERROR, LOG_GFX, "display list did not end after 400000 commands");
 }
 
+/* ---------- frames left undrawn (the game kept at its speed) ---------- */
+
+/* When the game runs late (the PSP took longer than a frame for the game and its drawing), a task
+ * is left undrawn, at most two in a row: the TV keeps the frame before. The game's own work is the
+ * same (the renderer never writes its RAM: ad hoc lockstep holds), only fewer frames are shown.
+ * Never a task that draws into an image the last drawn task did not draw into (a transition's or
+ * the pause's snapshot, drawn once and shown for many frames): such a task is always drawn.
+ * Host: MT_FRAMESKIP=force leaves every other task that may go undrawn (tests). */
+#define FS_N 16
+static uint32_t fs_prev[FS_N], fs_cur[FS_N];
+static int fs_nprev = -1, fs_ncur, fs_cur_full, fs_prev_full, fs_run, fs_mode = -1;
+static uint64_t fs_last_us;                      /* the last drawn task's time */
+static void fs_note(uint32_t key) {
+    for (int i = 0; i < fs_ncur; i++) if (fs_cur[i] == key) return;
+    if (fs_ncur < FS_N) fs_cur[fs_ncur++] = key; else fs_cur_full = 1;
+}
+static int fs_known(uint32_t key) {
+    for (int i = 0; i < fs_nprev; i++) if (fs_prev[i] == key) return 1;
+    return 0;
+}
+/* The images the task's display list draws into, every branch followed (G_CULLDL not: more lists
+ * walked, never fewer): 1 when all are the screen, the depth buffer or images the last drawn task
+ * drew into too. */
+static int fs_safe(uint32_t pc) {
+    uint32_t sg[16] = { 0 }, stack[18], half1 = 0, z = zimg;
+    int sp = 0;
+    #define FS_SEG(a) ((sg[((a) >> 24) & 0xF] + ((a) & 0x00FFFFFFu)) & 0x00FFFFFFu)
+    for (uint32_t guard = 0; guard < 400000; guard++) {
+        uint32_t w0 = P32(pc), w1 = P32(pc + 4);
+        pc += 8;
+        switch (w0 >> 24) {
+        case 0x04: if (sp == 0 && half1 == 0) break; pc = FS_SEG(half1); break;
+        case 0xDB: if (((w0 >> 16) & 0xFF) == 0x06) sg[((w0 & 0xFFFF) / 4) & 15] = w1 & 0x00FFFFFFu; break;
+        case 0xDE:
+            if (((w0 >> 16) & 0xFF) == 0) { if (sp >= 18) return 0; stack[sp++] = pc; }
+            pc = FS_SEG(w1);
+            break;
+        case 0xDF: if (sp == 0) return 1; pc = stack[--sp]; break;
+        case 0xE1: half1 = w1; break;
+        case 0xE4: case 0xE5: pc += 16; break;
+        case 0xFE: z = FS_SEG(w1); break;
+        case 0xFF: {
+            uint32_t a = FS_SEG(w1), w = (w0 & 0xFFF) + 1;
+            if (a != z && !target_on_screen(a, w, (w0 >> 19) & 3, z) && !fs_known(a | (w & 0x3FF) << 22)) return 0;
+            break;
+        }
+        default: break;
+        }
+    }
+    #undef FS_SEG
+    return 0;
+}
+static int fs_skip(uint32_t dl) {
+    if (fs_mode < 0) {
+#ifdef MT_HOST
+        const char* e = getenv("MT_FRAMESKIP");
+        fs_mode = e && !strcmp(e, "force") ? 2 : 0;
+#else
+        fs_mode = 1;
+#endif
+        if (fs_mode) LOGI(LOG_GFX, "frames left undrawn when the game runs late (%s)", fs_mode == 2 ? "every other one that may go: test" : "at most two in a row");
+    }
+    if (!fs_mode || fs_nprev < 0 || fs_prev_full || frame_open || fs_run >= 2) return 0;
+    if (fs_mode == 1) {
+        if (fs_last_us < 12000) return 0;            /* a quick frame: little to gain */
+        if (sched_late_us() < 8000) return 0;        /* on time */
+    } else if (fs_run >= 1) return 0;
+    return fs_safe(dl);
+}
+static void fs_drawn(uint64_t us) {
+    memcpy(fs_prev, fs_cur, sizeof(fs_prev));
+    fs_nprev = fs_ncur; fs_prev_full = fs_cur_full;
+    fs_ncur = 0; fs_cur_full = 0; fs_run = 0; fs_last_us = us;
+}
+
 /* ---------- tasks ---------- */
 
 static void reset_rsp(void) {
@@ -3557,6 +3744,12 @@ void gfx_run_task(uint32_t task) {
     uint64_t t0 = plat_time_us();
     g_gfx_phase = GPH_DL;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
+    if (fs_skip(dl)) {
+        fs_run++; st.skipped++;
+        st.skip_us += plat_time_us() - t0;
+        g_gfx_phase = GPH_NONE;
+        return;
+    }
     aspect_update();
     if (!frame_open) {
         g_gfx_phase = GPH_GE;
@@ -3648,10 +3841,29 @@ void gfx_run_task(uint32_t task) {
     }
     st.tasks++;
     st.us += plat_time_us() - t0;
+    fs_drawn(plat_time_us() - t0);
     g_gfx_phase = GPH_NONE;
 }
 
 int gfx_active(void) { return inited && !init_failed; }
+
+/* The 4:3 picture's width over the screen's in wide mode (0.756 on the PSP), a little less so the
+ * test keeps what is right at the edges: 1 when the 3D is shown 4:3 or stretched. Fixed for the
+ * whole run (read by the game thread: no renderer state, the same on both PSPs). */
+float gfx_cull_x_scale(void) {
+    static float k;
+    if (k == 0) {
+        int a = ASPECT_WIDE;
+#ifdef MT_HOST
+        const char* e = getenv("MT_ASPECT");
+        if (e) a = !strcmp(e, "43") ? ASPECT_43 : !strcmp(e, "stretch") ? ASPECT_STRETCH : ASPECT_WIDE;
+#endif
+        k = a == ASPECT_WIDE ? (float)GB_H * (4.0f / 3.0f) / (float)GB_W * 0.97f : 1.0f;
+        if (k > 1.0f) k = 1.0f;
+        LOGI(LOG_GFX, "the game's visibility test widened for the wide screen: horizontal factor x %.3f", (double)k);
+    }
+    return k;
+}
 
 void gfx_report(void) {
     if (!st.tasks) return;
@@ -3673,7 +3885,8 @@ void gfx_report(void) {
          (unsigned)(st.tex_frame_peak >> 10), (unsigned)((1u << POOL_ORDER) >> 10), (unsigned)(st.tex_frame_new >> 10),
          (unsigned)st.tex_ring, (unsigned)(st.ring_bytes >> 10), (unsigned)st.ring_waits);
     if (st.under || st.under_missed)
-        LOGI(LOG_PERF, "GFX effects that mix the screen under them: %u drawn with GE blending, %u not drawn yet", (unsigned)st.under, (unsigned)st.under_missed);
+        LOGI(LOG_PERF, "GFX effects that mix the screen under them: %u drawn with GE blending (%u with the mix already worked out), %u not drawn yet",
+             (unsigned)st.under, (unsigned)st.under_memo, (unsigned)st.under_missed);
     if (st.rb_px) LOGI(LOG_PERF, "GFX pixels the game copied from the screen: %u (the GE finished early for it %u times)", (unsigned)st.rb_px, (unsigned)gb_mid_syncs);
     if (st.scr_rows) LOGI(LOG_PERF, "GFX screen lines copied onto the screen: %u drawn by the GE straight from the picture, %u loads also copied into TMEM for the CPU",
                           (unsigned)st.scr_rows, (unsigned)st.scr_fills);
@@ -3692,6 +3905,8 @@ void gfx_report(void) {
         LOGI(LOG_PERF, "GFX work left out: %u rectangles into images nothing reads, %u vertices of 3D drawn into images (not transformed), %u screen triangles that used one of those vertices; %u partial depth fills, %u full-width pictures carried to the wide screen's edges",
              (unsigned)st.off_idle_rects, (unsigned)st.vtx_hidden, (unsigned)st.stale_tris, (unsigned)st.depth_fills, (unsigned)st.wide_rects);
     if (st.past_end) LOGI(LOG_PERF, "GFX texture bytes loaded from past the end of the 4 MB of RAM (read as zeros, as on the console): %u", (unsigned)st.past_end);
+    if (st.skipped) LOGI(LOG_PERF, "GFX frames left undrawn to keep the game at its speed: %u (the TV kept the frame before; %u.%u ms to decide)",
+                         (unsigned)st.skipped, (unsigned)(st.skip_us / 1000), (unsigned)(st.skip_us / 100 % 10));
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
          (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),

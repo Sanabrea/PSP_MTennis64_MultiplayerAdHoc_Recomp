@@ -135,6 +135,14 @@ static struct { uint32_t addr, mq, msg; uint64_t fire, interval; int active; } t
 static uint64_t real_base;          /* real time of VI 0 for pacing */
 static uint32_t vi_since_run;       /* retraces with no game thread able to run */
 
+/* How far real time is past the current VI's time, in microseconds (0: on time or ahead, or not
+ * paced): the renderer leaves a frame undrawn when the game runs late. */
+int64_t sched_late_us(void) {
+    if (plat_unpaced() || !real_base) return 0;
+    uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
+    return now > target ? (int64_t)(now - target) : 0;
+}
+
 static void advance_time(void) {
     uint64_t next = vi_next;
     for (int i = 0; i < MAX_TIMERS; i++) if (timers[i].active && timers[i].fire < next) next = timers[i].fire;

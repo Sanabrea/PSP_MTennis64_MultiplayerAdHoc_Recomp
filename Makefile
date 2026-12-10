@@ -51,6 +51,13 @@ PSP_PROF_FLAGS  := -finstrument-functions -finstrument-functions-exclude-file-li
 HOST_PROF_FLAGS := -finstrument-functions-after-inlining
 RT_FLAGS  += -DMT_PROF=1
 endif
+# The renderer's own functions too (the PSP's log split its time only by phase): every function of
+# src/gfx.c except the tiny inline helpers (each hook costs about as much as they do).
+ifeq ($(PROF),1)
+GFX_PROF_FLAGS := -finstrument-functions -finstrument-functions-exclude-file-list=include/,pspsdk,/psp/ \
+                  -finstrument-functions-exclude-function-list=P32,P16,P8,chk,f2b,npow2,gi_rowbytes,tl_over,push3,emit,ge_index,to5551,c5551,rgba,T32,T8,map_x,map_y,for_rect_tile,gi_cur_idle,fnv_words,vfpu_xform,fs_known,scr_slot,is_screen_addr,texel,cc_pixel,vtx_codes,plane_dist
+$(PSP_OUT)/rt/gfx.o: RT_FLAGS += $(GFX_PROF_FLAGS)
+endif
 
 # ---------------------------------------------------------------- PSP
 PSP_CC   := $(PSPDEV)/bin/psp-gcc

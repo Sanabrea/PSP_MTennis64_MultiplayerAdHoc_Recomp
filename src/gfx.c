@@ -1019,6 +1019,13 @@ static void blender(int* blend, int* alpha_test, int* alpha_ref) {
         *blend = 0; *alpha_test = 1; *alpha_ref = 0x1F;
         return;
     }
+    /* Coverage times alpha (CVG_X_ALPHA without ALPHA_CVG_SEL or FORCE_BL: the pause menu's
+     * selected icon, its colour written on coverage overflow): the same, the texels under 1/8
+     * alpha are no coverage and leave the screen as it was (they were a white square). */
+    if (!(l & 0x4000) && !(l & 0x2000) && (l & 0x1000) && p == 0 && a == 0 && m == 1 && b <= 1) {
+        *blend = 0; *alpha_test = 1; *alpha_ref = 0x1F;
+        return;
+    }
     if ((l & 3) == 1) { *alpha_test = 1; *alpha_ref = blend_rgba[3] ? blend_rgba[3] - 1 : 0; }
     else if (!*blend && (l & 0x1000) && (l & 0x2000)) { *alpha_test = 1; *alpha_ref = 0x3F; }   /* texture edge */
     else if (*blend) { *alpha_test = 1; *alpha_ref = 0; }

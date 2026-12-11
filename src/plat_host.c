@@ -157,6 +157,7 @@ void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
 }
 uint32_t plat_me_wait(void* arg, uint32_t size) { (void)arg; (void)size; return 0; }
 uint32_t plat_me_last_us(void) { return me_last; }
+uint32_t plat_me_ticks_per_ms(void) { return 0; }
 int plat_me_async(void) { return 0; }
 const char* plat_me_name(void) { return "Mac"; }
 

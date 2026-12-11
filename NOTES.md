@@ -406,10 +406,11 @@ exhibition; no HOME menu, switched off) and showed noise once at the VS screen. 
   samples, each reloading the state the chunk before saved: reads must see the task's own earlier
   writes. Without that (first version) the state was stale and the sound had ~1,400 clicks a
   minute; now 0-1.
-- **Determinism for ad hoc (depth 3).** A task's completion reaches the game at once, as before;
-  its writes go into RAM when the game starts the task three later (the same emulated moment on
-  every machine, whatever the Media Engine's speed), and the next two tasks see them through
-  overlays (older first). Everything a task reads is copied by the CPU when the task starts
+- **Determinism for ad hoc (depth 3; 5 since the fccb1f4 test, below).** A task's completion
+  reaches the game at once, as before; its writes go into RAM when the game starts the task three
+  (now five) later (the same emulated moment on every machine, whatever the Media Engine's speed),
+  and the tasks in between see them through overlays (older first). Depth 5 leaves the RAM hashes
+  of all six earlier scenes identical to depth 3's. Everything a task reads is copied by the CPU when the task starts
   (~16 KB: the command list is rebuilt in place for the next task, decoder states are reset
   within 1-3 tasks): with the copy, 0 bytes the task read changed under it at lags 1-3
   (`MT_AUDIO_RACE`). Depth 0 to 3 give the same RAM and sound in the attract scene; in the other
@@ -461,10 +462,81 @@ exhibition; no HOME menu, switched off) and showed noise once at the VS screen. 
   unpaced run (52 of 52 windows). New `tools/mac-check/baseline` from this build (the audio now
   writes RAM and the AI sizes buffers as on the console).
 
+## PSP test of fccb1f4: sound works; doubles slow, VS noise every time, frozen exit (2026-12-11)
+
+The user: the sound works. Exhibition (and a little the cup) got slow once in doubles; Bowser in
+doubles stays smooth. The VS screen now always shows noise (in the texts and the dividing light).
+The profiling build froze the whole PSP when the Bowser match ended (it switched itself off later).
+
+- **Why doubles got slow: the Media Engine was saturated, and the simulation did not know.** The
+  PSP's attract log (3f5f8b07; RAM hashes identical to the Mac's through VI 1500) sampled jobs of
+  5.3-5.8 ms in light windows, then 14-47 ms (a backlog), and the game waited for the audio 223 ms
+  (VI 1200) and 762 ms (VI 1500) every 5 s. The cost model guessed 4-6 ms a task ("a third of its
+  time"): the real jobs took 2.0-2.25x its per-unit estimates, plus the overlays, which looked at
+  every write of the two tasks before for each DMA row (60-88k a task, ~0.03 us each). The
+  sampling itself (the CPU waited for every 300th job, up to 47 ms) added hitches. With the model
+  refitted (`MT_SIM_ME=old` prices fccb1f4's code: VI 1500 waits 1259 ms, as the PSP's backlog)
+  the simulation reproduces the slowness; doubles have 300-340 commands, 400-650 ADPCM frames and
+  ~1000 resample and envelope groups a task.
+- **Fixes, every one bit-exact (`MT_AUDIO=check`: 0 differences in singles, doubles, cup doubles
+  and attract, 240 windows):** an index of each task's writes by 256-byte piece (190-350 looked at
+  a task instead of 60-88k); the kernels rewritten for the PSP's compiler (ADPCM 0.49x the
+  instructions; the resampler reads a plain copy of its window also in place when the output
+  trails the input at pitch >= 1, 94-97% of groups instead of ~75%, and drops the inner clamps the
+  game's filter table cannot reach, 41 instructions an output instead of 53; the envelope at gain
+  0 checks 8 samples with 5 instructions a word; the mixer by words); DMEM in the Media Engine's
+  own memory; no sampling wait (each job counts its own CP0 cycles, per kind of work, for the
+  log); and five tasks of room instead of three (the game starts 3-4 audio tasks in a row when a
+  drawn frame takes ~60 ms: in the simulated doubles the waits went from 1.2 s to 0.2 s in 4.5
+  minutes). The Media Engine's queue has 8 slots now (4 could not hold 5 tasks: the game would
+  have waited, or a slot been reused); `mt_me.prx` and the EBOOT check each other's version.
+- **A boot bench on the Media Engine** (log BOOT line): its Count rate, an instruction, a
+  multiply, loads and stores to main RAM and its own memory. The model's 2.25x is a fit, not a
+  measure: the next PSP log's per-kernel counts refit `audio.c`'s constants.
+- **The VS noise:** the doubles VS logo is a CI texture the game loads (by blocks of width 1) from
+  memory that was its third screen 12 VIs before; the renderer still took that address for a
+  screen and read the GE's last picture of it. A load now reads a screen's picture only when it
+  reads it as that screen (the texture as wide as the screen). 9cc7098 shows the noise blocks in
+  that frame on the Mac (VI 13510 of the doubles script); now the logo is clean. Every 10 VIs of
+  both doubles VS screens are in `tools/mac-check` and `tools/psp-sim` (look at them).
+- **The frozen exit:** the Media Engine's control line shared its 64-byte cache line with a
+  variable the CPU writes (cached), so a write-back could undo what the uncached side wrote; the
+  EBOOT could also end while the Media Engine still ran its code. The line is a whole cache line
+  now (checked at compile time) and the EBOOT waits (300 ms at most) until the Media Engine says it
+  left for its parking loop in its own memory.
+- **The main CPU's part of the audio halved (~540 to ~290 us a task, simulated).** With the
+  Media Engine fixed, cup doubles still showed frames ~30 ms later than 9cc7098 (114 against 84
+  ms): with no main-CPU cost the simulation matched 9cc7098. That cost is the copies: what a task
+  reads at its start (16.9 KB) and its writes into RAM five tasks later (16.9 KB). Most of it is
+  the reverb's 8 KB delay line, which every task writes in pieces and the next four tasks read
+  and write again. Each task's writes are now known from its list (SAVEBUFF and the three
+  states; checked when it is applied), a map keeps the newest task that writes each 16 bytes (and
+  counts, for each write, the pieces a later write takes over, so applying needs no pass over the
+  map), and the main CPU skips what an in-flight task serves or rewrites: 9.7 KB in, 2.1 KB out
+  (only the AI buffers) a task, ~1800 map pieces set or looked at (modelled at 0.04 / 0.03 us). The RAM at every hash and the sound (the Mac's WAV) are byte-identical to
+  copying everything. The log splits the main CPU's time per task now (to refit the 80 us base and
+  14 us/KB on the PSP).
+- **The gates cover every mode now.** `tools/psp-sim` plays exhibition, doubles, cup, cup doubles,
+  Bowser, Ring Shot and Piranha (4 at a time) and also fails when the audio keeps the Media Engine
+  over 60% busy in any window or the game waits for it over 20 ms a window. Doubles and cup carry
+  9cc7098's numbers (the last build without audio) as their standard. `tools/mac-check` has the
+  three new scenes too. `tools/psp-mem/check.sh` predicts the PSP's free memory while playing
+  from the EBOOT's size against fccb1f4's (6512 KB measured) and fails under 4 MB (room for ad
+  hoc).
+- **Simulated results of this build (`tools/psp-sim`, all at the standard):** exhibition 5044
+  ms/300 VIs, 90.8 frames shown (91.8-92.7 in other runs; 95.1 with no audio, 96.9 for 9cc7098),
+  delay 90 ms; doubles 5500, 72.6, 130 ms; cup 5018, 95.9, 85 ms; cup doubles 5098, 75.5, 104
+  ms; Bowser 4996, 109.8, 75 ms; Ring Shot 4993, 75.1, 78 ms; Piranha 4997, 72.4, 120 ms. Media
+  Engine at most 58% busy in a window (cup doubles' longest task 11.7 ms); main CPU 270-333 us a
+  audio task; the game waits for the audio 10-180 ms in 4-6 minutes. What is left of the gap to
+  9cc7098 is the main CPU's copies (~1.3 frames shown a window per 100 us a task); the 80 us base
+  (cache upkeep of the 90 KB job, parsing) is a fit: the PSP log's split refits it next.
+  `tools/psp-mem/check.sh`: 6258 KB free expected while playing.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
 2. Renderer speed from the next PSP profile (split by function now): the per-command and per-load bookkeeping, the texture lookup, lighting on the VFPU; the 128 screen-row loads a frame into the idle 32x32 thumbnail. Measure the native float routines (`prof_report.py --compare` against the 1a7c2e5 profile).
 3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
-4. Audio: tune the stretch on PSP logs; refit the Media Engine cost model (`audio.c`: ME_US_*, and the main CPU's 20 us + 5 us/KB copied) from them. The simulation puts the Media Engine at 4.1-6.3 ms a task (a third of its time) and the main CPU at 170-265 us a task; "waited for it" should stay at a few ms a window.
+4. Audio: refit the Media Engine's cost per kind of work (`audio.c`: ME_K, ME_US_*, me_new) from the next PSP log's Count lines and bench; tune the stretch on PSP logs.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

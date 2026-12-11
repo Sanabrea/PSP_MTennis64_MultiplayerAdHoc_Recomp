@@ -3,3 +3,7 @@ exhibition 12 5041 97.1 0.985 84 35.7
 bowser 6 4999 113.0 0.975 71 29.3
 ringshot 9 5001 75.1 0.987 69 43.4
 piranha 10 5022 73.6 0.947 119 46.5
+# doubles, cup and cup doubles (added 2026-12-11): the same runs with 9cc7098, shadows and no sound yet
+doubles 21 5383 74.1 0.945 127 50.3
+cup 14 5011 102.1 0.968 77 32.6
+cupdoubles 30 5071 76.0 0.974 84 44.8

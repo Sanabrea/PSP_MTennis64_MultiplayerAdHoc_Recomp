@@ -26,7 +26,7 @@ static void me_dcache_wbinv_all(void) {
 /* Runs on the ME until the EBOOT clears init. */
 static void me_loop(volatile struct MeCtl* m) __attribute__((noinline, noreturn));
 static void me_loop(volatile struct MeCtl* m) {
-    unsigned int idle = 0, fcsr;
+    unsigned int fcsr;
     __asm__ volatile ("cfc1 %0, $31" : "=r"(fcsr));          /* no FPU exception traps */
     fcsr &= ~0x00000F80u;
     __asm__ volatile ("ctc1 %0, $31" : : "r"(fcsr));
@@ -34,16 +34,17 @@ static void me_loop(volatile struct MeCtl* m) {
         unsigned int d = m->done;
         if (m->req == d) {
             for (int i = 0; i < 64; i++) __asm__ volatile ("nop");
-            if ((++idle & 1023u) == 0) m->spins = m->spins + 1;
             continue;
         }
-        unsigned int s = (d + 1) & 3;
+        unsigned int s = (d + 1) & 7;
         me_dcache_wbinv_all();
-        ((void (*)(void*))m->func[s])((void*)m->arg[s]);
+        ((void (*)(void*))m->func)((void*)m->arg[s]);
         me_dcache_wbinv_all();
         __asm__ volatile ("sync");
         m->done = d + 1;
     }
+    m->parked = 1;                                            /* the EBOOT may exit now */
+    __asm__ volatile ("sync");
     ((void (*)(void))0xbfc00700u)();                          /* park in the ME's own memory */
     for (;;) { }
 }
@@ -67,6 +68,7 @@ static void me_boot(volatile struct MeCtl* m) {
     n = (int)((me_park_end - me_park + 3) / 4);
     for (int i = 0; i < n; i++) dst[i] = src[i];
     m->done = m->req;                       /* jobs queued before a reset are lost: the EBOOT redoes them */
+    m->parked = 0;
     *(volatile unsigned int*)0xbfc00600u = (unsigned int)me_loop;
     *(volatile unsigned int*)0xbfc00604u = (unsigned int)m;
     cpu_dcache_wbinv_all();
@@ -75,7 +77,7 @@ static void me_boot(volatile struct MeCtl* m) {
     sceSysregMeBusClockEnable();
     sceSysregMeResetDisable();
     sceSysregVmeResetDisable();
-    m->boot_status = 1;
+    m->boot_status = ME_PRX_VERSION;
 }
 
 /* A resume resets the ME (RAM is kept). The EBOOT asks from user mode; this kernel thread obeys. */

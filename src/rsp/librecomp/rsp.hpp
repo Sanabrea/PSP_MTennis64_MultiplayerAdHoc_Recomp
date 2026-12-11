@@ -19,7 +19,7 @@
 
 enum class RspExitReason { Invalid, Broke, ImemOverrun, UnhandledJumpTarget, Unsupported };
 
-extern "C" uint8_t rsp_dmem[4096];
+#include "../../audio_rsp.h"   /* rsp_dmem */
 /* DMEM in the layout of the game's RAM (g_rdram): byte a at rsp_dmem[a ^ 3], so DMA is a copy of
  * 32-bit words and an even address's 16-bit sample is a native int16 at rsp_dmem + (a ^ 2). */
 #define DMB(a) rsp_dmem[((a) & 0xFFF) ^ 3]

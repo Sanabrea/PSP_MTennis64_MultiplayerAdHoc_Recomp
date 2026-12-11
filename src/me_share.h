@@ -2,8 +2,9 @@
  * kernel mode), whose loop runs on the Media Engine: one 64-byte cache line, only ever used through
  * the uncached alias (address | 0x40000000) on both sides, so it needs no cache maintenance.
  *
- * Jobs are queued: the CPU fills slot (seq & 3) and then sets req = seq; the Media Engine runs them in
- * order and sets done = seq after each (at most 3 waiting). Plain C, no SDK types: both builds use it. */
+ * Jobs are queued: the CPU fills slot (seq & 7) and then sets req = seq; the Media Engine runs them in
+ * order, calling func(arg[slot]), and sets done = seq after each (at most 7 waiting: audio.c keeps up
+ * to 5 tasks in flight). Plain C, no SDK types: both builds use it. */
 #ifndef ME_SHARE_H
 #define ME_SHARE_H
 
@@ -11,17 +12,20 @@ struct MeCtl {
     volatile unsigned int init;         /* the Media Engine's loop runs while this is set */
     volatile unsigned int req;          /* CPU: jobs queued so far */
     volatile unsigned int done;         /* ME: jobs finished so far */
-    volatile unsigned int func[4];      /* void (*)(void*): EBOOT code the ME calls */
-    volatile unsigned int arg[4];
-    volatile unsigned int boot_status;  /* PRX: 1 booted */
-    volatile unsigned int spins;        /* ME: +1 per 1024 idle polls */
+    volatile unsigned int func;         /* void (*)(void*): EBOOT code the ME calls for every job */
+    volatile unsigned int arg[8];       /* job seq's argument in slot seq & 7 */
+    volatile unsigned int boot_status;  /* PRX: ME_PRX_VERSION once booted */
     volatile unsigned int reboot_req;   /* CPU -> PRX: boot the ME again (after a resume) */
     volatile unsigned int reboot_done;  /* PRX: reboot_req served */
-};
+    volatile unsigned int parked;       /* ME: 1 once it left the EBOOT's code for good (init cleared) */
+};                                      /* 16 words: a whole 64-byte line, nothing else in it */
 
 /* What mt_me.prx looks for in the EBOOT's memory (ARK passes a kernel module no arguments): these
  * four words, 16-byte aligned, then the uncached address of the MeCtl and its complement (a copy
  * of the block made before the EBOOT filled it in is skipped). */
+/* boot_status once mt_me.prx started the ME: the layout above (2: 8 slots, func, parked). An
+ * mt_me.prx from another build writes another value and the EBOOT does not use it. */
+#define ME_PRX_VERSION 2u
 #define ME_MAGIC0 0x4D54454Du   /* "MTEM" */
 #define ME_MAGIC1 0x4C494E45u
 #define ME_MAGIC2 0x5F4D4554u

@@ -36,7 +36,8 @@ int plat_flipper_start(void (*fn)(void*));
 void plat_me_init(void);                     /* at boot, after the log */
 void plat_me_start(void (*fn)(void*), void* arg, uint32_t size);
 uint32_t plat_me_wait(void* arg, uint32_t size);   /* waits for it; then arg's lines are fresh; us waited */
-uint32_t plat_me_last_us(void);              /* the last job's time on the Media Engine (0: unknown) */
+uint32_t plat_me_last_us(void);              /* the last job's time on the main CPU (0: it ran on the Media Engine) */
+uint32_t plat_me_ticks_per_ms(void);         /* the Media Engine's CP0 Count per ms (0: unknown, or no ME) */
 int plat_me_async(void);                     /* 1: jobs run beside the main CPU (0: in plat_me_start) */
 const char* plat_me_name(void);              /* where jobs run, for the log */
 /* Sound out: 16-bit stereo frames as the game's RAM holds them (one 32-bit word each, left in the

@@ -1,0 +1,5 @@
+# build  mt.elf_bytes(psp-size dec)  free_KB_while_playing(PSP log)  minimum_free_KB
+# fccb1f4 on the PSP (log 3f5f8b07, 2026-12-11): 8560 KB free after loading, then the 2048 KB
+# texture cache: 6512 KB free while playing. 4096 KB are kept free for ad hoc (the PSP's network
+# modules and buffers) and for safety.
+fccb1f4 8661412 6512 4096

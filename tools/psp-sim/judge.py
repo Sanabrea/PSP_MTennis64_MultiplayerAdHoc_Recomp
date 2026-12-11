@@ -4,8 +4,21 @@ import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from windows import windows
 
-SCENES = ['exhibition', 'bowser', 'ringshot', 'piranha']
-PACED = {'exhibition': 12000, 'bowser': 10200, 'ringshot': 10800, 'piranha': 9600}
+SCENES = os.environ.get('SCENES', 'exhibition doubles cup cupdoubles bowser ringshot piranha').split()
+PACED = {'exhibition': 12000, 'doubles': 13300, 'cup': 11400, 'cupdoubles': 10800, 'bowser': 10200, 'ringshot': 10800, 'piranha': 9600}
+# The audio's margin: the Media Engine busy at most ME_SHARE of the time in any window (its time is
+# an estimate until the PSP's own counts refit it), and the game never waiting for it.
+ME_SHARE = 0.60
+FRAME_US = 1e6 / 60
+
+def audio(path, first):
+    """per window after `first`: (VI, ME us per task, max, main CPU us per task, waits, ms waited)"""
+    out = []
+    for line in open(path, errors='replace'):
+        m = re.search(r' f0*(\d+) T\d+\s+PERF audio: (\d+) tasks on the \S+(?: \S+)?, (\d+) us each \(max (\d+)\).*?main CPU (\d+) us each, waited for it (\d+) times \(([\d.]+) ms\)', line)
+        if m and int(m.group(1)) >= first and int(m.group(2)) >= 200:
+            out.append((int(m.group(1)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6)), float(m.group(7))))
+    return out
 
 def motion(path):
     """per window: frames on screen, moved at the game's speed, delay after their game time (ms)"""
@@ -74,6 +87,15 @@ def main():
             if r['delay'] > t['delay'] * 1.15 + 10: why.append('more delay')
             if why: bad.append('%s: %s' % (s, ', '.join(why)))
         print(line)
+        au = audio(os.path.join(d, s, 'log.txt'), PACED[s] + 300)
+        if au:
+            worst = max(au, key=lambda x: x[1])
+            waited = sum(x[5] for x in au)
+            print('           audio: Media Engine %4.1f ms a task on average, %4.1f in the heaviest window (VI %d; %2.0f%% busy), longest task %4.1f; main CPU %3.0f us a task; game waited %d times, %.0f ms' % (
+                sum(x[1] for x in au) / len(au) / 1000, worst[1] / 1000, worst[0], 100 * worst[1] / FRAME_US, max(x[2] for x in au) / 1000,
+                sum(x[3] for x in au) / len(au), sum(x[4] for x in au), waited))
+            if worst[1] > ME_SHARE * FRAME_US: bad.append('%s: audio keeps the Media Engine %.0f%% busy (over %.0f%%)' % (s, 100 * worst[1] / FRAME_US, 100 * ME_SHARE))
+            if waited > 20 * len(au): bad.append('%s: the game waited %.0f ms for the audio' % (s, waited))
     if bad:
         for b in bad: print('  FAIL', b)
         print('PSP SIMULATION BELOW THE STANDARD')

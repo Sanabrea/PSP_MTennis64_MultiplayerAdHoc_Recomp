@@ -214,6 +214,7 @@ static struct {
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
              gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2, gi_scis_clamped, gi_mirror;
+    uint32_t scr_other, scr_other_rows;   /* copies of another screen whose last picture holds a different N64 frame */
     uint32_t mo_n, mo_even, mo_fast, mo_slow, mo_lat_max;
     uint64_t us, skip_us, mo_lat;
 } st;
@@ -1436,7 +1437,11 @@ static int scr_slot(uint32_t a) {
         if (a >= scr_lo[i] && a < scr_hi[i] && off_task - scr_task[i] < SCR_STALE) return i;
     return -1;
 }
-static int is_screen_addr(uint32_t a) { return scr_slot(a) >= 0; }
+/* A load from a screen reads the picture only when it reads it as that screen (the texture image
+ * as wide as the screen). Memory the game stopped using as a screen holds its textures for a while
+ * before SCR_STALE runs out (the doubles VS logo, a CI image loaded by blocks of width 1, 12 VIs
+ * after the third screen was let go): those come from the RAM. */
+static int screen_load(uint32_t a) { int i = scr_slot(a); return i >= 0 && timg.width == scr_w[i]; }
 static void off_note_screen(uint32_t addr, uint32_t width, uint32_t bytes) {
     cur_scr = addr;
     int k = 0;
@@ -1455,12 +1460,17 @@ static void off_note_screen(uint32_t addr, uint32_t width, uint32_t bytes) {
  * last frame shown. Loads of the screen for a draw onto that same screen are left alone: "the
  * screen under a rectangle" turns those into GE blending. */
 static void flush_batch(void);
+static uint32_t pic_scr;                /* the N64 screen the last finished picture (gb_shown) holds */
+static void scr_other_note(uint32_t src) {
+    int j = scr_slot(src & PMASK);
+    if (j >= 0 && scr_lo[j] != pic_scr) st.scr_other++;
+}
 static const void* rb_px;               /* the picture read (gb_picture_psm's format); NULL: no readback for this load */
 static int rb_stride;
 static int rb_begin(uint32_t src) {
     if (sl_replay) { rb_px = sl.px; rb_stride = sl.stride; return 1; }
     rb_px = NULL;
-    if (!is_screen_addr(src & PMASK) || timg.siz != 2) return 0;
+    if (!screen_load(src & PMASK) || timg.siz != 2) return 0;
     /* only for a draw that will happen: into an image drawn here, or a copy onto the screen */
     if (on_screen ? timg.addr == cimg.addr : (!gi_cur || gi_cur_idle()) && (!off_img || off_img->skip || off_img->idle)) return 0;
     int i = scr_slot(cur_scr);
@@ -1471,7 +1481,7 @@ static int rb_begin(uint32_t src) {
         rb_px = gb_drawn(&rb_stride);
         g_gfx_phase = ph;
     }
-    else rb_px = gb_shown(&rb_stride);
+    else { rb_px = gb_shown(&rb_stride); scr_other_note(src); }
     return rb_px != NULL;
 }
 /* A run of n pixels from pa (within one line of a screen): RGBA5551 into out. */
@@ -3217,12 +3227,12 @@ static void load_block(uint32_t w0, uint32_t w1) {
     gt_written(dst, dst + words * 8);
     tl_trim(dst, dst + words * 8, 0);
     if (gt_load(1, w0, w1, src, words * 8, dst, dst + words * 8, 0, 0)) { PHASE_END(); return; }
-    if (on_screen && timg.addr == cimg.addr && is_screen_addr(src & PMASK)) {
+    if (on_screen && timg.addr == cimg.addr && screen_load(src & PMASK)) {
         /* the picture under a rectangle: drawn with GE blending, the RAM copy is never drawn */
         tmem_from_screen = 1; tmem_mark(dst, dst + words * 8, 0); tmem_gen++; PHASE_END(); return;
     }
     int rb = rb_begin(src);
-    tmem_from_screen = is_screen_addr(src & PMASK) && !rb;
+    tmem_from_screen = screen_load(src & PMASK) && !rb;
     tmem_mark(dst, dst + words * 8, rb || off_overlaps(src, words * 8));
     if (!rb && !tmem_from_screen && !gt_replay && !(src & 3) && src + words * 8 <= RDRAM_SIZE && dst + words * 8 <= 4096 &&
         !off_overlaps(src, words * 8) && tl_enabled()) {
@@ -3291,18 +3301,19 @@ static void load_tile(uint32_t w0, uint32_t w1) {
             return;
         }
     }
-    if (on_screen && timg.addr == cimg.addr && is_screen_addr(first & PMASK)) {
+    if (on_screen && timg.addr == cimg.addr && screen_load(first & PMASK)) {
         under_load(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, t, x0, y0);   /* as below: GE blending */
         tmem_from_screen = 1; tmem_mark(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, 0); tmem_gen++; PHASE_END(); return;
     }
     /* Rows of the screen drawn into an image the GE draws (the floor under the smash star, glows):
      * the GE textures them from its picture, in order after what it drew before: no wait. */
-    if (!on_screen && gi_cur && !gi_cur_idle() && !sl_replay && siz == 2 && timg.siz == 2 && is_screen_addr(first & PMASK) &&
+    if (!on_screen && gi_cur && !gi_cur_idle() && !sl_replay && siz == 2 && timg.siz == 2 && screen_load(first & PMASK) &&
         rowbytes == ((x1 - x0 + 1) << 1) && t->tmem * 8 + (y1 - y0 + 1) * stride <= 4096) {
         int sc = scr_slot(first & PMASK & ~1u), ps = 0;
         uint32_t k = sc >= 0 ? ((first & PMASK & ~1u) - scr_lo[sc]) >> 1 : 0;
         const void* px = sc >= 0 && scr_w[sc] == timg.width && k % scr_w[sc] + (x1 - x0 + 1) <= scr_w[sc] ?
                              gb_picture(sc == scr_slot(cur_scr), &ps) : NULL;
+        if (px && sc != scr_slot(cur_scr) && scr_lo[sc] != pic_scr) { st.scr_other++; st.scr_other_rows += y1 - y0 + 1; }
         if (px) {
             sl.on = 1; sl.ti = (int)((w1 >> 24) & 7); sl.lw = (int)(x1 - x0 + 1); sl.lh = (int)(y1 - y0 + 1);
             sl.lo = t->tmem * 8; sl.hi = sl.lo + (y1 - y0 + 1) * stride; sl.w0 = w0; sl.w1 = w1;
@@ -3339,7 +3350,7 @@ static void load_tile(uint32_t w0, uint32_t w1) {
         }
     }
     int shadow = rb || off_overlaps(first, last - first);
-    tmem_from_screen = is_screen_addr(first & PMASK) && !rb;
+    tmem_from_screen = screen_load(first & PMASK) && !rb;
     under_load(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, t, x0, y0);
     tmem_mark(t->tmem * 8, t->tmem * 8 + (y1 - y0 + 1) * stride, shadow);
     {
@@ -4145,6 +4156,7 @@ void gfx_run_task(uint32_t task) {
         if (bound_gi) bind_to(NULL);
         uint64_t game_us = sched_vi_time_us(task_vi);
         gb_present(pace_due(game_us, plat_time_us()), game_us);
+        pic_scr = cur_scr;
         frame_open = 0;
         st.frames++;
     }
@@ -4211,6 +4223,8 @@ void gfx_report(void) {
     if (st.rb_px) LOGI(LOG_PERF, "GFX pixels the game copied from the screen: %u (the GE finished early for it %u times)", (unsigned)st.rb_px, (unsigned)gb_mid_syncs);
     if (st.scr_rows) LOGI(LOG_PERF, "GFX screen lines copied onto the screen: %u drawn by the GE straight from the picture, %u loads also copied into TMEM for the CPU",
                           (unsigned)st.scr_rows, (unsigned)st.scr_fills);
+    if (st.scr_other) LOGI(LOG_PERF, "GFX copies of another screen read a picture of a different N64 frame (that frame undrawn): %u (%u rows)",
+                           (unsigned)st.scr_other, (unsigned)st.scr_other_rows);
     gb_mid_syncs = 0;
     if (st.off_rects || st.offscreen || st.off_reads || st.off_tris)
         LOGI(LOG_PERF, "GFX images the game uses as textures: %u rectangles drawn by the CPU (%u pixels), %u TMEM words read back; %u rectangles not emulated (copies of the screen); 3D drawn into images (shadows): %u triangles not drawn yet",

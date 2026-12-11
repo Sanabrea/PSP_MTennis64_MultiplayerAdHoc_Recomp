@@ -2,9 +2,11 @@
 # Gate before any PSP build: plays five scenes on the Mac build (build/host/mt_host) and fails on
 # anything the PSP would show as a fault.
 #   tools/mac-check/run.sh OUT_DIR
-# Scenes: attract (demo), exhibition (scripted match), bowser (Bowser Stage with power shots),
-# piranha (Piranha Challenge), ringshot (Ring Shot). Each writes OUT_DIR/<scene>/log.txt and
-# screenshots. Checks:
+# Scenes: attract (demo), exhibition (scripted match), doubles (exhibition doubles), cup and
+# cupdoubles (Mushroom Cup, singles and doubles), bowser (Bowser Stage with power shots), piranha
+# (Piranha Challenge), ringshot (Ring Shot), quit (pause, End Game, a new match). Each writes
+# OUT_DIR/<scene>/log.txt and screenshots (doubles and cupdoubles: every 10 VIs of the VS screen,
+# where the noise of 2026-12-11 was: look at them). Checks:
 #   - the game's RAM (hash32 every 300 VIs) equals tools/mac-check/baseline/<scene>.txt: drawing
 #     never changes the game (ad hoc lockstep);
 #   - no warnings or errors in the log, no image left without memory, no effect "not drawn yet",
@@ -28,9 +30,9 @@ mkdir -p "$out"
 bowser="$(cat "$here/press-bowser.txt")"
 for v in $(seq 11700 240 12000); do bowser="$bowser,$v:8000,$((v+6)):0,$((v+40)):8000,$((v+46)):0"; done
 
-run() {   # scene seconds shot_every press
+run() {   # scene seconds shot_every press [shots]
     mkdir -p "$out/$1"
-    MT_DIR="$out/$1" MT_SHOT_EVERY="$3" MT_SECONDS="$2" MT_PRESS="$4" MT_ROM="$rom" "$bin" >"$out/$1/stdout.txt" 2>&1
+    MT_DIR="$out/$1" MT_SHOT_EVERY="$3" MT_SHOTS="${5:-}" MT_SECONDS="$2" MT_PRESS="$4" MT_ROM="$rom" "$bin" >"$out/$1/stdout.txt" 2>&1
     echo $? >"$out/$1/exit.txt"
 }
 run attract 210 150 "" &
@@ -41,9 +43,13 @@ run ringshot 226 500 "$(cat "$here/press-ringshot.txt")" &
 # exhibition, pause, End Game, the menus and a new match (the menus' pictures land on the pause's snapshot)
 run quit 340 300 "$(cat "$here/press-quit.txt")" &
 wait
+run doubles 330 600 "$(cat "$here/press-doubles.txt")" "$(seq -s, 13480 10 14100)" &
+run cup 260 600 "$(cat "$here/press-cup.txt")" &
+run cupdoubles 330 600 "$(cat "$here/press-cupdoubles.txt")" "$(seq -s, 11000 10 11500)" &
+wait
 
 fail=0
-for s in attract exhibition bowser piranha ringshot quit; do
+for s in attract exhibition doubles cup cupdoubles bowser piranha ringshot quit; do
     log="$out/$s/log.txt"
     bad=()
     [ "$(cat "$out/$s/exit.txt")" = 0 ] || bad+=("exit code $(cat "$out/$s/exit.txt")")

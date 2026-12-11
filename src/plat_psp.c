@@ -86,37 +86,42 @@ static void writer(void* arg) {
  * done; then the CPU invalidates those lines and reads them. Without the Media Engine (an emulator,
  * no mt_me.prx, no answer, a job that never ends) jobs run on the main CPU as they are started. */
 static struct MeCtl me_ctl_mem __attribute__((aligned(64)));
+_Static_assert(sizeof(struct MeCtl) == 64, "the control line is one whole cache line");
 static volatile struct MeCtl* me;                 /* the uncached alias: the only pointer used */
 static struct { uint32_t magic[4]; volatile struct MeCtl* ctl; uint32_t check, pad[2]; } me_block __attribute__((aligned(16), used)) =
     { { ME_MAGIC0, ME_MAGIC1, ME_MAGIC2, ME_MAGIC3 }, NULL, 0, { 0, 0 } };
 typedef struct __attribute__((aligned(64))) { void (*fn)(void*); void* arg; uint32_t seq, size; uint32_t pad[12]; } MeTicket;  /* CPU writes */
 typedef struct __attribute__((aligned(64))) { uint32_t seq; uint32_t pad[15]; } MeStamp;                                         /* ME writes */
-static MeTicket me_ticket[4];
-static MeStamp me_stamp[4];
+static MeTicket me_ticket[8];                     /* slot seq & 7, as the ME's (me_share.h) */
+static MeStamp me_stamp[8];
 static uint32_t me_seq;                           /* jobs started */
 static uint32_t me_finished;                      /* the last job collected by me_finish */
 static int me_ok;
 static const char* me_why = "not started yet";
 static uint32_t me_sample_us, me_lost, me_reboots_seen;
-static void me_tramp(void* p) { MeTicket* t = (MeTicket*)p; t->fn(t->arg); me_stamp[t->seq & 3].seq = t->seq; }
+static void me_tramp(void* p) { MeTicket* t = (MeTicket*)p; t->fn(t->arg); me_stamp[t->seq & 7].seq = t->seq; }
 static void me_ping(void* p) { *(volatile uint32_t*)p = 0x600DF00Du; }
 static uint32_t me_ping_word[16] __attribute__((aligned(64)));
 
 static void me_disable(const char* why) {
-    if (me_ok) LOGE(LOG_SP, "Media Engine: %s (done %u of %u, alive spins %u): audio tasks on the main CPU from now on",
-                    why, (unsigned)me->done, (unsigned)me->req, (unsigned)me->spins);
+    if (me_ok) LOGE(LOG_SP, "Media Engine: %s (done %u of %u): audio tasks on the main CPU from now on",
+                    why, (unsigned)me->done, (unsigned)me->req);
     me_ok = 0; me_why = why;
     sceKernelDcacheWritebackInvalidateAll();
 }
+static uint32_t me_finish(uint32_t seq);
 static uint32_t me_queue(void (*fn)(void*), void* arg, uint32_t size) {
     uint32_t seq = ++me_seq;
-    while ((int32_t)(seq - me->done) > 3) sceKernelDelayThread(100);   /* never with audio.c (2 at most) */
-    MeTicket* t = &me_ticket[seq & 3];
+    /* 8 slots: job seq - 8's is free once it is done (the ME read it) and collected (me_finish; audio.c
+     * collects a task before it starts the one 5 later, so it never waits here) */
+    while ((int32_t)(seq - me->done) > 7) sceKernelDelayThread(100);
+    if ((int32_t)(seq - me_finished) > 8) me_finish(seq - 8);
+    MeTicket* t = &me_ticket[seq & 7];
     t->fn = fn; t->arg = arg; t->seq = seq; t->size = size;
     sceKernelDcacheWritebackAll();
     __asm__ volatile ("sync");
-    me->func[seq & 3] = (uint32_t)me_tramp;
-    me->arg[seq & 3] = (uint32_t)t;
+    me->func = (uint32_t)me_tramp;
+    me->arg[seq & 7] = (uint32_t)t;
     __asm__ volatile ("sync");
     me->req = seq;
     return seq;
@@ -134,10 +139,10 @@ static uint32_t me_finish(uint32_t seq) {
         }
         waited = (uint32_t)(plat_time_us() - t0);
     }
-    MeTicket* t = &me_ticket[seq & 3];
-    sceKernelDcacheInvalidateRange(&me_stamp[seq & 3], sizeof(MeStamp));
+    MeTicket* t = &me_ticket[seq & 7];
+    sceKernelDcacheInvalidateRange(&me_stamp[seq & 7], sizeof(MeStamp));
     sceKernelDcacheInvalidateRange(t->arg, (t->size + 63) & ~63u);
-    if (me_stamp[seq & 3].seq != seq) {                /* lost (the ME was reset by a suspend) */
+    if (me_stamp[seq & 7].seq != seq) {                /* lost (the ME was reset by a suspend) */
         me_lost++;
         LOG_N(5, LV_WARN, LOG_SP, "Media Engine: job %u lost (the PSP slept?): done on the main CPU", (unsigned)seq);
         t->fn(t->arg);
@@ -146,24 +151,137 @@ static uint32_t me_finish(uint32_t seq) {
     if ((int32_t)(seq - me_finished) > 0) me_finished = seq;
     return waited;
 }
+/* On the Media Engine a job counts its own time (CP0 Count, audio.c): the main CPU never waits to
+ * measure it. */
 void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
     if (!me_ok) { uint64_t t0 = plat_time_us(); fn(arg); me_sample_us = (uint32_t)(plat_time_us() - t0); return; }
-    uint32_t seq = me_queue(fn, arg, size);
-    if (seq % 300 == 0) {                               /* now and then: how long a job takes there */
-        uint64_t t0 = plat_time_us();
-        while ((int32_t)(me->done - seq) < 0 && plat_time_us() - t0 < 500000) { }
-        me_sample_us = (uint32_t)(plat_time_us() - t0);
-    }
+    me_queue(fn, arg, size);
+    me_sample_us = 0;
 }
 /* Also after the Media Engine was given up: a job queued before then is finished here (by the
  * main CPU if the Media Engine did not finish it). */
 uint32_t plat_me_wait(void* arg, uint32_t size) {
     (void)size;
     for (uint32_t s = me_seq; (int32_t)(s - me_finished) > 0; s--)
-        if (me_ticket[s & 3].arg == arg && me_ticket[s & 3].seq == s) return me_finish(s);
+        if (me_ticket[s & 7].arg == arg && me_ticket[s & 7].seq == s) return me_finish(s);
     return 0;
 }
 uint32_t plat_me_last_us(void) { return me_sample_us; }
+static uint32_t me_ticks_ms;                      /* CP0 Count ticks per ms on the ME (the bench) */
+uint32_t plat_me_ticks_per_ms(void) { return me_ok ? me_ticks_ms : 0; }
+
+/* ---- a measurement of the Media Engine at start, for the log: how fast its CP0 Count runs (against
+ * the system clock), an instruction, a multiply, a load from main RAM (cached hit / miss, uncached) and
+ * from its own memory. Runs once, ~25 ms. Every pointer it follows is masked into its own ring. ---- */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t started, stop, pad0[14];               /* uncached handshake (both sides use the 0x40000000 alias) */
+    uint32_t base_ram, base_sp, c_wait, c_alu, c_mul, c_madd, c_ram_hit, c_ram_miss, c_ram_unc, c_sp_hit, c_sp_miss, c_sp_unc, c_loop,
+             c_ram_st, c_sp_st, c_st_loop;
+} MeBench;
+static inline uint32_t me_cp0_count(void) { uint32_t c; __asm__ volatile ("mfc0 %0, $9" : "=r"(c)); return c; }
+/* n loads, each the next node's offset (multiple of 64) in a ring at base */
+static uint32_t me_chase(uint32_t base, uint32_t mask, int n) {
+    uint32_t p = base;
+    for (int i = 0; i < n; i++) p = base + (*(volatile uint32_t*)p & mask);
+    return p;
+}
+/* n stores into 2 KB at base (one word each, 4 a line), the loop as me_chase's */
+static __attribute__((noinline)) void me_stores(uint32_t base, int n) {
+    for (int i = 0; i < n; i++) *(volatile uint32_t*)(base + ((uint32_t)i * 4 & 0x7FC)) = (uint32_t)i;
+}
+static void me_ring(uint32_t base, uint32_t nodes, uint32_t step) {   /* written uncached (the K1/KU1 alias of base) */
+    uint32_t ub = (base & 0x1FFFFFFFu) | ((base & 0x80000000u) ? 0xA0000000u : 0x40000000u);
+    for (uint32_t i = 0; i < nodes; i++) *(volatile uint32_t*)(ub + 64 * i) = 64 * ((i + step) % nodes);
+}
+static void me_bench_job(void* arg) {
+    MeBench* b = (MeBench*)arg;
+    volatile MeBench* u = (volatile MeBench*)((uint32_t)b | 0x40000000u);
+    uint32_t c0, c1;
+    u->started = 1;
+    c0 = me_cp0_count();
+    while (!u->stop) { }
+    c1 = me_cp0_count(); b->c_wait = c1 - c0;
+    c0 = me_cp0_count();
+    __asm__ volatile (".set push\n.set noreorder\nli $t0, 1000\n1:\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addiu $t0,$t0,-1\nbnez $t0,1b\nnop\n.set pop" ::: "t0", "t1", "t2");
+    c1 = me_cp0_count(); b->c_alu = c1 - c0;              /* 19000 instructions */
+    c0 = me_cp0_count();
+    __asm__ volatile (".set push\n.set noreorder\nli $t0, 1000\nli $t2, 3\n1:\n"
+                      "mult $t1,$t2\nmflo $t1\nmult $t1,$t2\nmflo $t1\nmult $t1,$t2\nmflo $t1\nmult $t1,$t2\nmflo $t1\n"
+                      "addiu $t0,$t0,-1\nbnez $t0,1b\nnop\n.set pop" ::: "t0", "t1", "t2", "hi", "lo");
+    c1 = me_cp0_count(); b->c_mul = c1 - c0;              /* 4000 dependent mult + mflo */
+    c0 = me_cp0_count();
+    __asm__ volatile (".set push\n.set noreorder\nli $t0, 1000\nli $t2, 3\n1:\n"
+                      "madd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\nmadd $t1,$t2\n"
+                      "addiu $t0,$t0,-1\nbnez $t0,1b\nnop\n.set pop" ::: "t0", "t1", "t2", "hi", "lo");
+    c1 = me_cp0_count(); b->c_madd = c1 - c0;             /* 8000 madd in a row */
+    const uint32_t ram = b->base_ram, sp = b->base_sp;   /* ram: 160 KB the CPU lent; sp: the ME's own memory */
+    me_ring(ram, 32, 1);                                  /* 2 KB: stays in the cache */
+    me_ring(ram + 0x1000, 2048, 37);                      /* 128 KB, in a scattered order: every load a miss */
+    me_ring(ram + 0x21000, 32, 1);                        /* read through the uncached alias */
+    me_ring(sp, 32, 1); me_ring(sp + 0x1000, 2048, 37); me_ring(sp + 0x21000, 32, 1);
+    c0 = me_cp0_count(); me_chase(ram, 0x7C0, 0); c1 = me_cp0_count(); b->c_loop = c1 - c0;
+    me_chase(ram, 0x7C0, 64);
+    c0 = me_cp0_count(); me_chase(ram, 0x7C0, 2048); c1 = me_cp0_count(); b->c_ram_hit = c1 - c0;
+    c0 = me_cp0_count(); me_chase(ram + 0x1000, 0x1FFC0, 2048); c1 = me_cp0_count(); b->c_ram_miss = c1 - c0;
+    c0 = me_cp0_count(); me_chase((ram + 0x21000) | 0x40000000u, 0x7C0, 2048); c1 = me_cp0_count(); b->c_ram_unc = c1 - c0;
+    me_chase(sp, 0x7C0, 64);
+    c0 = me_cp0_count(); me_chase(sp, 0x7C0, 2048); c1 = me_cp0_count(); b->c_sp_hit = c1 - c0;
+    c0 = me_cp0_count(); me_chase(sp + 0x1000, 0x1FFC0, 2048); c1 = me_cp0_count(); b->c_sp_miss = c1 - c0;
+    c0 = me_cp0_count(); me_chase((sp + 0x21000) | 0x20000000u, 0x7C0, 2048); c1 = me_cp0_count(); b->c_sp_unc = c1 - c0;
+    /* stores (the audio's kernels store a word per two samples): into lines already in the cache */
+    c0 = me_cp0_count(); me_stores(ram, 0); c1 = me_cp0_count(); b->c_st_loop = c1 - c0;
+    me_stores(ram, 512);
+    c0 = me_cp0_count(); me_stores(ram, 4096); c1 = me_cp0_count(); b->c_ram_st = c1 - c0;
+    me_stores(sp, 512);
+    c0 = me_cp0_count(); me_stores(sp, 4096); c1 = me_cp0_count(); b->c_sp_st = c1 - c0;
+}
+static MeBench me_bench_mem;
+static void me_bench(void) {
+    uint8_t* raw = malloc(0x22000 + 64);
+    if (!raw) { LOGW(LOG_BOOT, "Media Engine bench: no memory"); return; }
+    uint32_t ram = ((uint32_t)raw + 63) & ~63u;
+    MeBench* b = &me_bench_mem;
+    memset(b, 0, sizeof(*b));
+    b->base_ram = ram; b->base_sp = 0x80110000u;          /* past DMEM (audio_rsp.cpp: 0x80100000), far below the stack */
+    sceKernelDcacheWritebackInvalidateRange(raw, 0x22000 + 64);   /* none of it in the CPU's cache while the ME writes it */
+    sceKernelDcacheWritebackInvalidateRange(b, sizeof(*b));
+    volatile MeBench* u = (volatile MeBench*)((uint32_t)b | 0x40000000u);
+    uint32_t seq = me_queue(me_bench_job, b, sizeof(*b));
+    uint64_t t0 = plat_time_us();
+    while (!u->started && plat_time_us() - t0 < 200000) { }
+    if (!u->started) { u->stop = 1; me_finish(seq); LOGW(LOG_BOOT, "Media Engine bench: did not start"); return; }
+    t0 = plat_time_us();
+    while (plat_time_us() - t0 < 20000) { }
+    u->stop = 1;
+    uint64_t wall = plat_time_us() - t0;
+    me_finish(seq);
+    sceKernelDcacheWritebackInvalidateRange(raw, 0x22000 + 64);
+    free(raw);
+    if (!me_ok) return;
+    me_ticks_ms = (uint32_t)((uint64_t)b->c_wait * 1000 / (wall ? wall : 1));
+    /* the main CPU's own speed: the same 19-instruction loop, 100000 times, by the clock */
+    uint64_t c = plat_time_us();
+    __asm__ volatile (".set push\n.set noreorder\nli $t0, 100000\n1:\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\naddu $t1,$t1,$t2\n"
+                      "addiu $t0,$t0,-1\nbnez $t0,1b\nnop\n.set pop" ::: "t0", "t1", "t2");
+    uint64_t cpu_us = plat_time_us() - c;
+    float tpus = me_ticks_ms / 1000.0f;
+    #define PER(v, n) ((float)(v) / (float)(n))
+    LOGI(LOG_BOOT, "Media Engine bench: Count %u per ms (%u in %u us); in Count ticks: instruction %.3f (main CPU: %.1f M instructions/s), mult+mflo %.2f, madd %.2f; load (loop %.1f): main RAM cached %.2f, miss %.2f, uncached %.2f; ME memory cached %.2f, miss %.2f, uncached %.2f; store and loop (loop %.1f): main RAM %.2f, ME memory %.2f; %.2f ticks per us",
+         (unsigned)me_ticks_ms, (unsigned)b->c_wait, (unsigned)wall, PER(b->c_alu, 19000), 1900000.0f / (float)(cpu_us ? cpu_us : 1),
+         PER(b->c_mul, 4000), PER(b->c_madd, 8000), PER(b->c_loop, 1),
+         PER(b->c_ram_hit, 2048), PER(b->c_ram_miss, 2048), PER(b->c_ram_unc, 2048), PER(b->c_sp_hit, 2048), PER(b->c_sp_miss, 2048), PER(b->c_sp_unc, 2048),
+         PER(b->c_st_loop, 1), PER(b->c_ram_st, 4096), PER(b->c_sp_st, 4096), tpus);
+    #undef PER
+}
 int plat_me_async(void) { return me_ok; }
 const char* plat_me_name(void) { return me_ok ? "Media Engine" : "main CPU"; }
 
@@ -193,7 +311,12 @@ void plat_me_init(void) {
              path, (unsigned)mod, (unsigned)r);
         return;
     }
-    if (me->boot_status != 1) { me_why = "mt_me.prx did not start it"; LOGW(LOG_BOOT, "Media Engine: not started by mt_me.prx: audio tasks on the main CPU"); return; }
+    if (me->boot_status != ME_PRX_VERSION) {
+        me_why = me->boot_status ? "mt_me.prx from another build" : "mt_me.prx did not start it";
+        LOGW(LOG_BOOT, "Media Engine: %s (status %u, this EBOOT needs %u): audio tasks on the main CPU (copy the mt_me.prx of this zip next to EBOOT.PBP)",
+             me_why, (unsigned)me->boot_status, (unsigned)ME_PRX_VERSION);
+        return;
+    }
     me_ok = 1;
     uint64_t t0 = plat_time_us();
     me_ping_word[0] = 0;
@@ -204,10 +327,20 @@ void plat_me_init(void) {
         return;
     }
     LOGI(LOG_BOOT, "Media Engine: running (mt_me.prx; answered in %u us)", (unsigned)(plat_time_us() - t0));
+    me_bench();
 }
 /* After a resume the ME was reset: mt_me.prx starts it again (its kernel thread) */
 static void me_resumed(void) { if (me && me_ok) me->reboot_req = me->reboot_req + 1; me_reboots_seen++; }
-static void me_park(void) { if (me) { me->init = 0; __asm__ volatile ("sync"); } }
+/* Before the EBOOT ends: the ME leaves its code (a job in progress ends first) for a loop in its own
+ * memory. Exiting while it still ran the EBOOT's code froze the whole PSP after the HOME menu. */
+static void me_park(void) {
+    if (!me) return;
+    me->init = 0;
+    __asm__ volatile ("sync");
+    if (!me_ok && me->boot_status == 0) return;
+    uint64_t t0 = plat_time_us();
+    while (!me->parked && plat_time_us() - t0 < 300000) sceKernelDelayThread(1000);
+}
 
 /* ---- sound out: an SRC channel at 32 kHz, fed by its own thread from aout.c (the game's sound
  * stretched to real time) ---- */

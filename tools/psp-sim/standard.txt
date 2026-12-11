@@ -1,0 +1,5 @@
+# scene windows real_ms_per_300VI frames_shown moved_ratio delay_ms renderer_ms (tools/psp-sim/run.sh --write)
+exhibition 12 5041 97.1 0.985 84 35.7
+bowser 6 4999 113.0 0.975 71 29.3
+ringshot 9 5001 75.1 0.987 69 43.4
+piranha 10 5022 73.6 0.947 119 46.5

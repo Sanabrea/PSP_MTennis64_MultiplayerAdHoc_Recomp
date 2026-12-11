@@ -358,6 +358,43 @@ exhibition; no HOME menu, switched off) and showed noise once at the VS screen. 
   heavy exhibition 133). `GFX motion` in the log counts it on the PSP.
 - VS noise: no warning in either log; not reproduced on the Mac.
 
+## PSP test of 44ee5fa: approved; the standard, shadows, VS noise (2026-12-11)
+
+- The user: both builds feel good and the same. 44ee5fa is the floor every later change must
+  meet or beat (audio, the players' shadows, ad hoc): speed, frames shown, smoothness. Its PSP log:
+  4.94-6.0 s per 300 VIs, 59-139 frames shown per 150, about 93% of them moved at the game's
+  speed, 63-137 ms between a frame's game time and the TV, no warnings.
+- `tools/psp-sim` holds the PSP's characteristics on the Mac. `fit.py` fits the renderer's time per
+  drawn task on the PSP logs' counters (least squares, non-negative; the target is ms per task less
+  the wait for the frame before): `src/psp_cost.h`, 2.1 ms rms over 64 windows of 27938bc and
+  44ee5fa. `MT_GFX_SLOW=psp[,game,spread]` makes each drawn task take that time on the Mac (plus
+  10 ms of game CPU per task and a spread). `run.sh OUT` plays four scenes in real time from a VI
+  (exhibition with the VS, Bowser with power shots, Ring Shot, Piranha) with the PSP's frame skip
+  and `judge.py` compares them with `standard.txt` (written from a 44ee5fa-equivalent run): slower
+  game, fewer frames shown, less even motion or more delay than the standard fails. Predicted
+  renderer ms per task match the PSP: Ring Shot 43 (40-45 measured), Bowser 26-29 (24-25), heavy
+  court 46-47 (50-54). Refit `psp_cost.h` when the renderer's costs change (new PSP logs).
+- Host `MT_PACED=n` started real time at boot (minutes of sleep at VI n): it starts at VI n now.
+- The players' shadows: the game draws each silhouette into a 64x64 8-bit image on the GE every
+  frame (about 1200 triangles a task, 6 ms on the PSP) and lays it on the floor in black with
+  alpha a * (1 - silhouette), the tile mirrored (origin one 64-texel period away, so the
+  silhouette is flipped). Both failed: the alpha (a negative slope on the texel) clamped to 0, and
+  the GE (no mirror) clamped to the image's white first row. Now the screen is multiplied by
+  (1 - a) + a * silhouette (BLEND texture function, vertex colour 1 - a, white environment, GE
+  blend = destination times source), and a mirrored tile whose origin is an odd number of periods
+  away runs the GE's coordinate backwards. Shadows show under the players, the net post and the
+  umpire, cast diagonally as in the console longplay. Same GE work as before (the triangles were
+  drawn, invisible); vertex colours stay on the fast path.
+- VS noise ("cuadros de ruido" when the dividing line and the VS come, sometimes; the first VS
+  an earlier time): still not seen on the Mac, with PSP timing, frame skip and VRAM full of
+  noise. Ruled out: depth rounding at the split (GE-like rounding changes isolated pixels only),
+  list overflow, cache coherency of the list and vertices, texture eviction, VRAM pressure (600 KB
+  free), dirty VRAM in new images. Found and fixed one PSP-only hazard: draws into an image used
+  the game's scissor (384x224) while the images are 64x64, 32x32, 304x8: the GE stops only at the
+  scissor, so anything past an image went into the next image's VRAM (the Mac clipped to the
+  image). The scissor is now kept inside the image, and the Mac draws past an image like the GE.
+  No draw went past one in the scripted exhibition, so it is not proven to be the noise.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

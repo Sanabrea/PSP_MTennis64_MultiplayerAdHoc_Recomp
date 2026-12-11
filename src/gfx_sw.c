@@ -16,6 +16,8 @@
 static uint32_t fb[GB_W * GB_H];        /* 0xAABBGGRR */
 /* where draws go: the screen (fb, with depth) or an image (gb_target_bind), in its own format */
 static void* cb = fb;
+#define TB_BYTES 983040u
+static uint8_t* tbv;                    /* TB_BYTES + slack past the end (the PSP's VRAM mirror) */
 static int cb_stride = GB_W, cb_w = GB_W, cb_h = GB_H, cb_psm = GB_PSM_8888, cb_screen = 1;
 static uint16_t zb[GB_W * GB_H];
 static GbVertex arena[65535];
@@ -72,6 +74,15 @@ void gb_scissor(int x0, int y0, int x1, int y1) {
     scis_req[0] = x0; scis_req[1] = y0; scis_req[2] = x1; scis_req[3] = y1;
     sx0 = x0 < 0 ? 0 : x0; sy0 = y0 < 0 ? 0 : y0;
     sx1 = x1 > cb_w ? cb_w : x1; sy1 = y1 > cb_h ? cb_h : y1;
+    if (!cb_screen) {
+        /* As the GE: an image's bounds stop nothing, only the scissor. Columns past its width are
+         * the next row's, rows past its height the next image's VRAM (up to the end of VRAM). */
+        int bpp = cb_psm == GB_PSM_8888 ? 4 : 2;
+        int rows_left = (int)((TB_BYTES - (uint32_t)((uint8_t*)cb - tbv)) / (uint32_t)(cb_stride * bpp)) - 1;
+        sx1 = x1 > GB_W ? GB_W : x1;
+        sy1 = y1 > GB_H ? GB_H : y1;
+        if (sy1 > rows_left) sy1 = rows_left;
+    }
     if (sx1 < sx0) sx1 = sx0;
     if (sy1 < sy0) sy1 = sy0;
 }
@@ -81,9 +92,7 @@ void gb_scissor(int x0, int y0, int x1, int y1) {
 /* Laid out as on the PSP: one block of VRAM after the pictures and depth (first fit, 256-byte
  * steps), never cleared: it starts with noise (MT_VRAM_NOISE=0: zeros) and keeps what freed images
  * left, so a read past what was drawn or uploaded shows here as it would on the PSP. */
-#define TB_BYTES 983040u
 #define TB_N 48
-static uint8_t* tbv;                    /* TB_BYTES + slack past the end (the PSP's VRAM mirror) */
 static uint32_t tb_off[TB_N], tb_len[TB_N];
 static int tb_n;
 static void tb_init(void) {

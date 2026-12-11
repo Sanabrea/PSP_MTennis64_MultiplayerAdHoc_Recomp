@@ -14,7 +14,8 @@
  *    every frame: they go to a per-frame area, not the cache.
  *  - Colour combiner: the GE has one texture stage with fixed functions, so each N64 combiner
  *    formula (two cycles) is reduced to "texel * M + K" per vertex and drawn as MODULATE (K = 0),
- *    ADD (M = 1), BLEND (M + K uniform) or MODULATE with M (approximation). See reduce().
+ *    ADD (M = 1), BLEND (M + K uniform) or MODULATE with M (approximation). See reduce(). The
+ *    shadows (black at alpha a * (1 - silhouette)) multiply the screen by (1 - a) + a * silhouette.
  *
  *  - Images the game draws and then reads as textures (scoreboards, the speed sign, glows): the
  *    CPU draws their rectangles into shadow copies (never the game's RAM, own 768 KB block) and
@@ -22,8 +23,12 @@
  *    drawn (the GE finishes what it was sent first) or the last one shown. Effects that copy the
  *    screen under a rectangle and mix it in the combiner are drawn with GE blending.
  *
- * Not done yet (G1): 3D drawn into images (the players' shadow silhouettes), fog blending, the
- * 304-wide menu layout centring, two-texture combiners (TEXEL1 is taken as TEXEL0), LOD. */
+ *  - Images drawn by the GE in VRAM (the players' shadow silhouettes, the VS screen's scratch
+ *    image in the depth buffer's memory): drawn inside their own bounds only (the GE stops only at
+ *    the scissor), read straight from VRAM, mirrored tiles by running the coordinate backwards.
+ *
+ * Not done yet: fog blending, the 304-wide menu layout centring, two-texture combiners (TEXEL1 is
+ * taken as TEXEL0), LOD. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,7 +205,7 @@ static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2;
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2, gi_scis_clamped, gi_mirror;
     uint32_t mo_n, mo_even, mo_fast, mo_slow, mo_lat_max;
     uint64_t us, skip_us, mo_lat;
 } st;
@@ -364,6 +369,7 @@ static struct {
     int tex_rgb, tex_a, tfx, use_k_rgb, use_k_a, blend_env, decal;
     int uses_t1_only;
     int mul_t1;                   /* the result is (everything else) * TEXEL1: a second pass multiplies by it */
+    int inv_ta;                   /* black at alpha a * (1 - texel): the characters' shadows (see make_state) */
 } red;
 
 static void reduce(void) {
@@ -413,6 +419,19 @@ static void reduce(void) {
     else if (top_uni) { red.tfx = GB_TFX_BLEND; red.use_k_rgb = 1; red.blend_env = 1; }
     else { red.tfx = GB_TFX_MODULATE; red.use_k_rgb = 0; }
     red.use_k_a = !tex_a;
+    /* Black, with alpha a * (1 - texel): the shadows (a silhouette, dark on white, in an 8-bit
+     * image). The GE cannot invert a texel's alpha; over the screen it is the screen times
+     * (1 - a) + a * texel, which its BLEND texture function gives from the vertex colour 1 - a. */
+    red.inv_ta = 0;
+    if (!tex_rgb && tex_a) {
+        int inv = 1, some = 0;
+        for (int p = 0; p < 3; p++) {
+            for (int i = 0; i < 3; i++) if (fabsf(r[p].k[i]) > e) inv = 0;
+            if (fabsf(r[p].m[3] + r[p].k[3]) > e) inv = 0;
+            if (r[p].k[3] > e) some = 1;
+        }
+        red.inv_ta = inv && some;
+    }
     /* (TEXEL0 - X) * TEXEL0_ALPHA + X with X = prim, shade or env: the GE's DECAL with vertex colour X */
     {
         uint32_t a0 = (cc_hi >> 20) & 0xF, c0 = (cc_hi >> 15) & 0x1F, b0 = (cc_lo >> 28) & 0xF, d0 = (cc_lo >> 15) & 7;
@@ -428,6 +447,7 @@ static void reduce(void) {
     LOG_N(60, LV_INFO, LOG_GFX, "combiner %06X:%08X (%s): texel %s%s, drawn as %s%s",
           (unsigned)cc_hi, (unsigned)cc_lo, cyc == CYC_2 ? "2-cycle" : "1-cycle",
           tex_rgb ? "colour" : "", tex_a ? (tex_rgb ? "+alpha" : "alpha") : (tex_rgb ? "" : "unused"),
+          red.inv_ta ? "the screen times 1 - alpha (a shadow)" :
           red.tfx == GB_TFX_ADD ? "ADD" : red.tfx == GB_TFX_BLEND ? "BLEND" : red.tfx == GB_TFX_DECAL ? "DECAL" : "MODULATE",
           tex_rgb && !k0 && !m1 && !top_uni && !red.decal ? " (approximate)" : "");
 }
@@ -442,6 +462,10 @@ static void cc_vertex(const float sh[4], float out[4]) {
     ta_color = red.decal ? 0.0f : 1.0f;
     cc_eval(&r, &in);
     ta_color = 1.0f;
+    if (red.inv_ta) {                 /* 1 - a in the colour (see make_state) */
+        out[0] = out[1] = out[2] = 1.0f - r.k[3]; out[3] = 1.0f;
+        return;
+    }
     for (int i = 0; i < 3; i++) out[i] = red.use_k_rgb ? r.k[i] : r.m[i];
     out[3] = red.use_k_a ? r.k[3] : r.m[3];
 }
@@ -450,11 +474,11 @@ static void cc_vertex(const float sh[4], float out[4]) {
  * once per combiner state (color_ver) and checked with two probes; otherwise the full formula per
  * vertex (hundreds of operations: it was most of the PSP's vertex cost). */
 static uint32_t gc_ver;
-static int gc_lin;
+static int gc_lin, gc_inv;            /* gc_inv: a shadow's colour, 1 - alpha (see cc_vertex) */
 static float gc_base[4], gc_slope[4];
 /* The same few states come back every frame (about 140 updates a frame on the Bowser Stage): the
  * results are kept by combiner, cycle type, prim, env and prim LOD. */
-typedef struct { uint32_t k[5]; float base[4], slope[4]; int lin; } GcEnt;
+typedef struct { uint32_t k[5]; float base[4], slope[4]; int lin, inv; } GcEnt;
 static GcEnt gc_cache[64];
 static void gc_compute(void);
 static void gc_update(void) {
@@ -464,14 +488,17 @@ static void gc_update(void) {
     GcEnt* e = &gc_cache[((k[0] ^ k[1] * 3u ^ k[2] * 5u ^ k[3] * 7u ^ k[4]) * 2654435761u) >> 26];
     if (memcmp(e->k, k, sizeof(k)) != 0) {
         gc_compute();
-        memcpy(e->k, k, sizeof(k)); memcpy(e->base, gc_base, sizeof(gc_base)); memcpy(e->slope, gc_slope, sizeof(gc_slope)); e->lin = gc_lin;
+        memcpy(e->k, k, sizeof(k)); memcpy(e->base, gc_base, sizeof(gc_base)); memcpy(e->slope, gc_slope, sizeof(gc_slope)); e->lin = gc_lin; e->inv = gc_inv;
     } else {
-        memcpy(gc_base, e->base, sizeof(gc_base)); memcpy(gc_slope, e->slope, sizeof(gc_slope)); gc_lin = e->lin;
+        memcpy(gc_base, e->base, sizeof(gc_base)); memcpy(gc_slope, e->slope, sizeof(gc_slope)); gc_lin = e->lin; gc_inv = e->inv;
     }
     gc_ver = color_ver;
 }
 static void gc_compute(void) {
     static const float zero[4] = { 0, 0, 0, 0 }, p1[4] = { .25f, .6f, .9f, .4f }, p2[4] = { .8f, .1f, .5f, .95f };
+    /* a shadow: worked out as the plain combiner (its alpha, -a here, is linear in the shade's),
+     * then 1 - a in ge_color */
+    gc_inv = red.inv_ta; red.inv_ta = 0;
     cc_vertex(zero, gc_base);
     for (int i = 0; i < 4; i++) {
         float u[4] = { 0, 0, 0, 0 }, o[4];
@@ -487,6 +514,7 @@ static void gc_compute(void) {
         for (int i = 0; i < 4; i++)
             if (fabsf(gc_base[i] + gc_slope[i] * p[i] - o[i]) > 1e-4f) gc_lin = 0;
     }
+    red.inv_ta = gc_inv;
 }
 static uint32_t ge_color(const uint8_t sh[4]) {
     PHASE(GPH_COLOR);
@@ -494,6 +522,7 @@ static uint32_t ge_color(const uint8_t sh[4]) {
     float o[4];
     if (gc_lin) {
         for (int i = 0; i < 4; i++) o[i] = gc_base[i] + gc_slope[i] * (sh[i] * (1.0f / 255));
+        if (gc_inv) { o[0] = o[1] = o[2] = 1.0f + o[3]; o[3] = 1.0f; }
     } else {
         float f[4] = { sh[0] * (1.0f / 255), sh[1] * (1.0f / 255), sh[2] * (1.0f / 255), sh[3] * (1.0f / 255) };
         cc_vertex(f, o);
@@ -1022,9 +1051,15 @@ static void make_state(GbState* s, int rect) {
         reduce();
         int need_tex = (red.tex_rgb || red.tex_a) && (rect || texs.on);
         int ti = (rect ? for_rect_tile() : texs.tile) + red.uses_t1_only;
-        cur_tex_on = need_tex && get_texture(ti, !red.tex_rgb, rect, &cur_tex);
+        cur_tex_on = need_tex && get_texture(ti, !red.tex_rgb && !red.inv_ta, rect, &cur_tex);
         s->tfx = red.tfx; s->tex_alpha = red.tex_a;
         if (red.blend_env) s->env = blend_env_color();
+        if (red.inv_ta && cur_tex_on) {
+            /* screen * ((1 - a) * (1 - texel) + texel): the vertex colour is 1 - a, the texture's
+             * colour the silhouette (the 8-bit image's value), the screen multiplied by the result */
+            s->tfx = GB_TFX_BLEND; s->tex_alpha = 0; s->env = 0xFFFFFFFFu;
+            s->blend = GB_BLEND_MUL; s->alpha_test = 0;
+        }
     }
     if (cur_tex_on) {
         s->tex = cur_tex.px; s->tw = cur_tex.w; s->th = cur_tex.h; s->psm = cur_tex.psm; s->tbw = cur_tex.tbw; s->pic = cur_tex.scr;
@@ -1926,7 +1961,7 @@ struct Gi {
     uint32_t unread;
     int rows_hint;                     /* rows it had when it went idle */
     int dhi, sig_rows;                 /* rows 0 .. dhi - 1 drawn (what loads find here); rows the RAM checks cover (t.h when drawn) */
-    uint8_t idle, used, logged;
+    uint8_t idle, used, logged, scis_logged;
     uint32_t fill_seq, fill_lo, fill_hi; uint8_t fill_byte;   /* the last whole-row fill whose bytes repeat */
     Off* spill;                        /* CPU copy (read back) */
     uint32_t spill_seq;
@@ -2546,6 +2581,16 @@ static int gt_texture(const Tile* t, int w, int h, int clamp_s, int clamp_t, int
         u->su = fs / (float)u->w; u->sv = ft / (float)u->h;
         u->ou = (-(float)t->uls * 0.25f + half + (float)dx) / (float)u->w;
         u->ov = (-(float)t->ult * 0.25f + half) / (float)u->h;
+        /* Mirrored, with the tile's origin an odd number of periods away (the players' shadows:
+         * the silhouette flipped onto the floor): coordinates 0 .. the period read it backwards,
+         * texel = period - 1 - c. The GE has no mirror: its coordinate runs backwards instead. */
+        int ps = 1 << t->masks, pt = 1 << t->maskt, os = (int)(t->uls >> 2), ot = (int)(t->ult >> 2);
+        if ((t->cms & 1) && t->masks && x0 == 0 && ps <= W && !(os & (ps - 1)) && ((os / ps) & 1)) {
+            u->su = -fs / (float)u->w; u->ou = ((float)ps - half) / (float)u->w; st.gi_mirror++;
+        }
+        if ((t->cmt & 1) && t->maskt && y0 == 0 && pt <= H && !(ot & (pt - 1)) && ((ot / pt) & 1)) {
+            u->sv = -ft / (float)u->h; u->ov = ((float)pt - half) / (float)u->h; st.gi_mirror++;
+        }
         st.gi_tex++;
         return 1;
     }
@@ -3347,7 +3392,23 @@ static void set_viewport(uint32_t a) {
 
 static void set_scissor(void) {
     flush_batch();
-    if (bound_gi) { gb_scissor(scis_x0, scis_y0, scis_x1, scis_y1); return; }
+    if (bound_gi) {
+        /* Never past the image: the GE only stops at the scissor, and the rows below an image (or
+         * the columns right of its width) are the next image's VRAM (noise there on the PSP). */
+        int x1 = scis_x1, y1 = scis_y1, w = bound_gi->w, h = bound_gi->t.h;
+        if (x1 > w || y1 > h) {
+            if (!bound_gi->scis_logged) {
+                bound_gi->scis_logged = 1;
+                LOG_N(20, LV_INFO, LOG_GFX, "image 0x%06X: the game's scissor (%d,%d)-(%d,%d) goes past its %dx%d in VRAM: kept inside",
+                      (unsigned)bound_gi->addr, scis_x0, scis_y0, scis_x1, scis_y1, w, h);
+            }
+            st.gi_scis_clamped++;
+            if (x1 > w) x1 = w;
+            if (y1 > h) y1 = h;
+        }
+        gb_scissor(scis_x0, scis_y0, x1, y1);
+        return;
+    }
     float x0 = layout2d ? map_x((float)scis_x0) : map_x0((float)scis_x0), x1 = layout2d ? map_x((float)scis_x1) : map_x1((float)scis_x1);
     float l = map_x(n64_x0), r = map_x(n64_x0 + n64_w);
     if (layout2d && x0 < l) x0 = l;
@@ -3407,8 +3468,22 @@ static void set_cimg(uint32_t w0, uint32_t w1) {
     set_cimg_body(w0, w1);
     g_gfx_phase = ph_cimg;
 }
+#ifdef MT_HOST
+static void gi_dump(const Gi* g, const char* name);
+#endif
 static void set_cimg_body(uint32_t w0, uint32_t w1) {
     flush_batch();
+#ifdef MT_HOST
+    {   /* MT_GI_DUMP_SEQ=vi: each image the GE drew, when the game turns to another one (that VI only) */
+        static int seq_vi = -2, n;
+        if (seq_vi == -2) { const char* e = getenv("MT_GI_DUMP_SEQ"); seq_vi = e ? atoi(e) : -1; }
+        if (seq_vi >= 0 && (int)g_vi_count == seq_vi && gi_cur && gi_cur->live) {
+            char name[64]; snprintf(name, sizeof(name), "seq%03d-%06X-%u.ppm", n++, (unsigned)gi_cur->addr, (unsigned)gi_cur->bpp * 8);
+            flush_batch(); gb_wait_gpu();
+            gi_dump(gi_cur, name);
+        }
+    }
+#endif
     cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
     on_screen = target_on_screen(cimg.addr, cimg.width, cimg.siz, zimg);
     if (!on_screen && cimg.addr != zimg) fs_note(cimg.addr | (cimg.width & 0x3FF) << 22);
@@ -3734,6 +3809,29 @@ static void fs_drawn(uint64_t us) {
     fs_ncur = 0; fs_cur_full = 0; fs_run = 0; fs_last_us = us;
 }
 
+#ifdef MT_HOST
+/* The PSP renderer's time for a task, from its work (MT_GFX_SLOW=psp): the counts the PSP logs
+ * per window, taken before and after the task, through psp_cost.h. */
+#include "psp_cost.h"
+typedef struct { uint32_t cmds, vtx, tris, rects, batches, tmem_rec, tmem_now, gi_tris, mix, scr, dfill; uint64_t dec; } PspWork;
+static PspWork psp_work(void) {
+    PspWork w = { st.cmds, st.vtx, st.tris, st.rects, st.batches, st.tl_deferred, st.tl_eager, st.gi_tris, st.under,
+                  st.scr_rows, st.depth_fills, st.tex_frame_new };
+    return w;
+}
+static float psp_d(uint64_t a, uint64_t b) { return b > a ? (float)(b - a) : 0.0f; }   /* 0 if the counts were reset */
+static uint32_t psp_cost_us(const PspWork* a) {
+    PspWork b = psp_work();
+    float us = PSP_COST_CONST + PSP_COST_CMDS * psp_d(a->cmds, b.cmds) + PSP_COST_VERTS * psp_d(a->vtx, b.vtx) +
+               PSP_COST_TRIS * psp_d(a->tris, b.tris) + PSP_COST_RECTS * psp_d(a->rects, b.rects) +
+               PSP_COST_BATCHES * psp_d(a->batches, b.batches) + PSP_COST_TMEM_REC * psp_d(a->tmem_rec, b.tmem_rec) +
+               PSP_COST_TMEM_NOW * psp_d(a->tmem_now, b.tmem_now) + PSP_COST_GI_TRIS * psp_d(a->gi_tris, b.gi_tris) +
+               PSP_COST_MIX * psp_d(a->mix, b.mix) + PSP_COST_SCR * psp_d(a->scr, b.scr) +
+               PSP_COST_DFILL * psp_d(a->dfill, b.dfill) + PSP_COST_DEC_KB * psp_d(a->dec, b.dec) / 1024.0f;
+    return us > 0 ? (uint32_t)us : 0;
+}
+#endif
+
 /* ---------- frames shown at the game's pace ---------- */
 
 /* A drawn frame goes on screen a fixed time after its game time (the real time of the VI its task
@@ -3839,29 +3937,40 @@ void gfx_run_task(uint32_t task) {
     /* MT_GFX_SLOW=draw[,game[,spread]] (microseconds): the PSP's costs, for pacing tests on the Mac
      * (paced VIs only: MT_PACED). Every task first takes `game` (the game's and the audio's own CPU
      * per frame on the PSP, drawn or not); a drawn one then takes at least `draw` in all, give or
-     * take up to `spread` (the same sequence every run: frames do not all cost the same). */
+     * take up to `spread` (the same sequence every run: frames do not all cost the same).
+     * MT_GFX_SLOW=psp[,game[,spread]]: `draw` is what the PSP's renderer takes for that task's own
+     * work (psp_cost.h: fitted on PSP logs by tools/psp-sim/fit.py); game 10 ms, spread 3 ms
+     * unless given. tools/psp-sim/run.sh plays the scenes this way against the standard. */
     static uint64_t slow_draw_us, slow_game_us, slow_spread_us, slow_draw_now;
     static uint32_t slow_seed = 12345;
-    static int slow_read;
+    static int slow_read, slow_model;
+    static int64_t slow_jitter;
     if (!slow_read) {
         slow_read = 1;
         const char* e = getenv("MT_GFX_SLOW");
         if (e) {
-            slow_draw_us = (uint64_t)atol(e);
+            slow_model = !strncmp(e, "psp", 3);
+            slow_draw_us = slow_model ? 1 : (uint64_t)atol(e);
+            if (slow_model) { slow_game_us = 10000; slow_spread_us = 3000; }
             const char* c = strchr(e, ',');
             if (c) { slow_game_us = (uint64_t)atol(c + 1); c = strchr(c + 1, ','); }
             if (c) slow_spread_us = (uint64_t)atol(c + 1);
-            LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one %u ms more (give or take %u: the PSP's costs)",
-                 (unsigned)(slow_game_us / 1000), (unsigned)(slow_draw_us / 1000), (unsigned)(slow_spread_us / 1000));
+            if (slow_model)
+                LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one what the PSP's renderer takes for its work (give or take %u ms)",
+                     (unsigned)(slow_game_us / 1000), (unsigned)(slow_spread_us / 1000));
+            else
+                LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one %u ms more (give or take %u: the PSP's costs)",
+                     (unsigned)(slow_game_us / 1000), (unsigned)(slow_draw_us / 1000), (unsigned)(slow_spread_us / 1000));
         }
     }
     slow_draw_now = 0;
     if (slow_draw_us && !plat_unpaced()) {
         slow_seed = slow_seed * 1103515245u + 12345u;
-        int64_t j = slow_spread_us ? (int64_t)((slow_seed >> 8) % (2 * slow_spread_us + 1)) - (int64_t)slow_spread_us : 0;
-        slow_draw_now = (uint64_t)((int64_t)slow_draw_us + j);
+        slow_jitter = slow_spread_us ? (int64_t)((slow_seed >> 8) % (2 * slow_spread_us + 1)) - (int64_t)slow_spread_us : 0;
+        slow_draw_now = (uint64_t)((int64_t)slow_draw_us + slow_jitter);
         uint64_t g0 = plat_time_us(); while (plat_time_us() - g0 < slow_game_us) { }
     }
+    PspWork w0 = psp_work();
 #endif
     motion_drain();
     uint64_t t0 = plat_time_us();
@@ -3908,7 +4017,7 @@ void gfx_run_task(uint32_t task) {
     sl_fill();                          /* the picture it points to is shown no more after this */
     flush_batch();
 #ifdef MT_HOST
-    {   /* MT_GI_DUMP=vi: the images the GE draws, as PPM files in the current directory */
+    {   /* MT_GI_DUMP=vi: the images the GE draws, as PPM files in the current directory (see gi_dump) */
         static int dump_vi = -2;
         if (dump_vi == -2) { const char* e = getenv("MT_GI_DUMP"); dump_vi = e ? atoi(e) : -1; }
         if (dump_vi >= 0 && (int)g_vi_count >= dump_vi) {
@@ -3958,6 +4067,10 @@ void gfx_run_task(uint32_t task) {
     tl_n = 0;                                        /* and what TMEM holds is known by its bytes only */
     if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
 #ifdef MT_HOST
+    if (slow_draw_now && slow_model) {
+        int64_t us = (int64_t)psp_cost_us(&w0) + slow_jitter;
+        slow_draw_now = us > 1000 ? (uint64_t)us : 1000;
+    }
     while (slow_draw_now && plat_time_us() - t0 < slow_draw_now) { }   /* MT_GFX_SLOW: the PSP's drawing */
 #endif
     if (drew_screen) {
@@ -4041,6 +4154,8 @@ void gfx_report(void) {
         LOGI(LOG_PERF, "GFX images drawn by the GE in VRAM: %u triangles, %u rectangles, %u loads from them, %u draws textured straight from VRAM, %u read back by the CPU (%u rows); %u depth-buffer fills into its scratch image, %u fills through another view; %u DMAs over them, %u rows the game rewrote under them, %u images written all over (freed); %u KB of VRAM free",
              (unsigned)st.gi_tris, (unsigned)st.gi_rects, (unsigned)st.gi_loads, (unsigned)st.gi_tex, (unsigned)st.gi_spills, (unsigned)st.gi_spill_rows,
              (unsigned)st.gi_zfills, (unsigned)st.gi_alias_fills, (unsigned)st.gi_dma_drops, (unsigned)st.gi_ram_rows, (unsigned)st.gi_ram_again, (unsigned)(gb_target_free_bytes() >> 10));
+    if (st.gi_scis_clamped)
+        LOGI(LOG_PERF, "GFX scissor changes kept inside the image drawn into (the game's went past it, into other images' VRAM on the PSP): %u", (unsigned)st.gi_scis_clamped);
     if (st.pass2_tris || st.pass2_skipped)
         LOGI(LOG_PERF, "GFX two textures: %u triangles drawn again to multiply by the second texture, %u batches left with the first only (blended or cut out)",
              (unsigned)st.pass2_tris, (unsigned)st.pass2_skipped);
@@ -4088,3 +4203,28 @@ void gfx_report(void) {
     memset(&st, 0, sizeof(st));
     st.tex_bytes_peak = peak;
 }
+
+#ifdef MT_HOST
+/* An image the GE draws, as a PPM: its colours, then (right of them) its alpha as grey. */
+static void gi_dump(const Gi* g, const char* name) {
+    FILE* f = fopen(name, "wb");
+    if (!f) return;
+    fprintf(f, "P6 %d %d 255\n", g->w * 2, g->t.h);
+    for (int y = 0; y < g->t.h; y++) {
+        const uint16_t* r = gb_target_row(&g->t, y);
+        for (int half = 0; half < 2; half++)
+            for (int x = 0; x < g->w; x++) {
+                uint32_t c = r[x]; uint8_t px[3];
+                if (g->t.psm == GB_PSM_4444) {
+                    if (half) px[0] = px[1] = px[2] = (uint8_t)((c >> 12) * 17);
+                    else { px[0] = (uint8_t)((c & 15) * 17); px[1] = (uint8_t)((c >> 4 & 15) * 17); px[2] = (uint8_t)((c >> 8 & 15) * 17); }
+                } else {
+                    if (half) px[0] = px[1] = px[2] = (c >> 15) ? 255 : 0;
+                    else { px[0] = (uint8_t)((c & 31) << 3); px[1] = (uint8_t)((c >> 5 & 31) << 3); px[2] = (uint8_t)((c >> 10 & 31) << 3); }
+                }
+                fwrite(px, 1, 3, f);
+            }
+    }
+    fclose(f);
+}
+#endif

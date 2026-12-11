@@ -10,8 +10,9 @@
 #   - no warnings or errors in the log, no image left without memory, no effect "not drawn yet",
 #     no bad display-list commands;
 #   - per 300-VI window: pixels copied from the screen, textures evicted, rectangles not emulated
-#     (printed; over the limits below = failure). Triangles the game draws into images (the
-#     players' shadows) are a known missing feature: printed, not a failure.
+#     (printed; over the limits below = failure). Triangles the game draws into images the CPU
+#     holds (none: the players' shadows are drawn by the GE): printed, not a failure.
+# Then tools/psp-sim/run.sh, which holds the speed and smoothness the user approved on the PSP.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 port="$(cd "$here/../.." && pwd)"

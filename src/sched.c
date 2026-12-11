@@ -150,6 +150,11 @@ static void advance_time(void) {
         vi_next += VI_PERIOD;
         g_vi_count++;
         if (!plat_unpaced()) {
+            static int paced_since_start = -1;     /* host MT_PACED=n: real time starts at VI n, not at boot */
+            if (paced_since_start < 0) {
+                paced_since_start = g_vi_count <= 1;
+                if (!paced_since_start) real_base = plat_time_us() - (uint64_t)g_vi_count * 1000000ull / 60;
+            }
             uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
             vi_late = now > target ? (int64_t)(now - target) : 0;
             if (now < target) {

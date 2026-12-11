@@ -29,9 +29,19 @@ def motion(path):
             out[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
     return out
 
+def sound(path):
+    """per window: times the speaker ran dry (the game's sound came too late), longest gap (ms)"""
+    out = {}
+    for line in open(path, errors='replace'):
+        m = re.search(r' (f\d+) T\d+\s+PERF sound out: .*?came at most (\d+) ms apart\).*? (\d+) times ran dry', line)
+        if m:
+            out[m.group(1)] = (int(m.group(3)), int(m.group(2)))
+    return out
+
 def summary(d, scene):
     log = os.path.join(d, scene, 'log.txt')
     mo = motion(log)
+    so = sound(log)
     ws = [w for w in windows(log) if int(w['f'][1:]) >= PACED[scene] + 300 and w['f'] in mo and w.get('real') and w['vis'] == 300]
     if not ws:
         return None
@@ -44,6 +54,9 @@ def summary(d, scene):
         'moved': moved / on if on else 0.0,                     # of those, moved at the game's speed
         'delay': sum(mo[w['f']][2] for w in ws) / n,            # ms from game time to screen
         'ms': sum(w['ms'] for w in ws) / n,                     # renderer ms per drawn task (simulated)
+        'dry': sum(so.get(w['f'], (0, 0))[0] for w in ws) / n,  # times the speaker ran dry per 300 VIs
+        'gap': max(so.get(w['f'], (0, 0))[1] for w in ws),      # the game's sound at most this far apart (ms)
+        'idle': sum(w.get('slept', 0) for w in ws) / sum(w['real'] for w in ws),   # share of the time asleep: the margin
     }
 
 def main():
@@ -62,29 +75,32 @@ def main():
         res[s] = r
     if mode == '--write':
         with open(std_path, 'w') as f:
-            f.write('# scene windows real_ms_per_300VI frames_shown moved_ratio delay_ms renderer_ms (tools/psp-sim/run.sh --write)\n')
+            f.write('# scene windows real_ms_per_300VI frames_shown moved_ratio delay_ms renderer_ms speaker_dry_per_300VI (tools/psp-sim/run.sh --write)\n')
             for s, r in res.items():
-                f.write('%s %d %.0f %.1f %.3f %.0f %.1f\n' % (s, r['windows'], r['real'], r['shown'], r['moved'], r['delay'], r['ms']))
+                f.write('%s %d %.0f %.1f %.3f %.0f %.1f %.2f\n' % (s, r['windows'], r['real'], r['shown'], r['moved'], r['delay'], r['ms'], r['dry']))
         print('standard written:', std_path)
     std = {}
     for line in open(std_path):
         if line.startswith('#') or not line.strip():
             continue
         p = line.split()
-        std[p[0]] = {'real': float(p[2]), 'shown': float(p[3]), 'moved': float(p[4]), 'delay': float(p[5]), 'ms': float(p[6])}
+        std[p[0]] = {'real': float(p[2]), 'shown': float(p[3]), 'moved': float(p[4]), 'delay': float(p[5]), 'ms': float(p[6]),
+                     'dry': float(p[7]) if len(p) > 7 else None}
     for s in SCENES:
         if s not in res:
             continue
         r, t = res[s], std.get(s)
-        line = '%-10s speed %5.0f ms/300 VIs  shown %5.1f  moved %4.1f%%  delay %4.0f ms  renderer %4.1f ms' % (
-            s, r['real'], r['shown'], 100 * r['moved'], r['delay'], r['ms'])
+        line = '%-10s speed %5.0f ms/300 VIs  shown %5.1f (%4.1f a second)  moved %4.1f%%  delay %4.0f ms  renderer %4.1f ms  sound dry %.1f (gap %d ms)  asleep %2.0f%%' % (
+            s, r['real'], r['shown'], 1000 * r['shown'] / r['real'], 100 * r['moved'], r['delay'], r['ms'], r['dry'], r['gap'], 100 * r['idle'])
         if t:
-            line += '   (standard %5.0f, %5.1f, %4.1f%%, %4.0f, %4.1f)' % (t['real'], t['shown'], 100 * t['moved'], t['delay'], t['ms'])
+            line += '   (standard %5.0f, %5.1f (%4.1f), %4.1f%%, %4.0f, %4.1f)' % (t['real'], t['shown'], 1000 * t['shown'] / t['real'], 100 * t['moved'], t['delay'], t['ms'])
             why = []
             if r['real'] > t['real'] * 1.03 + 30: why.append('slower game')
-            if r['shown'] < t['shown'] * 0.94 - 1: why.append('fewer frames shown')
+            # frames a real second (what the eye sees): per 300 VIs a faster game would count as fewer
+            if r['shown'] / r['real'] < t['shown'] / t['real'] * 0.94 - 0.0002: why.append('fewer frames a second')
             if r['moved'] < t['moved'] - 0.03: why.append('less even motion')
             if r['delay'] > t['delay'] * 1.15 + 10: why.append('more delay')
+            if t['dry'] is not None and r['dry'] > t['dry'] * 1.25 + 0.3: why.append('sound ran dry more often')
             if why: bad.append('%s: %s' % (s, ', '.join(why)))
         print(line)
         au = audio(os.path.join(d, s, 'log.txt'), PACED[s] + 300)

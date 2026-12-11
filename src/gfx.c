@@ -39,6 +39,7 @@
 #include "rt.h"
 #include "gfx.h"
 #include "gfx_be.h"
+#include "audio.h"
 
 /* ---------- where the time goes (profiling build: prof.c samples g_gfx_phase) ---------- */
 
@@ -3605,7 +3606,7 @@ static void run_dl(uint32_t pc) {
         uint32_t w0 = P32(pc), w1 = P32(pc + 4);
         cur_w0 = w0; cur_w1 = w1;
         pc += 8;
-        st.cmds++;
+        if (!(++st.cmds & 1023)) audio_ai_early();   /* sound whose audio tasks are done, during a long frame too */
 #ifdef MT_HOST
         if (trace_on) trace_cmd(pc, w0, w1);
 #endif
@@ -4011,11 +4012,14 @@ void gfx_run_task(uint32_t task) {
      * per frame on the PSP, drawn or not); a drawn one then takes at least `draw` in all, give or
      * take up to `spread` (the same sequence every run: frames do not all cost the same).
      * MT_GFX_SLOW=psp[,game[,spread]]: `draw` is what the PSP's renderer takes for that task's own
-     * work (psp_cost.h: fitted on PSP logs by tools/psp-sim/fit.py); game 10 ms, spread 3 ms
-     * unless given. tools/psp-sim/run.sh plays the scenes this way against the standard. */
-    static uint64_t slow_draw_us, slow_game_us, slow_spread_us, slow_draw_now;
+     * work (psp_cost.h: fitted on PSP logs by tools/psp-sim/fit.py); spread 3 ms unless given; game,
+     * unless given, the game's own CPU since the task before (every thread but this one and the
+     * audio tasks', in thousands of the Mac's instructions) times PSP_GAME_K (host MT_SIM_GAME=k).
+     * tools/psp-sim/run.sh plays the scenes this way against the standard. */
+    static uint64_t slow_draw_us, slow_game_us, slow_spread_us, slow_draw_now, slow_game_c;
     static uint32_t slow_seed = 12345;
-    static int slow_read, slow_model;
+    static int slow_read, slow_model, slow_game_model;
+    static float slow_game_k = PSP_GAME_K;
     static int64_t slow_jitter;
     if (!slow_read) {
         slow_read = 1;
@@ -4023,11 +4027,16 @@ void gfx_run_task(uint32_t task) {
         if (e) {
             slow_model = !strncmp(e, "psp", 3);
             slow_draw_us = slow_model ? 1 : (uint64_t)atol(e);
-            if (slow_model) { slow_game_us = 10000; slow_spread_us = 3000; }
+            if (slow_model) { slow_game_model = 1; slow_spread_us = 3000; }
             const char* c = strchr(e, ',');
-            if (c) { slow_game_us = (uint64_t)atol(c + 1); c = strchr(c + 1, ','); }
+            if (c) { slow_game_us = (uint64_t)atol(c + 1); slow_game_model = 0; c = strchr(c + 1, ','); }
             if (c) slow_spread_us = (uint64_t)atol(c + 1);
-            if (slow_model)
+            const char* k = getenv("MT_SIM_GAME");
+            if (k) slow_game_k = (float)atof(k);
+            if (slow_game_model)
+                LOGI(LOG_GFX, "test: the game's own work before each task, %.3f us a thousand of the Mac's instructions; each drawn one what the PSP's renderer takes for its work (give or take %u ms)",
+                     (double)slow_game_k, (unsigned)(slow_spread_us / 1000));
+            else if (slow_model)
                 LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one what the PSP's renderer takes for its work (give or take %u ms)",
                      (unsigned)(slow_game_us / 1000), (unsigned)(slow_spread_us / 1000));
             else
@@ -4036,6 +4045,12 @@ void gfx_run_task(uint32_t task) {
         }
     }
     slow_draw_now = 0;
+    if (slow_game_model) {
+        extern int g_audio_tid;
+        uint64_t c = perf_tcpu_except(sched_current_id(), g_audio_tid);
+        slow_game_us = slow_game_c ? (uint64_t)(slow_game_k * (float)(c - slow_game_c) / 1000.0f) : 0;
+        slow_game_c = c ? c : 1;
+    }
     if (slow_draw_us && !plat_unpaced()) {
         slow_seed = slow_seed * 1103515245u + 12345u;
         slow_jitter = slow_spread_us ? (int64_t)((slow_seed >> 8) % (2 * slow_spread_us + 1)) - (int64_t)slow_spread_us : 0;
@@ -4045,6 +4060,7 @@ void gfx_run_task(uint32_t task) {
     PspWork w0 = psp_work();
 #endif
     motion_drain();
+    audio_ai_early();
     uint64_t t0 = plat_time_us();
     g_gfx_phase = GPH_SKIP;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
@@ -4147,7 +4163,11 @@ void gfx_run_task(uint32_t task) {
         int64_t us = (int64_t)psp_cost_us(&w0) + slow_jitter;
         slow_draw_now = us > 1000 ? (uint64_t)us : 1000;
     }
-    while (slow_draw_now && plat_time_us() - t0 < slow_draw_now) { }   /* MT_GFX_SLOW: the PSP's drawing */
+    while (slow_draw_now && plat_time_us() - t0 < slow_draw_now) {      /* MT_GFX_SLOW: the PSP's drawing */
+        uint64_t tp = plat_time_us() + 5000;
+        while (plat_time_us() < tp && plat_time_us() - t0 < slow_draw_now) { }
+        audio_ai_early();                                                /* as every 1024 commands on the PSP */
+    }
 #endif
     if (drew_screen) {
         st.menu_frames += (uint32_t)layout2d;

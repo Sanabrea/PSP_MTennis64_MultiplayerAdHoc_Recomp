@@ -5,6 +5,11 @@
 #include <stdint.h>
 
 uint64_t plat_time_us(void);                 /* monotonic real time */
+#ifdef MT_HOST
+uint64_t plat_thread_cpu_us(void);           /* the calling thread's own CPU clock */
+uint64_t plat_thread_instr(void);            /* instructions the calling thread ran: the PSP-speed simulation's
+                                                measure of work (the same on any of the Mac's cores and clocks) */
+#endif
 void     plat_sleep_us(uint32_t us);
 
 /* A baton is a binary semaphore. Each game thread owns one and runs only while holding it, so
@@ -36,6 +41,7 @@ int plat_flipper_start(void (*fn)(void*));
 void plat_me_init(void);                     /* at boot, after the log */
 void plat_me_start(void (*fn)(void*), void* arg, uint32_t size);
 uint32_t plat_me_wait(void* arg, uint32_t size);   /* waits for it; then arg's lines are fresh; us waited */
+int plat_me_poll(void* arg, uint32_t size);   /* 1 if done (then as after plat_me_wait), 0 if still running: never waits */
 uint32_t plat_me_last_us(void);              /* the last job's time on the main CPU (0: it ran on the Media Engine) */
 uint32_t plat_me_ticks_per_ms(void);         /* the Media Engine's CP0 Count per ms (0: unknown, or no ME) */
 int plat_me_async(void);                     /* 1: jobs run beside the main CPU (0: in plat_me_start) */

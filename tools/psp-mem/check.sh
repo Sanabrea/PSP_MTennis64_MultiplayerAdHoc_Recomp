@@ -2,7 +2,7 @@
 # The PSP's memory, checked on the Mac before any PSP build is sent: the EBOOT's own size (code,
 # data, static tables: psp-size of mt.elf) against the build whose free memory the PSP logged
 # (reference.txt), so the free memory while playing is known before the PSP runs it. The big
-# blocks taken at start (N64 RAM 4160 KB, ROM cache 2048 KB, texture cache 2048 KB) are the same
+# blocks (N64 RAM 4160 KB, ROM cache 2048 KB, texture cache 2048 KB, CPU images 768 KB, one frame 512 KB) are the same
 # in every build; anything new that is allocated at run time must be added to reference.txt.
 #   tools/psp-mem/check.sh [ELF]     default build/psp/mt.elf
 set -u

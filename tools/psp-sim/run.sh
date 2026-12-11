@@ -1,13 +1,14 @@
 #!/bin/bash
 # The PSP's speed and smoothness, simulated on the Mac: every mode played in real time (paced from
 # the VI given, as on the PSP), each drawn task taking what the PSP's renderer takes for its own work
-# (src/psp_cost.h, fitted on PSP logs), each game frame 10 ms of game CPU, the audio's Media Engine
-# and main-CPU time as fitted on the PSP's log (src/audio.c), with the PSP's frame skip
-# (MT_FRAMESKIP=auto). Compared with tools/psp-sim/standard.txt: the speed, frames shown and
-# smoothness the user approved on the PSP (build 44ee5fa, 2026-12-11; doubles and cup from 9cc7098,
-# the last build without audio, which the user found smooth in every mode). Anything added (audio,
-# shadows, ad hoc) must keep every scene at the standard, and the audio must leave the Media Engine
-# its margin (judge.py).
+# (src/psp_cost.h, fitted on PSP logs), the game's own work and the audio's main-CPU copies priced
+# by the Mac's instructions (the same on any of its cores) at the PSP's rate fitted on its log of
+# a5b0b63 (PSP_GAME_K in psp_cost.h, AUD_K_* in src/audio.c), the Media Engine as fitted, with the
+# PSP's frame skip (MT_FRAMESKIP=auto). Compared with tools/psp-sim/standard.txt: a5b0b63 as this
+# simulation plays it, the build the user approved on the PSP on 2026-12-11 ("el más fluido, sin
+# lag"; its old-way sound: MT_AI_LATE=1). Every scene must keep its speed, frames a real second,
+# smoothness, delay and sound (dry-outs), and the audio must leave the Media Engine its margin
+# (judge.py); "asleep" is the margin left for ad hoc.
 #   tools/psp-sim/run.sh OUT_DIR           check against the standard
 #   tools/psp-sim/run.sh OUT_DIR --write   write the standard from this run (only for a build the
 #                                          user approved on the PSP)
@@ -28,7 +29,7 @@ for v in $(seq 11700 240 12000); do bowser="$bowser,$v:8000,$((v+6)):0,$((v+40))
 
 run() {   # scene seconds paced_from press [shots]
     mkdir -p "$out/$1"
-    MT_DIR="$out/$1" MT_SECONDS="$2" MT_PACED="$3" MT_FRAMESKIP=auto MT_GFX_SLOW="${PSP_SLOW:-psp}" MT_PRESS="$4" MT_SHOTS="${5:-}" MT_ROM="$rom" \
+    MT_DIR="$out/$1" MT_WAV_OUT="$out/$1/speaker.wav" MT_SECONDS="$2" MT_PACED="$3" MT_FRAMESKIP=auto MT_GFX_SLOW="${PSP_SLOW:-psp}" MT_PRESS="$4" MT_SHOTS="${5:-}" MT_ROM="$rom" \
         "$bin" >"$out/$1/stdout.txt" 2>&1
     echo $? >"$out/$1/exit.txt"
 }

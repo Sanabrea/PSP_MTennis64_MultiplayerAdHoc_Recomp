@@ -116,5 +116,11 @@ uint64_t perf_vi(void);                  /* returns the time it spent (not game 
 extern uint32_t mt_xlat_count;
 void perf_final(const char* why);
 void perf_thread_cpu(int id, uint64_t us);
+uint64_t perf_cpu_except(int a, int b);
+#ifdef MT_HOST
+void perf_thread_tcpu(int id, uint64_t us);
+uint64_t perf_tcpu_except(int a, int b);
+void sched_not_game(uint64_t instr);   /* the current thread's instructions priced apart (the simulation's own waits, audio sending): not the game's work */
+#endif
 
 #endif

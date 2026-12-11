@@ -18,6 +18,7 @@ PATS = {
     'skip_ms': r'\(the TV kept the frame before; ([\d.]+) ms to decide\)',
     'game': r'CPU by game thread \(ms per game frame\): (.*)',
     'real': r'real ([\d.]+) ms',
+    'slept': r'slept ([\d.]+) ms',
     'hold': r'([\d.]+) ms waiting for the frame before',
 }
 
@@ -53,7 +54,7 @@ def windows(path):
                 cur['tmem_rec'], cur['tmem_now'] = map(int, mm.groups())
             elif k == 'gi':
                 cur['gi_tris'], cur['gi_rects'], cur['gi_loads'] = map(int, mm.groups())
-            elif k in ('ms', 'real', 'skip_ms', 'hold'):
+            elif k in ('ms', 'real', 'slept', 'skip_ms', 'hold'):
                 cur.setdefault(k, float(mm.group(1)))
             else:
                 cur[k] = int(mm.group(1))

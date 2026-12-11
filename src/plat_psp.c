@@ -166,6 +166,17 @@ uint32_t plat_me_wait(void* arg, uint32_t size) {
         if (me_ticket[s & 7].arg == arg && me_ticket[s & 7].seq == s) return me_finish(s);
     return 0;
 }
+/* Done already? The jobs before it finish first (the ME runs them in order): each one done is
+ * collected here as plat_me_wait would (its lines fresh; a lost one run now), up to this one. */
+int plat_me_poll(void* arg, uint32_t size) {
+    (void)size;
+    for (uint32_t s = me_finished + 1; (int32_t)(s - me_seq) <= 0; s++) {
+        if (me_ok && (int32_t)(me->done - s) < 0) return 0;
+        me_finish(s);
+        if (me_ticket[s & 7].arg == arg) return 1;
+    }
+    return 1;
+}
 uint32_t plat_me_last_us(void) { return me_sample_us; }
 static uint32_t me_ticks_ms;                      /* CP0 Count ticks per ms on the ME (the bench) */
 uint32_t plat_me_ticks_per_ms(void) { return me_ok ? me_ticks_ms : 0; }

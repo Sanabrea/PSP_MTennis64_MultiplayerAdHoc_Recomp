@@ -21,7 +21,24 @@ static uint64_t f_sum, f_min, f_max, f_hist[4];
 static uint64_t t_cpu[MAX_IDS];
 static uint64_t tot_frames, tot_cpu_sum, tot_max;
 
-void perf_thread_cpu(int id, uint64_t us) { if (id >= 0 && id < MAX_IDS) t_cpu[id] += us; }
+static uint64_t t_tot[MAX_IDS];        /* since boot */
+#ifdef MT_HOST
+static uint64_t t_tcpu[MAX_IDS], t_ttot[MAX_IDS];   /* the Mac: each thread's own instructions (sched.c) */
+void perf_thread_tcpu(int id, uint64_t us) { if (id >= 0 && id < MAX_IDS) { t_tcpu[id] += us; t_ttot[id] += us; } }
+uint64_t perf_tcpu_except(int a, int b) {
+    uint64_t s = 0;
+    for (int i = 0; i < MAX_IDS; i++) if (i != a && i != b) s += t_ttot[i];
+    return s;
+}
+#endif
+void perf_thread_cpu(int id, uint64_t us) { if (id >= 0 && id < MAX_IDS) { t_cpu[id] += us; t_tot[id] += us; } }
+/* Every thread's CPU since boot but two (the renderer's and the audio tasks' threads): the game's
+ * own work, which the Mac's simulation of the PSP scales to the PSP's speed (gfx.c). */
+uint64_t perf_cpu_except(int a, int b) {
+    uint64_t s = 0;
+    for (int i = 0; i < MAX_IDS; i++) if (i != a && i != b) s += t_tot[i];
+    return s;
+}
 
 static void window_reset(void) {
     w0 = g_perf;
@@ -32,6 +49,9 @@ static void window_reset(void) {
     f_min = ~0ull;
     memset(f_hist, 0, sizeof(f_hist));
     memset(t_cpu, 0, sizeof(t_cpu));
+#ifdef MT_HOST
+    memset(t_tcpu, 0, sizeof(t_tcpu));
+#endif
 }
 
 void perf_start(void) {
@@ -101,6 +121,20 @@ static void report(void) {
         n += snprintf(line + n, sizeof(line) - n, " T%d %u.%u", i, MS(per));
     }
     LOGI(LOG_PERF, "%s", line);
+#ifdef MT_HOST
+    n = snprintf(line, sizeof(line), "CPU by game thread (us per game frame):");
+    for (int i = 0; i < MAX_IDS && n < (int)sizeof(line) - 24; i++) {
+        if (!t_cpu[i]) continue;
+        n += snprintf(line + n, sizeof(line) - n, " T%d %u", i, (unsigned)(w_frames ? t_cpu[i] / w_frames : t_cpu[i]));
+    }
+    LOGI(LOG_PERF, "%s", line);
+    n = snprintf(line, sizeof(line), "instructions by game thread (thousands per game frame):");
+    for (int i = 0; i < MAX_IDS && n < (int)sizeof(line) - 24; i++) {
+        if (!t_tcpu[i]) continue;
+        n += snprintf(line + n, sizeof(line) - n, " T%d %u", i, (unsigned)((w_frames ? t_tcpu[i] / w_frames : t_tcpu[i]) / 1000));
+    }
+    LOGI(LOG_PERF, "%s", line);
+#endif
     LOGI(LOG_PERF, "switches %llu, spin yields %llu, TLB slow path %llu, DMA %llu (%llu KB, %llu ms), segment loads %llu (code %llu, %llu ms), dropped events %llu, AI %llu KB, EEPROM r/w %llu/%llu",
          D(switches), D(spins), D(xlat_slow), D(dma_count), D(dma_bytes) / 1024, D(dma_us) / 1000, D(loads), D(code_loads),
          D(load_us) / 1000, D(irq_dropped), D(ai_bytes) / 1024, D(eep_reads), D(eep_writes));

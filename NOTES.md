@@ -533,8 +533,84 @@ The profiling build froze the whole PSP when the Bowser match ended (it switched
   (cache upkeep of the 90 KB job, parsing) is a fit: the PSP log's split refits it next.
   `tools/psp-mem/check.sh`: 6258 KB free expected while playing.
 
+## PSP test of a5b0b63: the normal build approved; the simulation recalibrated (2026-12-11)
+
+The user played the profiling build first (battery 93%) and the normal one last (90%): the normal
+build is "el mejor, el más fluido, sin lag", maybe a few sound skips; both are perfect at Bowser;
+the profiling build is still slow in exhibition, cup and Piranha. From now on the user gets one
+EBOOT, the normal build: the profiling build hooks every game function (+15% game logic, +5-7%
+renderer, +30% audio thread) and always plays slower.
+
+- **What the PSP measured (log 808d794d):** exhibition doubles 6778-7530 ms/300 VIs (~70% of the
+  game's speed; it still looked smooth), renderer 55.8-59.2 ms a drawn task, game logic (T4)
+  9.0-9.8, audio library (T3) 2.8-3.7, audio tasks' main CPU (T18) 1.5-1.7 ms a game frame;
+  singles 5132-6496; Bowser doubles 4943-5612, asleep 0-80 ms a window (no margin). The audio
+  tasks' main CPU is 584-928 us a task: the 16-byte map costs ~0.3 us a piece on the PSP, not the
+  0.03-0.04 modelled (start ~ 162 us + 38.4 us/KB read), so a5b0b63's "halving" did not happen
+  on the PSP. The ME bench printed "Count 0 per ms": the ME's Count does not tick there, so the
+  Media Engine's own time is unmeasured (its waits were 0-14 ms a window).
+- **The simulation had been optimistic** (it passed doubles at full speed): the game's CPU was a
+  constant 10 ms a task and the audio's main CPU a model. Now, on the Mac only, both are priced by
+  the Mac's own instruction count per thread (`plat_thread_instr`: macOS keeps the CPU's fixed
+  counters per thread; the same count in every run to 0.01%): the game's CPU is 10 us a thousand
+  instructions of every game thread but the renderer's and the audio task's (`PSP_GAME_K` in
+  `psp_cost.h`; the Mac 981 and 1294 thousand a game frame in singles and doubles against the
+  PSP's 10.0-10.6 and 12.4-13.8 ms), the audio task's copies 7.7 / 7.5 us a thousand + 26 / 17 us
+  (the Mac 63.6 / 25.2 thousand against the PSP's 490 / 190 us). A first try used the Mac thread's
+  CPU clock: 55-78 us a game frame for the same work, by the core it ran on, so the simulated speed
+  of the same build went from 5831 to 7012 ms/300 VIs between runs (and the wall time per thread
+  was useless, the Mac's switches dominate it). The renderer is refitted on a5b0b63's and
+  fccb1f4's logs (70 windows, rms 1.8 ms). The calibrated run of a5b0b63 (`MT_AI_LATE=1`) is the
+  standard now (`tools/psp-sim/standard.txt`); the judge compares frames a real second (frames per
+  300 VIs counted a faster game as worse), counts the speaker's dry-outs (fails on more) and prints
+  the share of the time asleep: the margin for ad hoc. What it still does not match: in doubles it
+  shows the PSP's frames a real second (10.5 against 10.6) and renderer time (54 against 56-59 ms)
+  but leaves more tasks undrawn (56 drawn of 150 against 69-83), so its game runs nearer full speed
+  (5670 against 6778-7530 ms/300 VIs); outside the game's threads both spend 1%. Likely the timing
+  of the game's work: the simulation spends it all before each graphics task, the PSP spreads it
+  over the game's threads, so the lateness the frame skip reads differs. Builds are compared under
+  the same model, so the gate holds; a PSP log is still the judge of absolute speed. The
+  simulation's own waits (the audio's priced copies, the early sending) run Mac instructions in the
+  game's threads: they must not count as the game's work (`sched_not_game`), or the price is paid
+  twice and more (the first run of the early sending showed T3 at 1856 thousand instructions a
+  frame instead of ~300, and every mode 30-80% slower: a fault of the model, not of the game).
+- **Where a drawn doubles task goes (~57 ms):** constant 6.6, triangles 2563 x 8.25 us = 21,
+  batches 241 x 49 us = 11.8, TMEM 4.7, the shadows' triangles 1864 x 4.6 us = 8.6. The TLB slow
+  path runs 1.29 M times a window. The profile: renderer 67% of the samples, T4 17.7%, T3 8.5%,
+  T18 4.4%; hottest game functions `func_seg31_800CB470` (~490 us a call) and `func_seg19_802ED7E0`.
+- **The ROM cache is not the problem:** replaying the Mac's DMA traces through an LRU, matches
+  miss 2-5 blocks a window at 2 MB (4 MB: -40%, more: nothing); the PSP's big miss counts are at
+  loads, where the long sound gaps (300-560 ms) are too.
+- **Sound skips in a match:** each AI buffer reached the speaker only when its audio tasks'
+  writes went into the RAM, five tasks later, so the sound came in bursts up to 100-200 ms apart
+  when frames took long, and the speaker (at ~41-48 ms at its lowest) ran dry. Now each AI buffer
+  goes out as soon as the Media Engine has done the tasks before it (looked at each audio task,
+  each VI, each graphics task and every 1024 display-list commands): it is read from the RAM with
+  those tasks' writes laid over it, oldest first, as the RAM will be once they are in; nothing is
+  written into the RAM, so the game runs exactly as before. `MT_AI_LATE=1` (Mac) keeps the old
+  way. The Mac's recorded sound is byte-identical both ways in all 9 mac-check scenes (singles,
+  doubles, cup, cup doubles, Bowser, Piranha, Ring Shot, attract, quit), RAM at the baseline;
+  99.7% of the buffers go out early (`PERF audio to the speaker`). The PSP side polls the Media
+  Engine's queue (`plat_me_poll`: collects done jobs in order, as `plat_me_wait` would, never
+  waits).
+- **Gates tightened (the user: no new noise, always at the VS screen; test every mode, singles
+  too).** `tools/mac-check` now shoots every 10 VIs of every VS screen (exhibition 12300-12600,
+  cup 11100-11400, doubles, cup doubles, both of quit's) and Ring Shot's start, and fails unless
+  every screenshot (1279) is pixel for pixel a5b0b63's (`baseline/<scene>-shots.txt`, written with
+  `--write-shots` from a5b0b63's own binary; rewrite it only after looking at the new pictures).
+  `tools/psp-mem`: fccb1f4's reference forgot two blocks taken in the game (CPU images 768 KB,
+  one frame's textures 512 KB): a5b0b63 has 4965 KB free while playing on the PSP (8293 after
+  loading), not ~6250. Still over the 4096 kept for ad hoc; the 2 MB static `mt_page_table` is the
+  biggest block to win back.
+
 ## Next steps
 
+0. Margin for ad hoc before ad hoc (asleep 0-4% of the time in every mode on the calibrated
+   simulation; doubles at ~70% speed on the PSP): the renderer's cost per batch (49 us) and per
+   triangle (8.25 us), the shadows (8.6 ms a drawn doubles task), the audio copies (the 16-byte map
+   costs ~0.3 us a piece on the PSP: price copying all against it), the TLB slow path (1.29 M a
+   window), memory (the 2 MB page table). Every step: all 9 mac-check scenes (pictures identical
+   or looked at), psp-sim at the a5b0b63 standard or better, psp-mem; one EBOOT to the user.
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
 2. Renderer speed from the next PSP profile (split by function now): the per-command and per-load bookkeeping, the texture lookup, lighting on the VFPU; the 128 screen-row loads a frame into the idle 32x32 thumbnail. Measure the native float routines (`prof_report.py --compare` against the 1a7c2e5 profile).
 3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.

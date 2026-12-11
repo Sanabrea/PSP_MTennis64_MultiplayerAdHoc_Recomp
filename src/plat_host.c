@@ -21,6 +21,20 @@ uint64_t plat_time_us(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
 }
+uint64_t plat_thread_cpu_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
+}
+/* The thread's own instruction count (macOS: the CPU's fixed counters, kept per thread). Its CPU
+ * clock was 55-78 us a game frame for the same work, by which core it ran on: the simulation of the
+ * PSP's speed scales instructions instead. */
+#ifdef __APPLE__
+extern int thread_selfcounts(int type, void* buf, size_t nbytes);
+uint64_t plat_thread_instr(void) { uint64_t c[2] = { 0, 0 }; return thread_selfcounts(1, c, sizeof(c)) ? 0 : c[0]; }
+#else
+uint64_t plat_thread_instr(void) { return plat_thread_cpu_us() * 3000u; }
+#endif
 void plat_sleep_us(uint32_t us) { usleep(us); }
 
 struct plat_baton { pthread_mutex_t m; pthread_cond_t c; int v; };
@@ -156,6 +170,7 @@ void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
     me_last = (uint32_t)(plat_time_us() - t0);
 }
 uint32_t plat_me_wait(void* arg, uint32_t size) { (void)arg; (void)size; return 0; }
+int plat_me_poll(void* arg, uint32_t size) { (void)arg; (void)size; return 1; }
 uint32_t plat_me_last_us(void) { return me_last; }
 uint32_t plat_me_ticks_per_ms(void) { return 0; }
 int plat_me_async(void) { return 0; }

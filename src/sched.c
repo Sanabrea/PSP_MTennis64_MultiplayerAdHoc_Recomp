@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "audio.h"
 
 enum { ST_STOPPED = 1, ST_RUNNABLE = 2, ST_RUNNING = 4, ST_WAITING = 8, ST_DEAD = 0x10 };
 enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
@@ -19,6 +20,9 @@ typedef struct Thr {
     int used, id, pri, state, spin, wait_kind;
     uint32_t addr, entry, arg, sp, wait_mq;
     uint64_t seq, cpu_us;
+#ifdef MT_HOST
+    uint64_t tcpu0;                 /* its pthread's own CPU clock when its slice began */
+#endif
     uint32_t runs;
     plat_baton* baton;
     recomp_context ctx;
@@ -74,9 +78,27 @@ static Thr* pick(void) {
     return best;
 }
 
+#ifdef MT_HOST
+/* The Mac: each game thread's own work (its pthread's instructions), without the switches between
+ * them, which on the Mac cost more than the game's work (the PSP-speed simulation scales this). */
+#define tcpu plat_thread_instr
+static uint64_t not_game;            /* instructions the running thread spent on what is priced apart */
+void sched_not_game(uint64_t instr) { not_game += instr; }
+#define TCPU_MARK(t) ((t)->tcpu0 = tcpu(), not_game = 0)
+#else
+#define TCPU_MARK(t) ((void)0)
+#endif
+
 static void account(void) {
     uint64_t now = plat_time_us();
     if (cur) { cur->cpu_us += now - slice_start; perf_thread_cpu(cur->id, now - slice_start); }
+#ifdef MT_HOST
+    if (cur) {
+        uint64_t c = tcpu(), d = c - cur->tcpu0;
+        perf_thread_tcpu(cur->id, d > not_game ? d - not_game : 0);
+        cur->tcpu0 = c; not_game = 0;
+    }
+#endif
     slice_start = now;
 }
 
@@ -96,6 +118,7 @@ static void switch_to(Thr* n) {
     if (!prev) for (;;) plat_baton_wait(boot_baton);       /* the boot context never runs again */
     if (prev->state == ST_DEAD) return;                     /* its PSP thread ends */
     plat_baton_wait(prev->baton);                           /* until someone switches back to us */
+    TCPU_MARK(prev);
 }
 
 static void clear_spin(void) { for (int i = 0; i < MAX_THREADS; i++) thr[i].spin = 0; }
@@ -177,7 +200,9 @@ static void advance_time(void) {
             }
         }
         vi_on_retrace();
+        audio_ai_early();
         slice_start += perf_vi();  /* the PERF report and RDRAM hash are not game CPU time */
+        if (cur) TCPU_MARK(cur);
         if (g_stop_vi && g_vi_count >= g_stop_vi) {
             perf_final("test length reached");
             log_close("test finished");
@@ -330,6 +355,7 @@ void osSetEventMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
 static void thread_main(void* arg) {
     Thr* t = (Thr*)arg;
     plat_baton_wait(t->baton);          /* first switch_to() to this thread */
+    TCPU_MARK(t);
     memset(&t->ctx, 0, sizeof(t->ctx));
     t->ctx.r29 = A(t->sp);
     t->ctx.r4 = A(t->arg);

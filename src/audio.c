@@ -403,18 +403,24 @@ static void race_job_done(const AudWrites* o) { (void)o; }
 #define ME_US_MIXER   0.80f    /* per 8 samples */
 #define ME_US_DMA_KB  4.00f
 static const float me_new[6] = { 0.49f, 0.97f, 0.70f, 0.86f, 0.31f, 0.54f };   /* ADPCM, resample, resample fast (tame table; 0.83 with every clamp), envelope, mixer, envelope at gain 0 */
-/* the main CPU's part per task, besides what it measures itself: the cache write-back before the
- * job, and the copies at the PSP's speed (snapshot in, writes out). The PSP's log: 323 us a task with
- * 18.8 KB copied, 416 with 26 KB (without the sampling waits) */
-static float CPU_US_BASE = 80.0f, CPU_US_KB = 14.0f;   /* host MT_SIM_CPU=base,kb: other values, for experiments */
-#define CPU_US_SET 0.04f               /* a 16-byte piece set in the map of predicted writes (~13 cycles at 333 MHz, with misses) */
-#define CPU_US_CHK 0.03f               /* one looked at (~10 cycles) */
+/* The main CPU's part per task on the PSP: what the same code (the copy at the start with the map,
+ * the copy into RAM) takes on the Mac, in its thread's own instructions, times the PSP/Mac ratio fitted on
+ * the PSP's log (build a5b0b63, 2026-12-11: 221-582 us a task at the start, 103-218 into RAM; host
+ * MT_SIM_AUD=start,apply for other ratios), plus the cache write-back and invalidation around the
+ * Media Engine's job (26 and 17 us a task on the PSP). An earlier model priced bytes and map
+ * pieces from guesses (0.03-0.04 us a piece): the PSP took 0.3. */
+#define AUD_QUEUE_US 26.0f
+#define AUD_COLLECT_US 17.0f
+#ifdef MT_HOST
+static float AUD_K_START = 7.7f, AUD_K_APPLY = 7.5f;   /* us per thousand Mac instructions: a5b0b63 on the PSP 490 and 190 us a task in matches; the Mac 63.6 and 25.2 thousand */
+int g_audio_tid = -1;                  /* the thread that starts audio tasks (gfx.c: not the game's own CPU) */
+#endif
 static int sim_old = -1;
 static float me_cost_us(const AudStats* s) {
     if (sim_old < 0) {
         const char* e = getenv("MT_SIM_ME"); sim_old = e && !strcmp(e, "old");
 #ifdef MT_HOST
-        if ((e = getenv("MT_SIM_CPU"))) { CPU_US_BASE = (float)atof(e); const char* c = strchr(e, ','); if (c) CPU_US_KB = (float)atof(c + 1); }
+        if ((e = getenv("MT_SIM_AUD"))) { AUD_K_START = (float)atof(e); const char* c = strchr(e, ','); AUD_K_APPLY = c ? (float)atof(c + 1) : AUD_K_START; }
 #endif
     }
     const float* f = me_new;
@@ -430,12 +436,18 @@ static float me_cost_us(const AudStats* s) {
 }
 static int sim = -1;                   /* host: simulating the PSP's timing */
 static uint64_t sim_me_free;           /* when the simulated Media Engine is free */
+#ifdef MT_HOST
+/* The simulation's waits run Mac instructions in the game's thread: not the game's own work (that
+ * is priced at the PSP's rate: counting the wait too would price it twice and more). */
+static void spin_until(uint64_t t) { uint64_t c = plat_thread_instr(); while (plat_time_us() < t) { } sched_not_game(plat_thread_instr() - c); }
+#else
 static void spin_until(uint64_t t) { while (plat_time_us() < t) { } }
+#endif
 
 /* ---- per window, for the log ---- */
 static struct { uint64_t tasks, me_us, me_max, wait_us, waits, cpu_us, cpu_snap, cpu_queue, cpu_collect, cpu_apply, lw_ops, fallbacks, write_b, skip_b, snap_b, snap_over, ram_b,
                 adpcm, resample, resample_fast, resample_wild, envmix, envmix_zero, envmix_lanes, mixer, cmds, dma, dma_rows, ovl_scan, ovl_words,
-                cyc[8], cyc_max, timed; } win;
+                cyc[8], cyc_max, timed, mac_snap, mac_apply, mac_early, ai_early, ai_ram; } win;
 
 static void ai_flush(void);
 
@@ -476,6 +488,9 @@ static void apply_one(uint32_t seq) {
         }
     }
     uint32_t copied = 0, chk0 = lw_chk;
+#ifdef MT_HOST
+    uint64_t c0 = plat_thread_instr();
+#endif
     if (mode() != M_DRY) {
         const AudWrites* o = &j->out;
         if (wp_on > 0) wp_check(seq, o);
@@ -492,7 +507,11 @@ static void apply_one(uint32_t seq) {
     applied_seq = seq;
     ai_flush();
     win.lw_ops += lw_chk - chk0;
-    if (sim > 0) spin_until(plat_time_us() + (uint64_t)(CPU_US_KB * copied / 1024.0f + CPU_US_CHK * (lw_chk - chk0)));
+#ifdef MT_HOST
+    uint64_t mac = plat_thread_instr() - c0;
+    win.mac_apply += mac;
+    if (sim > 0) spin_until(plat_time_us() + (uint64_t)(AUD_K_APPLY * (float)mac / 1000.0f + AUD_COLLECT_US));
+#endif
     win.cpu_us += plat_time_us() - t1;
     win.cpu_apply += plat_time_us() - t1;
 }
@@ -515,8 +534,15 @@ int audio_task(uint32_t task) {
     for (int k = 1; k < AUD_DEPTH_MAX; k++)
         j->prev[k - 1] = k < depth && applied_seq + (uint32_t)k < seq ? &jobs[(seq - (uint32_t)k) % NJOB].out : NULL;
     uint32_t set0 = lw_set, chk0 = lw_chk;
+#ifdef MT_HOST
+    uint64_t c0 = plat_thread_instr();
+    g_audio_tid = sched_current_id();
+#endif
     snap_take(&j->snap, j->task, seq, &wpred[seq % NJOB], wp_on > 0);
-    float map_us = CPU_US_SET * (lw_set - set0) + CPU_US_CHK * (lw_chk - chk0);
+    float start_us = 0;
+#ifdef MT_HOST
+    { uint64_t mac = plat_thread_instr() - c0; win.mac_snap += mac; start_us = AUD_K_START * (float)mac / 1000.0f + AUD_QUEUE_US; }
+#endif
     win.lw_ops += lw_set - set0 + lw_chk - chk0;
     win.snap_b += j->snap.used;
     uint64_t t_snap = plat_time_us();
@@ -536,7 +562,7 @@ int audio_task(uint32_t task) {
         float me = me_cost_us(&j->stats);
         /* the PSP's CPU queues the job once the copy is done; the Mac ran the job itself in that
          * time (about 80 us, inside the modeled copy), which the PSP's CPU does not */
-        uint64_t queued = t0 + (uint64_t)(CPU_US_BASE + CPU_US_KB * j->snap.used / 1024.0f + map_us);
+        uint64_t queued = t0 + (uint64_t)start_us;
         uint64_t start = sim_me_free > queued ? sim_me_free : queued;
         sim_me_free = jinfo[seq % NJOB].sim_done = start + (uint64_t)me;
         me_us = (uint64_t)me;
@@ -552,6 +578,7 @@ int audio_task(uint32_t task) {
     g_perf.audio_run++;
     win.tasks++;
     if (!depth) apply_upto(seq);
+    audio_ai_early();
     return 1;
 }
 
@@ -568,6 +595,12 @@ void audio_report(void) {
          (unsigned)(win.skip_b / n / 1024), (unsigned)(win.skip_b / n % 1024 * 10 / 1024), (unsigned long long)win.fallbacks);
     LOGI(LOG_PERF, "audio main CPU per task: %u us copying at the start (with the list and the map), %u queueing (cache written back), %u collecting (cache invalidated), %u copying into RAM; %u map pieces",
          (unsigned)(win.cpu_snap / n), (unsigned)(win.cpu_queue / n), (unsigned)(win.cpu_collect / n), (unsigned)(win.cpu_apply / n), (unsigned)(win.lw_ops / n));
+#ifdef MT_HOST
+    LOGI(LOG_PERF, "audio main CPU per task on the Mac: %.1f thousand instructions copying at the start, %.1f copying into RAM, %.1f sending sound early",
+         (double)win.mac_snap / (double)n / 1000.0, (double)win.mac_apply / (double)n / 1000.0, (double)win.mac_early / (double)n / 1000.0);
+#endif
+    LOGI(LOG_PERF, "audio to the speaker: %llu AI buffers as soon as the Media Engine had done their tasks, %llu once their writes were in the RAM",
+         (unsigned long long)win.ai_early, (unsigned long long)win.ai_ram);
     if (win.ram_b) LOGW(LOG_SP, "audio: %llu bytes read from the RAM by the tasks (not in the copy made at the start): not deterministic", (unsigned long long)win.ram_b);
     LOGI(LOG_PERF, "audio work per task: %u commands, %u ADPCM frames, %u resample (%u%% from a plain copy), %u envelope (%u%% of the buffer passes at gain 0), %u mixer groups of 8, %u KB DMA",
          (unsigned)(win.cmds / n), (unsigned)(win.adpcm / n), (unsigned)(win.resample / n),
@@ -607,15 +640,16 @@ void audio_report(void) {
 
 /* ---- the AI: buffers given by osAiSetNextBuffer, played once the tasks before are in ---- */
 
-static struct { uint32_t phys, len, after; } aiq[8];
+static struct { uint32_t phys, len, after, sent; } aiq[8];
 static uint32_t aiq_n;
+static int ai_late = -1;               /* host MT_AI_LATE=1: each buffer only once its tasks are in the RAM (5 tasks later) */
 
 void audio_set_freq(uint32_t hz) { if (hz) plat_audio_rate(hz); }
 
 void audio_ai_buffer(uint32_t vaddr, uint32_t len) {
     if (mode() == M_OFF) return;
     if (aiq_n == 8) { LOG_N(5, LV_WARN, LOG_AI, "AI buffer dropped (8 waiting for their audio tasks)"); return; }
-    aiq[aiq_n].phys = phys(vaddr); aiq[aiq_n].len = len & ~3u; aiq[aiq_n].after = next_seq - 1; aiq_n++;
+    aiq[aiq_n].phys = phys(vaddr); aiq[aiq_n].len = len & ~3u; aiq[aiq_n].after = next_seq - 1; aiq[aiq_n].sent = 0; aiq_n++;
     {   /* never a skipped write over it (apply_one): the last 8 different buffers */
         static uint32_t ai_next;
         int i = 0;
@@ -623,14 +657,76 @@ void audio_ai_buffer(uint32_t vaddr, uint32_t len) {
         if (i == 8) { ai_seen[ai_next & 7].phys = phys(vaddr); ai_seen[ai_next & 7].len = len & ~3u; ai_next++; }
     }
     if (applied_seq >= next_seq - 1) ai_flush();
+    else audio_ai_early();
 }
 
 static void ai_flush(void) {
     uint32_t k = 0;
     while (k < aiq_n && aiq[k].after <= applied_seq) {
         uint32_t p = aiq[k].phys, len = aiq[k].len;
-        if (p + len <= RDRAM_SIZE) plat_audio_push((const uint32_t*)(const void*)(g_rdram + p), len / 4);
+        if (!aiq[k].sent && p + len <= RDRAM_SIZE) { plat_audio_push((const uint32_t*)(const void*)(g_rdram + p), len / 4); win.ai_ram++; }
         k++;
     }
     if (k) { memmove(aiq, aiq + k, (aiq_n - k) * sizeof(aiq[0])); aiq_n -= k; }
+}
+
+/* An AI buffer's sound as soon as the Media Engine has done the tasks before it, not when their
+ * writes go into the game's RAM (5 tasks later): the game's sound then reached the speaker in
+ * bursts, up to 200 ms apart when a frame took long, and it ran dry (PSP log of a5b0b63: 1-5
+ * times every 5 s). The buffer is read from the RAM with those tasks' writes over it, oldest
+ * first: what the RAM will hold once they are in. Nothing is written into the RAM here, so the
+ * game runs exactly as before. Called at each audio task, each graphics task and each VI. */
+static uint32_t ai_tmp[0x4000 / 4];
+static int ai_ready(uint32_t after);
+/* the oldest buffer not sent yet, if it can go now; else -1 (ai_flush plays it from the RAM) */
+static int ai_next(void) {
+    for (uint32_t k = 0; k < aiq_n; k++) {
+        if (aiq[k].sent) continue;
+        if (aiq[k].after <= applied_seq || !ai_ready(aiq[k].after)) return -1;
+        if (aiq[k].phys + aiq[k].len > RDRAM_SIZE || aiq[k].len > sizeof(ai_tmp)) return -1;
+        return (int)k;
+    }
+    return -1;
+}
+static int ai_ready(uint32_t after) {
+    for (uint32_t s = applied_seq + 1; s <= after; s++) {
+        if (sim > 0) { if (plat_time_us() < jinfo[s % NJOB].sim_done) return 0; }
+        else if (!plat_me_poll(&jobs[s % NJOB], sizeof(AudJob))) return 0;
+    }
+    return 1;
+}
+void audio_ai_early(void) {
+    if (ai_late < 0) {
+        ai_late = 0;
+#ifdef MT_HOST
+        ai_late = getenv("MT_AI_LATE") != NULL;
+#endif
+    }
+    if (ai_late || aud_mode != M_ON || !depth) return;
+    int k = ai_next();
+    if (k < 0) return;                                 /* the usual case: nothing measured */
+#ifdef MT_HOST
+    uint64_t c0 = plat_thread_instr();
+#endif
+    for (; k >= 0; k = ai_next()) {
+        uint32_t p = aiq[k].phys, len = aiq[k].len;
+        memcpy(ai_tmp, g_rdram + p, len);
+        for (uint32_t s = applied_seq + 1; s <= aiq[k].after; s++) {
+            const AudWrites* o = &jobs[s % NJOB].out;
+            for (uint32_t i = 0; i < o->n; i++) {
+                uint32_t d = o->w[i].dram, n = o->w[i].len;
+                uint32_t a = d > p ? d : p, b = d + n < p + len ? d + n : p + len;
+                if (a < b) memcpy((uint8_t*)ai_tmp + (a - p), o->bytes + o->w[i].at + (a - d), b - a);   /* both 4-byte aligned: the same word layout */
+            }
+        }
+        plat_audio_push(ai_tmp, len / 4);
+        aiq[k].sent = 1;
+        win.ai_early++;
+    }
+#ifdef MT_HOST
+    uint64_t mac = plat_thread_instr() - c0;          /* the PSP's cost of it, as for the copies into RAM */
+    win.mac_early += mac;
+    sched_not_game(mac);                               /* priced here, whichever thread sends */
+    if (sim > 0) spin_until(plat_time_us() + (uint64_t)(AUD_K_APPLY * (float)mac / 1000.0f));
+#endif
 }

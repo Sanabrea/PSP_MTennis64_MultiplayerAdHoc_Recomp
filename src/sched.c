@@ -135,13 +135,11 @@ static struct { uint32_t addr, mq, msg; uint64_t fire, interval; int active; } t
 static uint64_t real_base;          /* real time of VI 0 for pacing */
 static uint32_t vi_since_run;       /* retraces with no game thread able to run */
 
-/* How far real time is past the current VI's time, in microseconds (0: on time or ahead, or not
- * paced): the renderer leaves a frame undrawn when the game runs late. */
-int64_t sched_late_us(void) {
-    if (plat_unpaced() || !real_base) return 0;
-    uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
-    return now > target ? (int64_t)(now - target) : 0;
-}
+/* How late the last VI was given to the game, in microseconds: 0 when it came on time (after a
+ * pacing sleep). The time the game has spent since that VI is not lateness: a frame normally runs
+ * for most of one or two VIs. The renderer leaves a frame undrawn when the game runs late. */
+static int64_t vi_late;
+int64_t sched_late_us(void) { return plat_unpaced() ? 0 : vi_late; }
 
 static void advance_time(void) {
     uint64_t next = vi_next;
@@ -152,6 +150,7 @@ static void advance_time(void) {
         g_vi_count++;
         if (!plat_unpaced()) {
             uint64_t target = real_base + (uint64_t)g_vi_count * 1000000ull / 60, now = plat_time_us();
+            vi_late = now > target ? (int64_t)(now - target) : 0;
             if (now < target) {
 #if MT_PROF
                 g_prof_sleeping = 1;
@@ -165,6 +164,7 @@ static void advance_time(void) {
                 slice_start += d;      /* pacing sleep is not the current thread's CPU time */
             } else if (now > target + 100000) {
                 real_base = now - (uint64_t)g_vi_count * 1000000ull / 60;   /* far behind: stop trying to catch up */
+                vi_late = 0;
                 g_perf.late_vis++;
             } else {
                 g_perf.late_vis++;

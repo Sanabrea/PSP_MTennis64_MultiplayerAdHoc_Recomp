@@ -56,7 +56,14 @@ endif
 ifeq ($(PROF),1)
 GFX_PROF_FLAGS := -finstrument-functions -finstrument-functions-exclude-file-list=include/,pspsdk,/psp/ \
                   -finstrument-functions-exclude-function-list=P32,P16,P8,chk,f2b,npow2,gi_rowbytes,tl_over,push3,emit,ge_index,to5551,c5551,rgba,T32,T8,map_x,map_y,for_rect_tile,gi_cur_idle,fnv_words,vfpu_xform,fs_known,scr_slot,is_screen_addr,texel,cc_pixel,vtx_codes,plane_dist
+# The renderer's own functions hooked too only with PROF_GFX=1: the hooks made it 75% slower on the
+# PSP. The profiling build instead compiles the renderer for size (-Os, 78 KB of code instead of
+# 100 KB, the PSP's instruction cache is 16 KB): a speed experiment against the normal build.
+ifeq ($(PROF_GFX),1)
 $(PSP_OUT)/rt/gfx.o: RT_FLAGS += $(GFX_PROF_FLAGS)
+else
+$(PSP_OUT)/rt/gfx.o: RT_FLAGS += -Os -DMT_GFX_OS=1
+endif
 endif
 
 # ---------------------------------------------------------------- PSP

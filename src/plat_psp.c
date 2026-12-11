@@ -75,6 +75,49 @@ static void writer(void* arg) {
     }
 }
 
+/* ---- watchdog ---- */
+/* A thread above everything but the HOME callback looks four times a second. A GE that has not
+ * finished for 1.5 s is reported and its queue cancelled (frozen GE = frozen HOME menu: the PSP had
+ * to be switched off); a game that has not moved for 4 s is reported once (which thread, what the
+ * renderer and the Memory Stick are doing), so log.txt says where a freeze happened. */
+static volatile int halted;             /* the fatal error screen or the exit: nothing to watch */
+static volatile uint64_t io_since;      /* a ROM read in progress started then (0: none) */
+static volatile uint32_t io_off, io_len;
+static void watchdog(void* arg) {
+    (void)arg;
+    uint32_t vi = g_vi_count;
+    uint64_t last = plat_time_us(), vi_t = last;
+    int told = 0;
+    for (;;) {
+        sceKernelDelayThread(250000);
+        if (halted) { sceKernelSleepThread(); continue; }
+        uint64_t t = plat_time_us();
+        if (t - last > 2000000) vi_t = t;              /* the PSP was asleep: not the game's time */
+        last = t;
+        uint64_t gs = gb_sync_since;
+        if (gs && t > gs && t - gs > 1500000) {
+            static char ge[320], where[200];
+            gfx_where(where, sizeof(where));
+            gb_ge_unstick(ge, sizeof(ge));
+            LOG_N(10, LV_ERROR, LOG_GFX, "the GE did not finish in %u ms: its queue cancelled so the game goes on (%s; renderer: %s)",
+                 (unsigned)((t - gs) / 1000), ge, where);
+        }
+        if (g_vi_count != vi) { vi = g_vi_count; vi_t = t; told = 0; continue; }
+        if (!told && t - vi_t > 4000000) {
+            told = 1;
+            static char where[200];
+            gfx_where(where, sizeof(where));
+            uint64_t is = io_since, ws = gb_sync_since;
+            LOGE(LOG_THR, "the game has not moved for %u s (VI %u): game thread T%d; renderer: %s; %s%u ms; ROM read: %s%u ms (offset 0x%X, %u bytes)",
+                 (unsigned)((t - vi_t) / 1000000), (unsigned)vi, sched_current_id(), where,
+                 ws ? "waiting for the GE for " : "not waiting for the GE ", (unsigned)(ws && t > ws ? (t - ws) / 1000 : 0),
+                 is ? "in progress for " : "none, ", (unsigned)(is && t > is ? (t - is) / 1000 : 0), (unsigned)io_off, (unsigned)io_len);
+            plat_writer_kick();
+        }
+    }
+}
+void plat_watchdog_start(void) { start_thread("mt_watch", watchdog, NULL, 16, 0x11); }
+
 /* ---- ROM file: direct sceIo, exact sizes (stdio refilled 32 KB for every 4 KB random read) ---- */
 struct plat_file { SceUID fd; };
 plat_file* plat_file_open(const char* path) {
@@ -84,7 +127,7 @@ plat_file* plat_file_open(const char* path) {
     f->fd = fd;
     return f;
 }
-int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
+static int read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
     int pos = sceIoLseek32(f->fd, (int)off, PSP_SEEK_SET);
     if (pos != (int)off) return pos < 0 ? pos : -1;
     uint32_t done = 0;
@@ -95,6 +138,12 @@ int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
     }
     return (int)done;
 }
+int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
+    io_off = off; io_len = n; io_since = plat_time_us() | 1;
+    int r = read_at(f, off, buf, n);
+    io_since = 0;
+    return r;
+}
 void plat_file_close(plat_file* f) { sceIoClose(f->fd); free(f); }
 
 /* Every way out goes through here. It first waits for the Memory Stick operation in progress
@@ -104,6 +153,7 @@ void plat_file_close(plat_file* f) { sceIoClose(f->fd); free(f); }
 static void safe_exit(const char* perf_why, const char* log_why) {
     static volatile int once;
     if (once++) { for (;;) sceKernelSleepThread(); }
+    halted = 1;
     SceUInt timeout = 5000000;
     int locked = io_sema < 0 || sceKernelWaitSema(io_sema, 1, &timeout) >= 0;
     exit_holds_io = 1;
@@ -193,6 +243,7 @@ void plat_exit(int code) { (void)code; safe_exit(NULL, NULL); }
 
 void plat_wait_exit(const char* msg) {
     if (gfx_active()) gb_text_mode();   /* stop the GE and give the screen back to the text */
+    halted = 1;
     pspDebugScreenSetTextColor(0xFF6060FF);
     pspDebugScreenSetXY(0, 22);
     pspDebugScreenPrintf("Error: %.60s\n", msg);

@@ -13,6 +13,7 @@
 #include <psputils.h>
 #include <pspdebug.h>
 #include <malloc.h>
+#include <stdio.h>
 #include <string.h>
 #include "rt.h"
 #include "gfx_be.h"
@@ -56,7 +57,33 @@ static float proj[16] __attribute__((aligned(16)));
 
 /* Statistics for the log (gfx.c prints them). */
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target, gb_ge_resets;
+
+/* Every wait for the GE goes through here, marked for the watchdog (plat_psp.c): a GE that never
+ * finishes would leave the game, and the HOME menu, frozen until the PSP is switched off. */
+volatile uint64_t gb_sync_since;
+static void ge_wait(void) {
+    uint64_t t0 = plat_time_us();
+    gb_sync_since = t0 | 1;
+    sceGuSync(0, 0);
+    gb_sync_since = 0;
+    gb_sync_us += plat_time_us() - t0;
+}
+/* The watchdog's last resort (its own thread): what the GE was given last, then its queue is
+ * cancelled, so the wait above returns and the game goes on (that frame is lost). */
+void gb_ge_unstick(char* buf, int n) {
+    snprintf(buf, (size_t)n, "GE state %d, list %d of %d bytes; last set: vertices %06X indices %06X (base %06X) type %06X, "
+             "texture %06X width %06X size %04X mode %06X format %u, picture %06X width %06X, %s",
+             sceGeDrawSync(1), sceGuCheckList(), LIST_BYTES,
+             sceGeGetCmd(0x01) & 0xFFFFFFu, sceGeGetCmd(0x02) & 0xFFFFFFu, sceGeGetCmd(0x10) & 0xFFFFFFu, sceGeGetCmd(0x12) & 0xFFFFFFu,
+             sceGeGetCmd(0xA0) & 0xFFFFFFu, sceGeGetCmd(0xA8) & 0xFFFFFFu, sceGeGetCmd(0xB8) & 0xFFFFu, sceGeGetCmd(0xC2) & 0xFFFFFFu,
+             sceGeGetCmd(0xC3) & 0xFu, sceGeGetCmd(0x9C) & 0xFFFFFFu, sceGeGetCmd(0x9D) & 0xFFFFFFu,
+             bound ? "drawing into an image" : "drawing into the frame");
+    PspGeBreakParam bp;
+    memset(&bp, 0, sizeof(bp));
+    sceGeBreak(1, &bp);
+    gb_ge_resets++;
+}
 
 int gb_init(void) {
     arena = memalign(64, ARENA_VERTS * sizeof(GbVertex));
@@ -97,7 +124,7 @@ int gb_init(void) {
 void gb_text_mode(void) {
     if (!inited) return;
     if (in_frame) { sceGuFinish(); in_frame = 0; }
-    sceGuSync(0, 0);
+    ge_wait();
     sceGuTerm();
     inited = 0;
     pspDebugScreenInit();
@@ -150,9 +177,7 @@ void gb_begin(uint32_t clear) {
  * wait) need its texture cache flushed. */
 static void restart_list(void) {
     sceGuFinish();
-    uint64_t t0 = plat_time_us();
-    sceGuSync(0, 0);
-    gb_sync_us += plat_time_us() - t0;
+    ge_wait();
     tb_reap();
     sceGuStart(GU_DIRECT, list);
     if (bound) sceGuDrawBufferList(bound->psm, (void*)((uint32_t)bound->px - 0x44000000u), bound->stride);
@@ -177,9 +202,7 @@ void gb_present(void) {
     if (bound) gb_target_bind(NULL);
     int used = sceGuFinish();
     if ((uint32_t)used > gb_list_peak) gb_list_peak = (uint32_t)used;
-    uint64_t t0 = plat_time_us();
-    sceGuSync(0, 0);
-    gb_sync_us += plat_time_us() - t0;
+    ge_wait();
     in_frame = 0;
     tb_reap();
     vram_epoch++;

@@ -84,7 +84,13 @@ void plat_writer_sync(void) { plat_writer_kick(); }
 
 const char* plat_dir(void) { return dir; }
 const char* plat_eboot_path(void) { return getenv("MT_EBOOT"); }
-int plat_unpaced(void) { return getenv("MT_PACED") == NULL; }
+/* MT_PACED=n: real time from VI n on (1: all of it), as fast as possible before (tests that skip
+ * the menus quickly, then measure pacing). */
+int plat_unpaced(void) {
+    static long from = -2;
+    if (from == -2) { const char* e = getenv("MT_PACED"); from = e ? atol(e) : -1; if (from == 0) from = 1; }
+    return from < 0 || g_vi_count < (uint32_t)from;
+}
 void plat_status(int line, const char* text) { fprintf(stderr, "[screen %d] %s\n", line, text); }
 
 uint32_t plat_pad(int8_t* sx, int8_t* sy) {
@@ -120,6 +126,7 @@ int plat_file_read_at(plat_file* f, uint32_t off, void* buf, uint32_t n) {
 void plat_file_close(plat_file* f) { fclose(f->f); free(f); }
 
 void plat_exit(int code) { prof_write(); rom_close(); exit(code); }
+void plat_watchdog_start(void) {}
 void plat_sampler_start(void (*fn)(void*)) {
     pthread_t t;
     pthread_create(&t, NULL, (void* (*)(void*))(void*)fn, NULL);

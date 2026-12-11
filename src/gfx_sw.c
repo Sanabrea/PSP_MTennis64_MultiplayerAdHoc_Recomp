@@ -25,7 +25,9 @@ static float vcx, vcy, vhw, vhh;
 static int sx0, sy0, sx1 = GB_W, sy1 = GB_H;
 static uint32_t frames;
 uint64_t gb_sync_us;
-uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target;
+uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target, gb_ge_resets;
+volatile uint64_t gb_sync_since;
+void gb_ge_unstick(char* buf, int n) { if (n > 0) buf[0] = 0; }
 
 static uint32_t shown[GB_W * GB_H];
 static uint32_t shot_list[64];

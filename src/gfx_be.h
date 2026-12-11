@@ -80,6 +80,9 @@ void gb_wait_gpu(void);                     /* the GPU has drawn everything sent
  * peak bytes and restarts, triangles dropped for lack of index space. */
 extern uint64_t gb_sync_us;
 extern uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs;
+extern uint32_t gb_ge_resets;            /* PSP: GE queues the watchdog cancelled */
+extern volatile uint64_t gb_sync_since;  /* PSP: when the GE wait in progress started (0: none) */
+void gb_ge_unstick(char* buf, int n);    /* PSP: what the GE was given last, then its queue cancelled */
 extern uint32_t gb_wrong_target;   /* frames that ended with the GE drawing into another picture (must stay 0) */
 
 #endif

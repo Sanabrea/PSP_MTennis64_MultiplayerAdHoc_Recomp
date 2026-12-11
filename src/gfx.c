@@ -200,7 +200,7 @@ static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped;
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2;
     uint64_t us, skip_us;
 } st;
 
@@ -1162,7 +1162,14 @@ static void clip_tri(V* a, V* b, V* c) {
 static int trace_on;
 #endif
 static void off_tri(void);
-static void tri(int i0, int i1, int i2) {
+static void tri_body(int i0, int i1, int i2);
+static inline void tri(int i0, int i1, int i2) {     /* its checks count as triangles too */
+    uint8_t ph = g_gfx_phase;
+    g_gfx_phase = GPH_TRI;
+    tri_body(i0, i1, i2);
+    g_gfx_phase = ph;
+}
+static void tri_body(int i0, int i1, int i2) {
     if ((unsigned)i0 >= NV || (unsigned)i1 >= NV || (unsigned)i2 >= NV) { st.bad_cmd++; return; }
     V *a = &vb[i0], *b = &vb[i1], *c = &vb[i2];
     if (!on_screen) {
@@ -3392,7 +3399,14 @@ static int target_on_screen(uint32_t addr, uint32_t width, uint32_t siz, uint32_
     return addr != z && siz >= 2 && (shown == 1 || (shown < 0 && width >= 300) || (width == vi_w && vi_screens() < 3));
 }
 static void fs_note(uint32_t key);
+static void set_cimg_body(uint32_t w0, uint32_t w1);
 static void set_cimg(uint32_t w0, uint32_t w1) {
+    uint8_t ph_cimg = g_gfx_phase;
+    g_gfx_phase = GPH_CIMG;
+    set_cimg_body(w0, w1);
+    g_gfx_phase = ph_cimg;
+}
+static void set_cimg_body(uint32_t w0, uint32_t w1) {
     flush_batch();
     cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
     on_screen = target_on_screen(cimg.addr, cimg.width, cimg.siz, zimg);
@@ -3641,11 +3655,14 @@ static void run_dl(uint32_t pc) {
 /* ---------- frames left undrawn (the game kept at its speed) ---------- */
 
 /* When the game runs late (the PSP took longer than a frame for the game and its drawing), a task
- * is left undrawn, at most two in a row: the TV keeps the frame before. The game's own work is the
- * same (the renderer never writes its RAM: ad hoc lockstep holds), only fewer frames are shown.
+ * is left undrawn: the TV keeps the frame before. The game's own work is the same (the renderer
+ * never writes its RAM: ad hoc lockstep holds), only fewer frames are shown. As few as possible:
+ * only once the game is a whole VI late (the lateness of the VI it was given last, so the time a
+ * frame normally takes is not counted), one at a time, two in a row only when three VIs late.
  * Never a task that draws into an image the last drawn task did not draw into (a transition's or
  * the pause's snapshot, drawn once and shown for many frames): such a task is always drawn.
- * Host: MT_FRAMESKIP=force leaves every other task that may go undrawn (tests). */
+ * Host: MT_FRAMESKIP=force leaves every other task that may go undrawn, force2 two of every three
+ * (the pattern of a PSP far behind; tests). */
 #define FS_N 16
 static uint32_t fs_prev[FS_N], fs_cur[FS_N];
 static int fs_nprev = -1, fs_ncur, fs_cur_full, fs_prev_full, fs_run, fs_mode = -1;
@@ -3694,17 +3711,20 @@ static int fs_skip(uint32_t dl) {
     if (fs_mode < 0) {
 #ifdef MT_HOST
         const char* e = getenv("MT_FRAMESKIP");
-        fs_mode = e && !strcmp(e, "force") ? 2 : 0;
+        fs_mode = e && !strcmp(e, "force") ? 2 : e && !strcmp(e, "force2") ? 3 : e && !strcmp(e, "auto") ? 1 : 0;
 #else
         fs_mode = 1;
 #endif
-        if (fs_mode) LOGI(LOG_GFX, "frames left undrawn when the game runs late (%s)", fs_mode == 2 ? "every other one that may go: test" : "at most two in a row");
+        if (fs_mode) LOGI(LOG_GFX, "frames left undrawn when the game runs late (%s)", fs_mode == 2 ? "every other one that may go: test" :
+                          fs_mode == 3 ? "two of every three that may go: test" : "once it is a VI late, one at a time");
     }
     if (!fs_mode || fs_nprev < 0 || fs_prev_full || frame_open || fs_run >= 2) return 0;
     if (fs_mode == 1) {
         if (fs_last_us < 12000) return 0;            /* a quick frame: little to gain */
-        if (sched_late_us() < 8000) return 0;        /* on time */
-    } else if (fs_run >= 1) return 0;
+        int64_t late = sched_late_us();
+        if (late < 16667) return 0;                  /* less than a VI late: drawn */
+        if (fs_run >= 1 && late < 50000) return 0;   /* two in a row only three VIs late */
+    } else if (fs_run >= fs_mode - 1) return 0;
     return fs_safe(dl);
 }
 static void fs_drawn(uint64_t us) {
@@ -3725,6 +3745,7 @@ static void reset_rsp(void) {
 
 void gfx_run_task(uint32_t task) {
     if (init_failed) return;
+    g_gfx_phase = GPH_TASK;
     gi_dma_check();
     if (!inited) {
 #ifdef MT_HOST
@@ -3733,23 +3754,47 @@ void gfx_run_task(uint32_t task) {
 #endif
         if (gb_init() != 0) { init_failed = 1; LOGE(LOG_GFX, "the screen could not be set up: no graphics"); return; }
         inited = 1;
-        LOGI(LOG_GFX, "renderer started (F3DEX2 on %s, %dx%d)",
+#ifndef MT_GFX_OS
+#define MT_GFX_OS 0
+#endif
+        LOGI(LOG_GFX, "renderer started (F3DEX2 on %s, %dx%d%s)",
 #ifdef __psp__
              "the GE",
 #else
              "the software renderer",
 #endif
-             GB_W, GB_H);
+             GB_W, GB_H, MT_GFX_OS ? "; its code compiled for size: a speed test" : "");
     }
+#ifdef MT_HOST
+    /* MT_GFX_SLOW=draw[,game] (microseconds): the PSP's costs, for pacing tests on the Mac. Every
+     * task first takes `game` (the game's and the audio's own CPU per frame on the PSP, drawn or
+     * not); a drawn one then takes at least `draw` in all. */
+    static uint64_t slow_draw_us, slow_game_us;
+    static int slow_read;
+    if (!slow_read) {
+        slow_read = 1;
+        const char* e = getenv("MT_GFX_SLOW");
+        if (e) {
+            slow_draw_us = (uint64_t)atol(e);
+            const char* c = strchr(e, ',');
+            if (c) slow_game_us = (uint64_t)atol(c + 1);
+            LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one %u ms more (the PSP's costs)",
+                 (unsigned)(slow_game_us / 1000), (unsigned)(slow_draw_us / 1000));
+        }
+    }
+    if (slow_game_us) { uint64_t g0 = plat_time_us(); while (plat_time_us() - g0 < slow_game_us) { } }
+#endif
     uint64_t t0 = plat_time_us();
-    g_gfx_phase = GPH_DL;
+    g_gfx_phase = GPH_SKIP;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
     if (fs_skip(dl)) {
         fs_run++; st.skipped++;
+        if (fs_run == 2) st.skipped2++;
         st.skip_us += plat_time_us() - t0;
         g_gfx_phase = GPH_NONE;
         return;
     }
+    g_gfx_phase = GPH_TASK;
     aspect_update();
     if (!frame_open) {
         g_gfx_phase = GPH_GE;
@@ -3777,6 +3822,7 @@ void gfx_run_task(uint32_t task) {
     off_task++;
     bad_addr = 0;
     uint32_t tris0 = st.tris, rects0 = st.rects;
+    g_gfx_phase = GPH_DL;
     run_dl(dl);
     if (sl.nowait) sl.on = sl.nowait = 0;   /* drawn into an image from the GE's picture: nothing left to read */
     sl_fill();                          /* the picture it points to is shown no more after this */
@@ -3827,6 +3873,7 @@ void gfx_run_task(uint32_t task) {
                         (unsigned)bad_cmd_w0, (unsigned)bad_cmd_w1, (unsigned)bad_t.addr, (unsigned)bad_t.width, (unsigned)bad_t.siz, (unsigned)cimg.addr, (unsigned)bad_phase);
     /* TMEM as the task left it: loads still only recorded are done now, while the RAM they read is
      * what it was (the next task may find the game's buffers changed). At most 4 KB. */
+    g_gfx_phase = GPH_TASK;
     tmem_sync_all();
     tl_n = 0;                                        /* and what TMEM holds is known by its bytes only */
     if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
@@ -3839,6 +3886,9 @@ void gfx_run_task(uint32_t task) {
         frame_open = 0;
         st.frames++;
     }
+#ifdef MT_HOST
+    while (slow_draw_us && plat_time_us() - t0 < slow_draw_us) { }     /* MT_GFX_SLOW: the PSP's drawing */
+#endif
     st.tasks++;
     st.us += plat_time_us() - t0;
     fs_drawn(plat_time_us() - t0);
@@ -3846,6 +3896,18 @@ void gfx_run_task(uint32_t task) {
 }
 
 int gfx_active(void) { return inited && !init_failed; }
+
+static const char* const gph_name[GPH_N] = { "between tasks", "display list", "vertices", "matrices", "triangles", "rectangles",
+                                             "state", "texture lookup", "texture decode", "TMEM loads", "GE calls", "end of frame (GE wait)",
+                                             "vertex colours", "texture hashing", "images drawn by the CPU", "deciding to leave a frame undrawn",
+                                             "changes of the image drawn into", "start and end of tasks" };
+/* What the renderer is doing, for the watchdog (another thread: a snapshot, maybe torn). */
+void gfx_where(char* buf, int n) {
+    unsigned ph = g_gfx_phase;
+    snprintf(buf, (size_t)n, "%s, command %08X:%08X, drawing into 0x%06X%s, texture image 0x%06X, %u tasks drawn",
+             ph < GPH_N ? gph_name[ph] : "?", (unsigned)cur_w0, (unsigned)cur_w1, (unsigned)cimg.addr,
+             on_screen ? " (the screen)" : "", (unsigned)timg.addr, (unsigned)st.tasks);
+}
 
 /* The 4:3 picture's width over the screen's in wide mode (0.756 on the PSP), a little less so the
  * test keeps what is right at the edges: 1 when the 3D is shown 4:3 or stretched. Fixed for the
@@ -3905,13 +3967,15 @@ void gfx_report(void) {
         LOGI(LOG_PERF, "GFX work left out: %u rectangles into images nothing reads, %u vertices of 3D drawn into images (not transformed), %u screen triangles that used one of those vertices; %u partial depth fills, %u full-width pictures carried to the wide screen's edges",
              (unsigned)st.off_idle_rects, (unsigned)st.vtx_hidden, (unsigned)st.stale_tris, (unsigned)st.depth_fills, (unsigned)st.wide_rects);
     if (st.past_end) LOGI(LOG_PERF, "GFX texture bytes loaded from past the end of the 4 MB of RAM (read as zeros, as on the console): %u", (unsigned)st.past_end);
-    if (st.skipped) LOGI(LOG_PERF, "GFX frames left undrawn to keep the game at its speed: %u (the TV kept the frame before; %u.%u ms to decide)",
-                         (unsigned)st.skipped, (unsigned)(st.skip_us / 1000), (unsigned)(st.skip_us / 100 % 10));
+    if (st.skipped) LOGI(LOG_PERF, "GFX frames left undrawn to keep the game at its speed: %u, %u of them right after another (the TV kept the frame before; %u.%u ms to decide)",
+                         (unsigned)st.skipped, (unsigned)st.skipped2, (unsigned)(st.skip_us / 1000), (unsigned)(st.skip_us / 100 % 10));
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
          (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),
          (unsigned)(gb_list_peak >> 10), (unsigned)gb_list_restarts, (unsigned)gb_dropped);
     gb_sync_us = 0; gb_list_restarts = 0; gb_dropped = 0;
+    if (gb_ge_resets) LOGW(LOG_GFX, "the GE was stopped %u times so the game could go on (it never finished a frame: see the error above)", (unsigned)gb_ge_resets);
+    gb_ge_resets = 0;
 #endif
     if (gb_wrong_target) {
         LOGW(LOG_GFX, "%u frames ended with the GE drawing into another of the three pictures (they flicker)", (unsigned)gb_wrong_target);
@@ -3919,9 +3983,7 @@ void gfx_report(void) {
     }
 #if MT_PROF
     {   /* the sampler's 1 ms samples while the renderer ran, by what it was doing */
-        static const char* const name[GPH_N] = { "", "display list", "vertices", "matrices", "triangles", "rectangles",
-                                                 "state", "texture lookup", "texture decode", "TMEM loads", "GE calls", "end of frame (GE wait)",
-                                                 "vertex colours", "texture hashing", "images drawn by the CPU" };
+        const char* const* name = gph_name;
         uint32_t tot = 0;
         for (int i = 1; i < GPH_N; i++) tot += g_gfx_phase_samples[i];
         if (tot) {

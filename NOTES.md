@@ -296,6 +296,37 @@ work about a hundred times faster, so the Mac cannot rank the PSP's costs. Chang
 - The profiling build hooks the renderer's functions too, so the next `prof.txt` splits its time
   by function instead of only by phase.
 
+## PSP test of a1fab7b: jerky and sped up, a freeze in Ring Shot (2026-12-11)
+
+Both builds felt sped up and jerky; the profiling build froze the whole PSP in Ring Shot (after an
+exhibition; no HOME menu, switched off) and showed noise once at the VS screen. Findings:
+- **The game ran at the console's speed** (300 VIs in 5 s: the PERF window's 4961 ms leave out the
+  39 ms RAM hash), where fcd4d28 ran exhibition at about half speed. But only 51-64 of every 150
+  game frames were drawn in matches: the frame skip took the time since the current VI for
+  lateness, and a frame normally starts 8 ms or more after its VI (the audio and the game run
+  first), so it skipped two of every three frames even with 30% of the time asleep.
+- **Fix:** lateness = how late the last VI reached the game (`sched_late_us`, set when the VI is
+  given: 0 after a pacing sleep). A task is left undrawn only once the game is a whole VI late, two
+  in a row only when three VIs late. Not shipped before a simulation on the Mac: `MT_PACED=<vi>`
+  (real time from that VI on), `MT_GFX_SLOW=draw,game` (each task takes `game` us, each drawn one
+  `draw` us more: the PSP's measured costs) and `MT_FRAMESKIP=auto` (the PSP's decision logic).
+  Exhibition paced from VI 12600 (the match), per 150 game frames: 22+8.5 ms (under budget) 150
+  shown; 27+8.5 ms (exhibition on the PSP) 131 shown, never two undrawn in a row; 40+9 ms (Bowser
+  with power shots) 90 shown, none in a row; all three at full speed (300 VIs in 5.0 s). 62+9 ms
+  (the hooked profiling build) 75 shown, about 12 in a row, the game at 79% speed: past that, the
+  game slows down rather than showing one frame in three.
+- **The freeze** did not happen on the Mac (exhibition, then Ring Shot, two of every three frames
+  undrawn; the VS screen shot every 4 VIs: no noise, no warnings). The log stops with nothing wrong
+  (the writer flushes about every 2 s). A frozen HOME menu fits a GE that never finished a frame. A
+  **watchdog** thread (priority 0x11) now logs a GE wait over 1.5 s with the GE's last addresses
+  and cancels its queue (`sceGeBreak(1)`) so the game goes on, and logs a game that has not moved
+  for 4 s with the thread, the renderer's command and any Memory Stick read in progress.
+- The profiling build hooked the renderer's functions: 62 ms a task against 35 in the normal build,
+  too distorted to rank them. The hooks are now `PROF_GFX=1` only; the profiling build instead has
+  finer phases (triangles with their culling, skip decisions, image changes, task start/end) and
+  compiles the renderer with `-Os` (78 KB of code instead of 100, against a 16 KB instruction
+  cache): its ms per task in the same scene against the normal build's says which is faster.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

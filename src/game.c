@@ -99,6 +99,7 @@ void rt_main(const char* dir) {
     plat_status(1, "Mario Tennis PSP - CPU test build");
     plat_status(2, "No picture or sound yet: measuring the game.");
     prof_start();
+    plat_watchdog_start();
     sched_boot(boot);
 }
 

@@ -327,6 +327,37 @@ exhibition; no HOME menu, switched off) and showed noise once at the VS screen. 
   compiles the renderer with `-Os` (78 KB of code instead of 100, against a 16 KB instruction
   cache): its ms per task in the same scene against the normal build's says which is faster.
 
+## PSP test of 27938bc: smoother but "sped up", VS noise again (2026-12-11)
+
+- Normal build: exhibition (a heavy court, about 7000 vertices a frame with the players' shadows)
+  50-54 ms per drawn task, 63-70 of 150 frames shown; Bowser 24-25 ms, 116-128 shown; Ring Shot
+  40-45 ms, 70-80 shown; the game at full speed or a little under (5.0-6.3 s per 300 VIs). The
+  profiling build (renderer at `-Os`) took 38-46 ms in Bowser and 65-71 in Ring Shot: `-Os` is
+  60% slower than `-O2` on the PSP, so the instruction-cache idea was wrong; back to `-O2`.
+- The console's speed: the PAL longplay (30 fps video of a 50 Hz console) repeats every sixth
+  video frame in matches, Ring Shot and the other modes sampled (325-5800 s): a new picture every
+  2 VIs, the game's full rate, with rare slowdowns. So the port's 2 VIs per game frame is right;
+  the "sped up" feel was not the game's speed.
+- The cause: frames went on screen as soon as drawn. A slow frame came late and the quick ones
+  after it caught up (and the frame skip made the steps uneven), so the motion rushed and stalled.
+  Simulated on the Mac with the PSP's costs and a spread of +-4-6 ms (`MT_GFX_SLOW=draw,game,spread`,
+  now applied only to paced VIs), counting how many frames stayed on screen as many VIs as the
+  game moved: Bowser-like 116-150 of 150, Ring Shot-like 48-65 of 77, the heavy exhibition 14-28
+  of 64.
+- Fix: frames go on screen at their pace. Each drawn frame gets a time: its game time (the real
+  time of its task's VI) plus a delay of whole VIs, enough for the slowest of the last 16 frames
+  plus half a VI (grows at once, drops one VI after 16 frames that fit, at most 8 VIs; a slower
+  frame is shown when ready and not counted). On the PSP a thread at priority 0x10 wakes at each
+  vblank and flips the waiting frame at the vblank nearest its time (`IMMEDIATE`, in the vblank);
+  one frame waits at most (a second waits in `gb_present`); the picture drawn next is neither on
+  screen nor waiting. The old code could start drawing into the picture still on screen when two
+  frames finished within one vblank (cheap 2D frames catching up). The Mac simulates the 59.94 Hz
+  vblanks (`MT_PACE=asap` = the old way). Same costs: Bowser-like 147-150 of 150 even, Ring
+  Shot-like 75-79 of 78, heavy exhibition 59-64 of 64; the game's speed unchanged or better; frames
+  on screen 10-25 ms later than before (Bowser about 50 ms after their game time, Ring Shot 85,
+  heavy exhibition 133). `GFX motion` in the log counts it on the PSP.
+- VS noise: no warning in either log; not reproduced on the Mac.
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.

@@ -80,6 +80,7 @@ void event_raise_later(int ev);
 int  event_registered(int ev);
 int  sched_current_id(void);
 int64_t sched_late_us(void);              /* how late the last VI was given to the game (0: on time, or not paced) */
+uint64_t sched_vi_time_us(uint32_t vi);   /* the real time VI vi is due at the game's speed (0: not paced) */
 void sched_dump_threads(int level);
 
 /* prof.c (profiling builds: make psp-prof / host-prof) */

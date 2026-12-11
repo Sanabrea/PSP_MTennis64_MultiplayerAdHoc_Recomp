@@ -47,7 +47,10 @@ typedef struct { void* px; int stride, h, psm; } GbTarget;
 
 int  gb_init(void);                         /* 0 when the screen is ready */
 void gb_begin(uint32_t clear_color);        /* start a frame: colour cleared, depth 0 */
-void gb_present(void);                      /* end the frame and show it */
+void gb_present(uint64_t due_us, uint64_t game_us);   /* end the frame; show it at the vblank nearest due_us
+                                            * (0: the next one), at most one frame waiting (a second waits
+                                            * here); game_us: its game time, for gfx_shown */
+void gfx_shown(uint64_t game_us, uint64_t shown_us);   /* backend (any thread): a frame went on screen */
 void gb_text_mode(void);                    /* stop drawing and give the screen back to the debug text (errors) */
 void gb_viewport(float cx, float cy, float hw, float hh);   /* x = cx + ndc.x * hw, y = cy - ndc.y * hh */
 void gb_scissor(int x0, int y0, int x1, int y1);            /* PSP pixels, x1 and y1 excluded */
@@ -84,5 +87,7 @@ extern uint32_t gb_ge_resets;            /* PSP: GE queues the watchdog cancelle
 extern volatile uint64_t gb_sync_since;  /* PSP: when the GE wait in progress started (0: none) */
 void gb_ge_unstick(char* buf, int n);    /* PSP: what the GE was given last, then its queue cancelled */
 extern uint32_t gb_wrong_target;   /* frames that ended with the GE drawing into another picture (must stay 0) */
+extern uint64_t gb_hold_us;        /* time a finished frame waited for the one before to go on screen */
+extern uint32_t gb_replaced;       /* frames replaced by a newer one before they were shown */
 
 #endif

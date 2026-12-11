@@ -30,6 +30,7 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy);   /* N64 buttons of controller 1 */
 void plat_sysinfo(void);
 void plat_sampler_start(void (*fn)(void*));    /* profiling: a thread above the game */
 void plat_watchdog_start(void);              /* PSP: reports a frozen game or GE in log.txt, unsticks the GE */
+int plat_flipper_start(void (*fn)(void*));    /* PSP: the thread that puts finished frames on screen (0: started) */
 
 /* Read-only file with positional reads (the ROM). Callers hold plat_io_lock. */
 typedef struct plat_file plat_file;

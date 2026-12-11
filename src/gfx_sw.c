@@ -189,7 +189,39 @@ const void* gb_shown(int* stride) {
     return shown;
 }
 
-void gb_present(void) {
+/* When each frame would go on screen on the PSP (paced runs only: MT_PACED), for the motion
+ * statistics: vblanks every 16683 us (59.94 Hz). A frame with a time goes on at the vblank nearest
+ * it, one frame waits at most (the next one waits here, as the renderer does on the PSP, so the
+ * game is held back the same). Without a time it goes on at the next vblank; the PSP's earlier
+ * code did that with no waiting, so a frame finished before the vblank replaced the one before
+ * (MT_PACE=asap: as then). */
+#define VBL_US 16683
+uint64_t gb_hold_us;
+uint32_t gb_replaced;
+static uint64_t vbl0, q_at, q_game;     /* the frame waiting: the vblank it goes on at, its game time */
+static uint64_t vbl_after(uint64_t t) { return vbl0 + ((t - vbl0) / VBL_US + 1) * VBL_US; }
+static void pace_sim(uint64_t due, uint64_t game) {
+    uint64_t now = plat_time_us();
+    if (!vbl0) vbl0 = now;
+    uint64_t at;
+    if (due) {
+        if (q_at) {                           /* the frame before is still waiting: so is this one */
+            if (q_at > now) { gb_hold_us += q_at - now; while (plat_time_us() < q_at) { } now = plat_time_us(); }
+            gfx_shown(q_game, q_at);
+        }
+        uint64_t from = due > now + VBL_US / 2 ? due - VBL_US / 2 : now;
+        at = vbl_after(from > now ? from - 1 : now);
+        if (q_at && at <= q_at) at = q_at + VBL_US;
+    } else {
+        at = vbl_after(now);
+        if (q_at && q_at == at) gb_replaced++;          /* not shown: this one took its vblank */
+        else if (q_at) gfx_shown(q_game, q_at);
+    }
+    q_at = at; q_game = game;
+}
+
+void gb_present(uint64_t due_us, uint64_t game_us) {
+    if (game_us) pace_sim(due_us, game_us);
     frames++;
     memcpy(shown, fb, sizeof(shown));
     int shoot = 0;

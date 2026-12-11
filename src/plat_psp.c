@@ -117,6 +117,7 @@ static void watchdog(void* arg) {
     }
 }
 void plat_watchdog_start(void) { start_thread("mt_watch", watchdog, NULL, 16, 0x11); }
+int plat_flipper_start(void (*fn)(void*)) { return start_thread("mt_flip", fn, NULL, 8, 0x10); }
 
 /* ---- ROM file: direct sceIo, exact sizes (stdio refilled 32 KB for every 4 KB random read) ---- */
 struct plat_file { SceUID fd; };

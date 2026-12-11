@@ -201,7 +201,8 @@ static struct {
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
              gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2;
-    uint64_t us, skip_us;
+    uint32_t mo_n, mo_even, mo_fast, mo_slow, mo_lat_max;
+    uint64_t us, skip_us, mo_lat;
 } st;
 
 /* ---------- matrices ---------- */
@@ -3733,6 +3734,78 @@ static void fs_drawn(uint64_t us) {
     fs_ncur = 0; fs_cur_full = 0; fs_run = 0; fs_last_us = us;
 }
 
+/* ---------- frames shown at the game's pace ---------- */
+
+/* A drawn frame goes on screen a fixed time after its game time (the real time of the VI its task
+ * started at): the same delay for every frame, so the motion keeps the game's speed even when some
+ * frames take longer to draw or are left undrawn (shown as soon as drawn, a late frame and the
+ * quick ones after it rushed to catch up: the game looked sped up and jerky). The delay is whole
+ * VIs (game times are on the VI grid, so every frame lands at the same point between vblanks),
+ * enough for the slowest of the last 16 frames from its game time to drawn, plus half a VI: it
+ * grows at once and drops one VI only after 16 frames in a row that would fit (each change is one
+ * uneven step). At most 8 VIs: a slower frame (a transition) is shown when ready and does not
+ * count (the delay, and so the controls' lag, would stay up for seconds after it). Host:
+ * MT_PACE=asap shows each frame at the next vblank, as the PSP did before (to compare). */
+#define PACE_VI 16667u
+#define PACE_MAX_VIS 8u
+#define PACE_MAX_US (PACE_MAX_VIS * PACE_VI)
+static uint32_t pace_d[16];
+static int pace_i, pace_mode = -1, pace_low;
+static uint32_t pace_vis, pace_lat;
+static uint64_t pace_due(uint64_t game_us, uint64_t ready_us) {
+    if (pace_mode < 0) {
+        pace_mode = 1;
+#ifdef MT_HOST
+        const char* e = getenv("MT_PACE");
+        if (e && !strcmp(e, "asap")) pace_mode = 0;
+#endif
+        LOGI(LOG_GFX, "%s", pace_mode ? "frames shown at the game's pace: each the same whole number of VIs after its game time (enough for the last 16 frames, at most 8)"
+                                      : "frames shown at the next vblank once drawn (test)");
+    }
+    if (!game_us || !pace_mode) return 0;
+    uint64_t d = ready_us > game_us ? ready_us - game_us : 0;
+    if (d < PACE_MAX_US) pace_d[pace_i++ & 15] = (uint32_t)d;   /* a slower one (a transition) is just late */
+    uint32_t m = 0;
+    for (int i = 0; i < 16; i++) if (pace_d[i] > m) m = pace_d[i];
+    uint32_t need = (m + PACE_VI / 2 + PACE_VI - 1) / PACE_VI;
+    if (need > PACE_MAX_VIS) need = PACE_MAX_VIS;
+    if (need > pace_vis) { pace_vis = need; pace_low = 0; }
+    else if (need < pace_vis) { if (++pace_low >= 16) { pace_vis--; pace_low = 0; } }
+    else pace_low = 0;
+    pace_lat = pace_vis * PACE_VI;
+    return game_us + pace_lat;
+}
+
+/* What went on screen when (the backend reports it, on the PSP from its own thread), for the log:
+ * between two frames shown, the game moved some VIs; on screen the frame before stayed as many VIs
+ * (even), fewer (the motion rushed ahead) or more (it was held back). */
+#define SHOWN_N 64
+static struct { uint64_t game, shown; } shown_ring[SHOWN_N];
+static volatile uint32_t shown_w, shown_r;
+static uint64_t mo_game, mo_shown;
+void gfx_shown(uint64_t game_us, uint64_t shown_us) {
+    uint32_t w = shown_w;
+    if (w - shown_r >= SHOWN_N) return;
+    shown_ring[w % SHOWN_N].game = game_us; shown_ring[w % SHOWN_N].shown = shown_us;
+    shown_w = w + 1;
+}
+static void motion_drain(void) {
+    while (shown_r != shown_w) {
+        uint64_t g = shown_ring[shown_r % SHOWN_N].game, s = shown_ring[shown_r % SHOWN_N].shown;
+        shown_r++;
+        if (!g || s < g) continue;
+        uint32_t lat = (uint32_t)(s - g);
+        st.mo_lat += lat;
+        if (lat > st.mo_lat_max) st.mo_lat_max = lat;
+        st.mo_n++;
+        if (mo_shown && g > mo_game && s > mo_shown) {
+            uint32_t dg = (uint32_t)((g - mo_game + 8333) / 16667), ds = (uint32_t)((s - mo_shown + 8341) / 16683);
+            if (ds == dg) st.mo_even++; else if (ds < dg) st.mo_fast++; else st.mo_slow++;
+        }
+        mo_game = g; mo_shown = s;
+    }
+}
+
 /* ---------- tasks ---------- */
 
 static void reset_rsp(void) {
@@ -3754,22 +3827,21 @@ void gfx_run_task(uint32_t task) {
 #endif
         if (gb_init() != 0) { init_failed = 1; LOGE(LOG_GFX, "the screen could not be set up: no graphics"); return; }
         inited = 1;
-#ifndef MT_GFX_OS
-#define MT_GFX_OS 0
-#endif
-        LOGI(LOG_GFX, "renderer started (F3DEX2 on %s, %dx%d%s)",
+        LOGI(LOG_GFX, "renderer started (F3DEX2 on %s, %dx%d)",
 #ifdef __psp__
              "the GE",
 #else
              "the software renderer",
 #endif
-             GB_W, GB_H, MT_GFX_OS ? "; its code compiled for size: a speed test" : "");
+             GB_W, GB_H);
     }
 #ifdef MT_HOST
-    /* MT_GFX_SLOW=draw[,game] (microseconds): the PSP's costs, for pacing tests on the Mac. Every
-     * task first takes `game` (the game's and the audio's own CPU per frame on the PSP, drawn or
-     * not); a drawn one then takes at least `draw` in all. */
-    static uint64_t slow_draw_us, slow_game_us;
+    /* MT_GFX_SLOW=draw[,game[,spread]] (microseconds): the PSP's costs, for pacing tests on the Mac
+     * (paced VIs only: MT_PACED). Every task first takes `game` (the game's and the audio's own CPU
+     * per frame on the PSP, drawn or not); a drawn one then takes at least `draw` in all, give or
+     * take up to `spread` (the same sequence every run: frames do not all cost the same). */
+    static uint64_t slow_draw_us, slow_game_us, slow_spread_us, slow_draw_now;
+    static uint32_t slow_seed = 12345;
     static int slow_read;
     if (!slow_read) {
         slow_read = 1;
@@ -3777,13 +3849,21 @@ void gfx_run_task(uint32_t task) {
         if (e) {
             slow_draw_us = (uint64_t)atol(e);
             const char* c = strchr(e, ',');
-            if (c) slow_game_us = (uint64_t)atol(c + 1);
-            LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one %u ms more (the PSP's costs)",
-                 (unsigned)(slow_game_us / 1000), (unsigned)(slow_draw_us / 1000));
+            if (c) { slow_game_us = (uint64_t)atol(c + 1); c = strchr(c + 1, ','); }
+            if (c) slow_spread_us = (uint64_t)atol(c + 1);
+            LOGI(LOG_GFX, "test: each task takes %u ms of game time, each drawn one %u ms more (give or take %u: the PSP's costs)",
+                 (unsigned)(slow_game_us / 1000), (unsigned)(slow_draw_us / 1000), (unsigned)(slow_spread_us / 1000));
         }
     }
-    if (slow_game_us) { uint64_t g0 = plat_time_us(); while (plat_time_us() - g0 < slow_game_us) { } }
+    slow_draw_now = 0;
+    if (slow_draw_us && !plat_unpaced()) {
+        slow_seed = slow_seed * 1103515245u + 12345u;
+        int64_t j = slow_spread_us ? (int64_t)((slow_seed >> 8) % (2 * slow_spread_us + 1)) - (int64_t)slow_spread_us : 0;
+        slow_draw_now = (uint64_t)((int64_t)slow_draw_us + j);
+        uint64_t g0 = plat_time_us(); while (plat_time_us() - g0 < slow_game_us) { }
+    }
 #endif
+    motion_drain();
     uint64_t t0 = plat_time_us();
     g_gfx_phase = GPH_SKIP;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
@@ -3877,18 +3957,19 @@ void gfx_run_task(uint32_t task) {
     tmem_sync_all();
     tl_n = 0;                                        /* and what TMEM holds is known by its bytes only */
     if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
+#ifdef MT_HOST
+    while (slow_draw_now && plat_time_us() - t0 < slow_draw_now) { }   /* MT_GFX_SLOW: the PSP's drawing */
+#endif
     if (drew_screen) {
         st.menu_frames += (uint32_t)layout2d;
         if ((uint32_t)arena_used > st.arena_peak) st.arena_peak = (uint32_t)arena_used;
         g_gfx_phase = GPH_END;
         if (bound_gi) bind_to(NULL);
-        gb_present();
+        uint64_t game_us = sched_vi_time_us(task_vi);
+        gb_present(pace_due(game_us, plat_time_us()), game_us);
         frame_open = 0;
         st.frames++;
     }
-#ifdef MT_HOST
-    while (slow_draw_us && plat_time_us() - t0 < slow_draw_us) { }     /* MT_GFX_SLOW: the PSP's drawing */
-#endif
     st.tasks++;
     st.us += plat_time_us() - t0;
     fs_drawn(plat_time_us() - t0);
@@ -3977,6 +4058,12 @@ void gfx_report(void) {
     if (gb_ge_resets) LOGW(LOG_GFX, "the GE was stopped %u times so the game could go on (it never finished a frame: see the error above)", (unsigned)gb_ge_resets);
     gb_ge_resets = 0;
 #endif
+    motion_drain();
+    if (st.mo_n)
+        LOGI(LOG_PERF, "GFX motion: of %u frames on screen, %u moved at the game's speed, %u rushed ahead, %u held back; on screen %u ms after their game time (at most %u; delay now %u ms); %u.%u ms waiting for the frame before, %u replaced unseen",
+             (unsigned)st.mo_n, (unsigned)st.mo_even, (unsigned)st.mo_fast, (unsigned)st.mo_slow, (unsigned)(st.mo_lat / st.mo_n / 1000),
+             (unsigned)(st.mo_lat_max / 1000), (unsigned)(pace_lat / 1000), (unsigned)(gb_hold_us / 1000), (unsigned)(gb_hold_us / 100 % 10), (unsigned)gb_replaced);
+    gb_hold_us = 0; gb_replaced = 0;
     if (gb_wrong_target) {
         LOGW(LOG_GFX, "%u frames ended with the GE drawing into another of the three pictures (they flicker)", (unsigned)gb_wrong_target);
         gb_wrong_target = 0;

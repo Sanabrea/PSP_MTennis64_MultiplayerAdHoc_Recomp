@@ -1,7 +1,7 @@
 /* The PSP's GE as gfx.c's backend (sceGu). See gfx_be.h for what each call must do.
  *
- * VRAM (2 MiB): three 512x272 RGBA8888 colour buffers (triple buffering: a finished frame waits for
- * the next vblank without making the game wait), a 16-bit depth buffer, and in the rest (144 KB) the
+ * VRAM (2 MiB): three 512x272 RGB565 colour buffers (one on screen, one finished and waiting for its
+ * vblank, one being drawn), a 16-bit depth buffer, and in the rest the
  * small images the game draws into and textures from (gb_target_*). Textures stay in RAM.
  * The display list runs while it is built (GU_DIRECT moves the GE's stall address at each draw),
  * so vertices and indices are written back from the CPU cache before each draw command; the
@@ -58,6 +58,35 @@ static float proj[16] __attribute__((aligned(16)));
 /* Statistics for the log (gfx.c prints them). */
 uint64_t gb_sync_us;
 uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_target, gb_ge_resets;
+
+/* ---------- frames put on screen at their vblank ---------- */
+
+/* A thread above the game wakes at every vblank and shows the finished frame waiting, once the
+ * vblank nearest its time has come (gfx.c picks the time: the frame's game time plus a delay the
+ * same for every frame, so the motion keeps the game's speed). One frame waits at most: a second
+ * one waits in gb_present (the game is ahead then). The picture drawn next is neither the one on
+ * screen nor the one waiting, so nothing is ever drawn into a picture the TV is reading. */
+#define VBL_US 16683                    /* the PSP's vblank period (59.94 Hz) */
+static volatile int fl_shown, fl_queued = -1, fl_stop, fl_on;
+static volatile uint64_t fl_due, fl_game;
+static int last_done;                   /* the last finished frame (waiting or on screen): gb_shown */
+uint64_t gb_hold_us;
+uint32_t gb_replaced;
+static void flipper(void* arg) {
+    (void)arg;
+    while (!fl_stop) {
+        sceDisplayWaitVblankStart();
+        int q = fl_queued;
+        if (fl_stop || q < 0) continue;
+        uint64_t now = plat_time_us();
+        if (fl_due && now + VBL_US / 2 < fl_due) continue;      /* a later vblank is nearer its time */
+        sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[q]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_IMMEDIATE);
+        fl_shown = q;
+        fl_queued = -1;
+        gfx_shown(fl_game, now);
+    }
+    fl_on = 0;
+}
 
 /* Every wait for the GE goes through here, marked for the watchdog (plat_psp.c): a GE that never
  * finishes would leave the game, and the HOME menu, frozen until the PSP is switched off. */
@@ -117,12 +146,17 @@ int gb_init(void) {
     sceDisplayWaitVblankStart();
     sceGuDisplay(GU_TRUE);
     draw_buf = 1;
+    fl_shown = 0; last_done = 0;
+    fl_on = plat_flipper_start(flipper) == 0;
+    if (!fl_on) LOGW(LOG_GFX, "no thread to show frames at their vblank: each is shown at the next one");
     inited = 1;
     return 0;
 }
 
 void gb_text_mode(void) {
     if (!inited) return;
+    fl_stop = 1;
+    for (int i = 0; i < 4 && fl_on; i++) sceDisplayWaitVblankStart();
     if (in_frame) { sceGuFinish(); in_frame = 0; }
     ge_wait();
     sceGuTerm();
@@ -197,7 +231,7 @@ static void list_check(void) {
     gb_list_restarts++;
 }
 
-void gb_present(void) {
+void gb_present(uint64_t due_us, uint64_t game_us) {
     if (!in_frame) return;
     if (bound) gb_target_bind(NULL);
     int used = sceGuFinish();
@@ -208,9 +242,26 @@ void gb_present(void) {
     vram_epoch++;
     /* the GE's own draw-buffer register: the picture this frame went into (a wrong one = flicker) */
     if ((sceGeGetCmd(0x9C) & 0xFFFFFFu) != (fb_rel[draw_buf] & 0xFFFFFFu)) gb_wrong_target++;
-    sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
-    draw_buf = (draw_buf + 1) % 3;
+    last_done = draw_buf;
     frames++;
+    if (!fl_on) {                     /* no flipper thread: at the next vblank, as before */
+        sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[draw_buf]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+        draw_buf = (draw_buf + 1) % 3;
+        return;
+    }
+    /* the frame before still waits for its vblank: this one waits for it to go on screen (at most
+     * the delay; then it is replaced, so a stuck thread cannot stop the game) */
+    if (fl_queued >= 0) {
+        uint64_t t0 = plat_time_us();
+        for (int i = 0; i < 8 && fl_queued >= 0; i++) sceDisplayWaitVblankStart();
+        gb_hold_us += plat_time_us() - t0;
+        int q = fl_queued;
+        if (q >= 0) { fl_queued = -1; if (fl_shown != q) gb_replaced++; }
+    }
+    fl_game = game_us; fl_due = due_us;
+    fl_queued = draw_buf;
+    int s = fl_shown, q = draw_buf;
+    draw_buf = s == q ? (q + 1) % 3 : 3 - s - q;     /* neither on screen nor waiting */
 }
 
 /* The GE runs what was sent so far (one wait), then a new list starts: the CPU reads the picture
@@ -241,7 +292,7 @@ const void* gb_row(const void* p, int n) {
 const void* gb_shown(int* stride) {
     if (!frames) return NULL;
     *stride = BUF_W;
-    return (const void*)(0x44000000u + fb_rel[(draw_buf + 2) % 3]);   /* uncached: what the GE wrote */
+    return (const void*)(0x44000000u + fb_rel[last_done]);   /* uncached: what the GE wrote */
 }
 
 /* ---------- images the GE draws into ---------- */
@@ -306,7 +357,7 @@ int gb_picture_psm(void) { return GB_PSM_5650; }
 const void* gb_picture(int drawn, int* stride) {
     if (drawn ? !in_frame : !frames) return NULL;
     *stride = BUF_W;
-    return (const void*)(0x44000000u + fb_rel[drawn ? draw_buf : (draw_buf + 2) % 3]);
+    return (const void*)(0x44000000u + fb_rel[drawn ? draw_buf : last_done]);
 }
 
 void gb_clear_depth(void) {

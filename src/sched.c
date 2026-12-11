@@ -140,6 +140,7 @@ static uint32_t vi_since_run;       /* retraces with no game thread able to run 
  * for most of one or two VIs. The renderer leaves a frame undrawn when the game runs late. */
 static int64_t vi_late;
 int64_t sched_late_us(void) { return plat_unpaced() ? 0 : vi_late; }
+uint64_t sched_vi_time_us(uint32_t vi) { return plat_unpaced() ? 0 : real_base + (uint64_t)vi * 1000000ull / 60; }
 
 static void advance_time(void) {
     uint64_t next = vi_next;

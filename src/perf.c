@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "audio.h"
 #include "gfx.h"
 
 Perf g_perf;
@@ -67,6 +68,7 @@ void perf_gfx_task(void) {
  * multiplies overlap instead of waiting for each other: about 4x faster than one chain (the single
  * chain, build d4c5eec and older, printed other values). osMemSize (0x318) counts as 0. */
 static uint32_t rdram_hash32(void) {
+    audio_sync();
     const uint32_t* w = (const uint32_t*)g_rdram;
     uint32_t h0 = 2166136261u, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
     for (uint32_t i = 0; i < 0x400000u / 4; i += 4) {
@@ -102,6 +104,7 @@ static void report(void) {
     LOGI(LOG_PERF, "switches %llu, spin yields %llu, TLB slow path %llu, DMA %llu (%llu KB, %llu ms), segment loads %llu (code %llu, %llu ms), dropped events %llu, AI %llu KB, EEPROM r/w %llu/%llu",
          D(switches), D(spins), D(xlat_slow), D(dma_count), D(dma_bytes) / 1024, D(dma_us) / 1000, D(loads), D(code_loads),
          D(load_us) / 1000, D(irq_dropped), D(ai_bytes) / 1024, D(eep_reads), D(eep_writes));
+    audio_report();
     gfx_report();
     if (D(rom_hits) + D(rom_misses))
         LOGI(LOG_PERF, "ROM cache: %llu hits, %llu Memory Stick reads (%llu KB, %llu ms)", D(rom_hits), D(rom_misses),
@@ -109,6 +112,9 @@ static void report(void) {
 
     uint64_t th = plat_time_us();
     uint32_t h32 = rdram_hash32();
+#ifdef MT_HOST
+    { const char* e = getenv("MT_DUMP_RAM_AT"); if (e && (uint32_t)atoi(e) == g_vi_count) { char p[600]; snprintf(p, sizeof p, "%s/ram-%u.bin", plat_dir(), (unsigned)g_vi_count); FILE* f = fopen(p, "wb"); if (f) { fwrite(g_rdram, 1, 0x400000, f); fclose(f); } } }
+#endif
     LOGI(LOG_PERF, "RDRAM hash32 at VI %u: %08X (%u ms)", (unsigned)g_vi_count, (unsigned)h32, (unsigned)((plat_time_us() - th) / 1000));
 #ifdef MT_HOST
     /* Determinism check (host only: 8 MiB costs too much on the PSP): two runs must print the same hashes. */

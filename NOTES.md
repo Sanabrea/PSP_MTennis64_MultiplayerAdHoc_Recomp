@@ -395,10 +395,76 @@ exhibition; no HOME menu, switched off) and showed noise once at the VS screen. 
   image). The scissor is now kept inside the image, and the Mac draws past an image like the GE.
   No draw went past one in the scripted exhibition, so it is not proven to be the noise.
 
+## Audio (2026-12-11)
+
+- **The game's microcode in C, bit-exact.** `src/audio_hle.c` runs the game's NAudio-style audio
+  tasks (the high-level way, as mupen64plus-rsp-hle) and falls back to the recompiled `aspMain`
+  for anything it does not do (never seen). `MT_AUDIO=check` runs both on every task and compares
+  DMEM and every write: 66,535 tasks in the five scenes, 0 differences, 0 fallbacks. On the Mac
+  the HLE takes 60-130 us a task, the recompiled microcode 260-310.
+- **Chunks see their own writes.** The game's library processes a task in ~3 chunks of 184
+  samples, each reloading the state the chunk before saved: reads must see the task's own earlier
+  writes. Without that (first version) the state was stale and the sound had ~1,400 clicks a
+  minute; now 0-1.
+- **Determinism for ad hoc (depth 3).** A task's completion reaches the game at once, as before;
+  its writes go into RAM when the game starts the task three later (the same emulated moment on
+  every machine, whatever the Media Engine's speed), and the next two tasks see them through
+  overlays (older first). Everything a task reads is copied by the CPU when the task starts
+  (~16 KB: the command list is rebuilt in place for the next task, decoder states are reset
+  within 1-3 tasks): with the copy, 0 bytes the task read changed under it at lags 1-3
+  (`MT_AUDIO_RACE`). Depth 0 to 3 give the same RAM and sound in the attract scene; in the other
+  four, the same except at one scene change (VI 2064): the game's audio thread zeroes ~38 pieces
+  of a reverb buffer the task just wrote, and with the writes some tasks later they land after
+  the clear. The RAM hash differs at VI 2100 only, the sound 1.2 s of reverb tail (34.4-35.7 s),
+  identical for depths 2 and 3. Deterministic on every machine, so kept. Depth 2 was the first
+  choice; the PSP simulation showed why it is not enough: when the game runs late it starts 2-3
+  audio tasks ~1.5 ms apart, and the main CPU waited for the Media Engine 41-96 times every 5 s
+  (up to 307 ms a window), which put Ring Shot's delay at 113 ms against 69.
+- **Faster where the Media Engine spends most, still bit-exact.** The envelope mixer writes each
+  of its four buffers on its own and takes the cheapest exact path per buffer: lane gains while
+  the volume ramps, one gain once the lanes agree, and at gain 0 (the wet buffers most of the
+  time) only a range check, since MIX with gain 0 changes only samples beyond +-16384. The
+  resampler reads its input window once into a plain array when the output does not overlap it
+  (52 instructions an output on the PSP instead of 76) and leaves the microcode's scratch values
+  as it would. `MT_AUDIO=check`: 0 differences in every scene.
+- **The console's audio interface, modelled.** `osAiGetLength` and `osAiGetStatus` returned 0, so
+  the game always made its largest buffer: 33,116 samples a second, 3.5% more than the console.
+  Now a FIFO of two buffers plays at the DAC's rate in emulated time (`osAiSetFrequency(32000)`
+  returns 32006 Hz as on NTSC; a buffer given while full is refused, as libultra does): 625 KB a
+  window, exactly 32,006 Hz.
+- **Media Engine.** `mt_me.prx` (`tools/me`, shipped next to EBOOT.PBP, never written by the
+  EBOOT) starts the second core with the recipe of psp_mk64_portable's mk64k.prx (MIT: stub,
+  cache handling, sysreg sequence, a signature to find the EBOOT's control line since ARK passes
+  no module arguments), and runs a queue of jobs in order. The EBOOT writes its whole data cache
+  back before queueing a job and invalidates the job's lines before reading its results; the job
+  writes only 64-byte lines of its own. Without the Media Engine (an emulator, no PRX, no answer,
+  a job over 500 ms) the jobs run on the main CPU. After a resume the PRX starts the core again
+  and a lost job is done again on the CPU.
+- **Sound out (`src/aout.c`).** The game makes sound in game time; on the PSP the game runs at
+  83-100% of real time (44ee5fa), up to 31% slower in the profiling build. The sound is stretched
+  to real time without changing its pitch (WSOLA, as Dolphin's audio stretching: 32 ms pieces
+  overlapped by half, each taken where it best continues the one before, searched on sums of 8
+  frames then frame by frame; while the natural continuation is close enough it is taken as is,
+  so nothing changes at full speed). The stretch is the game's measured sound rate over the last
+  2 s, corrected by what is waiting (aim 96 ms, about the picture's own delay, so they stay
+  together). Running dry (the game made no sound for a while: a load, the VS screen) fades out
+  and back in once 96 ms are waiting; the aim then grows by 32 ms (to 192 ms at most) and comes
+  back over ~10 s. An SRC channel at 32 kHz plays it from a thread above the game (0.1 ms of CPU
+  per second of sound on the Mac). `MT_WAV_OUT` on the Mac writes what the speaker would play,
+  in real time. Exhibition in real time with PSP costs (tools/psp-sim's set-up): at full speed
+  stretch 1.000, 0 pieces moved, 0 silences, 0 clicks; with the game slowed (20 ms of game CPU a
+  frame) the same once past the VS screen, where the game stalls 128-133 ms and the sound runs dry
+  2-3 times (fades of 100-300 ms, as the picture stops too). The first version (an integrating
+  controller) learnt a slowdown in ~10 s and ran dry meanwhile.
+- **Determinism checked.** The exhibition run in real time with frame skip, PSP renderer costs,
+  the Media Engine's simulated timing and two game speeds gives the same RAM hashes as the
+  unpaced run (52 of 52 windows). New `tools/mac-check/baseline` from this build (the audio now
+  writes RAM and the AI sizes buffers as on the console).
+
 ## Next steps
 
 1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
 2. Renderer speed from the next PSP profile (split by function now): the per-command and per-load bookkeeping, the texture lookup, lighting on the VFPU; the 128 screen-row loads a frame into the idle 32x32 thumbnail. Measure the native float routines (`prof_report.py --compare` against the 1a7c2e5 profile).
 3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
-4. Audio on the Media Engine.
+4. Audio: tune the stretch on PSP logs; refit the Media Engine cost model (`audio.c`: ME_US_*, and the main CPU's 20 us + 5 us/KB copied) from them. The simulation puts the Media Engine at 4.1-6.3 ms a task (a third of its time) and the main CPU at 170-265 us a task; "waited for it" should stay at a few ms a window.
 5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).

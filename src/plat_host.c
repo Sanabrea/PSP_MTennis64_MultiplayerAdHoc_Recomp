@@ -143,3 +143,89 @@ int main(void) {
     rt_main(dir);
     for (;;) pause();
 }
+
+/* ---- Media Engine: none here, jobs run at once ---- */
+void plat_me_init(void) {}
+void plat_audio_init(void) {}
+void plat_audio_report(void) {}   /* aout.c reports the sound out */
+static uint32_t me_last;
+void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
+    (void)size;
+    uint64_t t0 = plat_time_us();
+    fn(arg);
+    me_last = (uint32_t)(plat_time_us() - t0);
+}
+uint32_t plat_me_wait(void* arg, uint32_t size) { (void)arg; (void)size; return 0; }
+uint32_t plat_me_last_us(void) { return me_last; }
+int plat_me_async(void) { return 0; }
+const char* plat_me_name(void) { return "Mac"; }
+
+/* ---- sound: MT_WAV=file writes what the game plays (game time); MT_WAV_OUT=file what the PSP's
+ * speaker would play: aout.c read in real time, 512 frames every 16 ms, as the PSP's sound thread
+ * does (meaningful when paced: MT_PACED, tools/psp-sim) ---- */
+#include "aout.h"
+static FILE* wav_out;
+static uint32_t wav_out_bytes;
+static void wav_header_of(FILE* f, uint32_t rate, uint32_t bytes) {
+    uint8_t h[44];
+    uint32_t v, br = rate * 4;
+    uint16_t x;
+    memcpy(h, "RIFF", 4); v = 36 + bytes; memcpy(h + 4, &v, 4); memcpy(h + 8, "WAVEfmt ", 8);
+    v = 16; memcpy(h + 16, &v, 4); x = 1; memcpy(h + 20, &x, 2); x = 2; memcpy(h + 22, &x, 2);
+    memcpy(h + 24, &rate, 4); memcpy(h + 28, &br, 4); x = 4; memcpy(h + 32, &x, 2); x = 16; memcpy(h + 34, &x, 2);
+    memcpy(h + 36, "data", 4); memcpy(h + 40, &bytes, 4);
+    fseek(f, 0, SEEK_SET); fwrite(h, 1, 44, f); fseek(f, 0, SEEK_END);
+}
+static void* speaker(void* arg) {
+    (void)arg;
+    int16_t buf[512 * 2];
+    uint64_t next = plat_time_us();
+    for (int k = 1;; k++) {
+        next += 16000;
+        uint64_t now = plat_time_us();
+        if (now + 100000 < next || now > next + 100000) next = now;    /* the Mac stalled: no catching up */
+        else if (next > now) usleep((useconds_t)(next - now));
+        aout_pull(buf, 512);
+        fwrite(buf, 4, 512, wav_out);
+        wav_out_bytes += 512 * 4;
+        if ((k & 31) == 0) wav_header_of(wav_out, 32000, wav_out_bytes);
+    }
+    return NULL;
+}
+static FILE* wav;
+static uint32_t wav_rate = 32000, wav_bytes;
+static int wav_opened;
+static void wav_header(void) {
+    uint8_t h[44];
+    uint32_t v, br = wav_rate * 4;
+    uint16_t x;
+    memcpy(h, "RIFF", 4); v = 36 + wav_bytes; memcpy(h + 4, &v, 4); memcpy(h + 8, "WAVEfmt ", 8);
+    v = 16; memcpy(h + 16, &v, 4); x = 1; memcpy(h + 20, &x, 2); x = 2; memcpy(h + 22, &x, 2);
+    memcpy(h + 24, &wav_rate, 4); memcpy(h + 28, &br, 4); x = 4; memcpy(h + 32, &x, 2); x = 16; memcpy(h + 34, &x, 2);
+    memcpy(h + 36, "data", 4); memcpy(h + 40, &wav_bytes, 4);
+    fseek(wav, 0, SEEK_SET); fwrite(h, 1, 44, wav); fseek(wav, 0, SEEK_END);
+}
+void plat_audio_rate(uint32_t hz) { wav_rate = hz; }
+void plat_audio_push(const uint32_t* frames, uint32_t n) {
+    if (!wav_opened) {
+        wav_opened = 1;
+        const char* e = getenv("MT_WAV");
+        if (e && (wav = fopen(e, "wb"))) wav_header();
+        e = getenv("MT_WAV_OUT");
+        if (e && (wav_out = fopen(e, "wb"))) {
+            wav_header_of(wav_out, 32000, 0);
+            pthread_t t;
+            pthread_create(&t, NULL, speaker, NULL);
+        }
+    }
+    if (wav_out) aout_push(frames, n);
+    if (!wav) return;
+    int16_t buf[2 * 512];
+    while (n) {
+        uint32_t k = n < 512 ? n : 512;
+        for (uint32_t i = 0; i < k; i++) { buf[2 * i] = (int16_t)(frames[i] >> 16); buf[2 * i + 1] = (int16_t)frames[i]; }
+        fwrite(buf, 4, k, wav);
+        wav_bytes += k * 4; frames += k; n -= k;
+    }
+    wav_header();
+}

@@ -1,10 +1,10 @@
 /* The rest of libultra: PI (cartridge DMA), VI (video), SP (RSP tasks), AI (audio), SI
- * (controllers), EEPROM, caches and interrupts. Graphics and audio tasks are completed at once and
- * discarded for now: this build measures the game's own CPU cost. */
+ * (controllers), EEPROM, caches and interrupts. Graphics tasks go to gfx.c, audio tasks to audio.c. */
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
 #include "gfx.h"
+#include "audio.h"
 
 #define ARG(n) ((uint32_t)ctx->r##n)
 
@@ -163,6 +163,7 @@ void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
     } else if (type == 2) {             /* M_AUDTASK: the Media Engine will run these */
         g_perf.audio_tasks++;
         LOG_N(5, LV_INFO, LOG_SP, "audio task 0x%08X (command list 0x%08X, 0x%X bytes)", (unsigned)task, (unsigned)rd32(task + 0x30), (unsigned)rd32(task + 0x34));
+        audio_task(task);
         event_raise_later(OS_EVENT_SP);
     } else {
         g_perf.other_tasks++;
@@ -175,21 +176,67 @@ void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
 void mt_fixup_gfx_task(uint8_t* rdram, uint32_t task) { (void)rdram; (void)task; }
 void mt_dump_gfx_task(uint8_t* rdram, uint32_t task) { (void)rdram; (void)task; }
 
-/* ---- AI ---- */
-
+/* ---- AI ----
+ * The console's audio interface in emulated time (g_now, the same on every machine): a FIFO of two
+ * buffers played at the DAC's rate. The game's audio thread waits while osAiGetStatus says the
+ * FIFO is full and sizes each buffer from osAiGetLength (what is left of the one playing). With 0
+ * for both (until 2026-12-11) it always made its largest buffer: 33,116 samples a second, 3.5% more
+ * than the console plays. The PSP's speaker gets the sound through aout.c, in real time. */
+#define VI_CLOCK_NTSC 48681812u
+static uint32_t ai_dacrate = 1521;                 /* 32006 Hz */
+static uint32_t ai_len[2];
+static int ai_n;
+static uint64_t ai_start;                          /* g_now when the buffer in front began to play */
+static uint64_t ai_counts(uint32_t bytes) { return (uint64_t)(bytes / 4) * COUNT_HZ * ai_dacrate / VI_CLOCK_NTSC; }
+static void ai_update(void) {
+    while (ai_n) {
+        uint64_t end = ai_start + ai_counts(ai_len[0]);
+        if (g_now < end) break;
+        ai_start = end;
+        ai_len[0] = ai_len[1]; ai_len[1] = 0; ai_n--;
+    }
+}
+/* As libultra: the DAC divides the VI clock, and the rate it really plays at is returned. */
 void osAiSetFrequency_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
-    LOGI(LOG_AI, "osAiSetFrequency(%u Hz)", (unsigned)ARG(4));
-    ret32(ctx, (int32_t)ARG(4));
+    uint32_t f = ARG(4);
+    uint32_t d = f ? (uint32_t)(((uint64_t)VI_CLOCK_NTSC * 2 / f + 1) / 2) : 0;
+    if (d < 132) { LOGW(LOG_AI, "osAiSetFrequency(%u Hz): out of range", (unsigned)f); ret32(ctx, -1); return; }
+    ai_dacrate = d;
+    LOGI(LOG_AI, "osAiSetFrequency(%u Hz): plays at %u Hz", (unsigned)f, (unsigned)(VI_CLOCK_NTSC / d));
+    audio_set_freq(VI_CLOCK_NTSC / d);
+    ret32(ctx, (int32_t)(VI_CLOCK_NTSC / d));
 }
 void osAiSetNextBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
+    ai_update();
+    if (ai_n == 2) {                                /* libultra: busy, not queued (the console drops it) */
+        LOG_N(5, LV_WARN, LOG_AI, "osAiSetNextBuffer(0x%08X, %u bytes) while the FIFO is full: not played, as on the console", (unsigned)ARG(4), (unsigned)ARG(5));
+        ret32(ctx, -1);
+        return;
+    }
+    if (!ai_n) ai_start = g_now;
+    ai_len[ai_n++] = ARG(5);
     g_perf.ai_bytes += ARG(5);
     LOG_N(3, LV_INFO, LOG_AI, "osAiSetNextBuffer(0x%08X, %u bytes)", (unsigned)ARG(4), (unsigned)ARG(5));
+    audio_ai_buffer(ARG(4), ARG(5));
     ret32(ctx, 0);
 }
-void osAiGetLength_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ret32(ctx, 0); }
-void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ret32(ctx, 0); }
+void osAiGetLength_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    ai_update();
+    uint32_t left = 0;
+    if (ai_n) {
+        uint64_t played = (g_now - ai_start) * VI_CLOCK_NTSC / ((uint64_t)COUNT_HZ * ai_dacrate) * 4;
+        left = played < ai_len[0] ? (ai_len[0] - (uint32_t)played) & ~7u : 0;
+    }
+    ret32(ctx, (int32_t)left);
+}
+void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    ai_update();
+    ret32(ctx, (int32_t)((ai_n == 2 ? 0x80000000u : 0) | (ai_n ? 0x40000000u : 0)));
+}
 
 /* ---- SI: controllers. OSContStatus {u16 type, u8 status, u8 errno}, OSContPad {u16 button,
  * s8 stick_x, s8 stick_y, u8 errno} (6 bytes). Controller 1 is the PSP; the others are absent for

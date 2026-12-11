@@ -37,7 +37,10 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c
+# The audio microcode, recompiled (rsp/aspMain.cpp, from the ROM: not in git) on src/rsp/librecomp/rsp.hpp.
+ASP_SRC  := $(RECOMP)/rsp/aspMain.cpp
+CXX_FLAGS := -fno-exceptions -fno-rtti -fno-strict-aliasing -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Isrc/rsp -Isrc
 INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 
 # Generated code: -fno-strict-aliasing (RDRAM is accessed through casts of a byte pointer), NDEBUG
@@ -72,11 +75,23 @@ PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
 PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c src/gfx_gu.c) $(PSP_OUT)/rt/xlat_psp.o
 PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
                $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
-PSP_LIBS := -lpspgu -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lm
+PSP_LIBS := -lpspgu -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lpspaudio -lm
 
 .PHONY: all psp host run-host gen size clean eboot-rom
 all: psp
-psp: $(PSP_OUT)/EBOOT.PBP
+psp: $(PSP_OUT)/EBOOT.PBP $(PSP_OUT)/mt_me.prx
+
+# mt_me.prx: the kernel module that starts the Media Engine (tools/me). Goes next to EBOOT.PBP.
+# Linked without crt0 (its start-up makes user-mode syscalls, which fail in kernel mode).
+ME_CFLAGS := -O2 -G0 -Wall -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
+$(PSP_OUT)/me/%.o: tools/me/% src/me_share.h
+	@mkdir -p $(dir $@)
+	$(PSP_CC) $(ME_CFLAGS) -c $< -o $@
+$(PSP_OUT)/mt_me.prx: $(PSP_OUT)/me/mek.c.o $(PSP_OUT)/me/me_stub.S.o
+	$(PSP_CC) -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 -nostdlib -nostartfiles \
+	    $(PSPSDK)/lib/prxexports.o $^ -L$(PSPSDK)/lib -lpspmodinfo -lpspkernel -lgcc -o $(PSP_OUT)/me/mt_me.elf
+	$(PSPDEV)/bin/psp-fixup-imports $(PSP_OUT)/me/mt_me.elf
+	$(PSPDEV)/bin/psp-prxgen $(PSP_OUT)/me/mt_me.elf $@
 
 $(XF_DIR)/%.c: $(GEN)/%.c tools/regs_local.py
 	@mkdir -p $(dir $@)
@@ -97,7 +112,16 @@ $(PSP_OUT)/rt/xlat_psp.o: src/xlat_psp.S
 	@mkdir -p $(dir $@)
 	$(PSP_CC) -c $< -o $@
 
-$(PSP_OUT)/mt.elf: $(PSP_GEN_OBJS) $(PSP_RT_OBJS)
+PSP_CXX := $(PSPDEV)/bin/psp-g++
+PSP_ASP_OBJS := $(PSP_OUT)/rt/audio_rsp.o $(PSP_OUT)/rt/aspMain.o
+$(PSP_OUT)/rt/audio_rsp.o: src/audio_rsp.cpp src/audio_rsp.h src/rsp/librecomp/rsp.hpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_CFLAGS) $(CXX_FLAGS) -c $< -o $@
+$(PSP_OUT)/rt/aspMain.o: $(ASP_SRC) src/rsp/librecomp/rsp.hpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_CFLAGS) $(CXX_FLAGS) -c $< -o $@
+
+$(PSP_OUT)/mt.elf: $(PSP_GEN_OBJS) $(PSP_RT_OBJS) $(PSP_ASP_OBJS)
 	$(PSP_CC) $(PSP_LDFLAGS) -o $@ $^ $(PSP_LIBS)
 	$(PSPDEV)/bin/psp-fixup-imports $@
 
@@ -149,7 +173,15 @@ $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@
 
-$(HOST_OUT)/mt_host: $(HOST_GEN_OBJS) $(HOST_RT_OBJS)
+HOST_ASP_OBJS := $(HOST_OUT)/rt/audio_rsp.o $(HOST_OUT)/rt/aspMain.o
+$(HOST_OUT)/rt/audio_rsp.o: src/audio_rsp.cpp src/audio_rsp.h src/rsp/librecomp/rsp.hpp
+	@mkdir -p $(dir $@)
+	c++ -std=c++17 -O2 -g -DMT_HOST $(CXX_FLAGS) -c $< -o $@
+$(HOST_OUT)/rt/aspMain.o: $(ASP_SRC) src/rsp/librecomp/rsp.hpp
+	@mkdir -p $(dir $@)
+	c++ -std=c++17 -O2 -g -DMT_HOST $(CXX_FLAGS) -c $< -o $@
+
+$(HOST_OUT)/mt_host: $(HOST_GEN_OBJS) $(HOST_RT_OBJS) $(HOST_ASP_OBJS)
 	$(HOST_CC) -o $@ $^ -lpthread -lm -lz
 
 host: $(HOST_OUT)/mt_host

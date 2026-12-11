@@ -30,7 +30,21 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy);   /* N64 buttons of controller 1 */
 void plat_sysinfo(void);
 void plat_sampler_start(void (*fn)(void*));    /* profiling: a thread above the game */
 void plat_watchdog_start(void);              /* PSP: reports a frozen game or GE in log.txt, unsticks the GE */
-int plat_flipper_start(void (*fn)(void*));    /* PSP: the thread that puts finished frames on screen (0: started) */
+int plat_flipper_start(void (*fn)(void*));
+/* Media Engine: fn(arg) on the PSP's second CPU (arg..arg+size: the only memory it writes, in
+ * 64-byte lines of its own); the main CPU itself when there is no Media Engine, and on the host. */
+void plat_me_init(void);                     /* at boot, after the log */
+void plat_me_start(void (*fn)(void*), void* arg, uint32_t size);
+uint32_t plat_me_wait(void* arg, uint32_t size);   /* waits for it; then arg's lines are fresh; us waited */
+uint32_t plat_me_last_us(void);              /* the last job's time on the Media Engine (0: unknown) */
+int plat_me_async(void);                     /* 1: jobs run beside the main CPU (0: in plat_me_start) */
+const char* plat_me_name(void);              /* where jobs run, for the log */
+/* Sound out: 16-bit stereo frames as the game's RAM holds them (one 32-bit word each, left in the
+ * high half), at the rate the game gave the AI. */
+void plat_audio_init(void);
+void plat_audio_report(void);                /* the sound-out line of the PERF report */
+void plat_audio_rate(uint32_t hz);
+void plat_audio_push(const uint32_t* frames, uint32_t n);    /* PSP: the thread that puts finished frames on screen (0: started) */
 
 /* Read-only file with positional reads (the ROM). Callers hold plat_io_lock. */
 typedef struct plat_file plat_file;

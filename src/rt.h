@@ -104,6 +104,7 @@ typedef struct {
     uint64_t dma_count, dma_bytes, dma_us;
     uint64_t loads, load_us, code_loads;
     uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;
+    uint64_t audio_run, audio_us, audio_write_bytes;   /* audio tasks run (audio.c), their time, bytes they wrote */
     uint64_t sleep_us, late_vis;
     uint64_t eep_reads, eep_writes;
     uint64_t rom_hits, rom_misses, rom_miss_us;   /* ROM cache (when the ROM is not kept in memory) */

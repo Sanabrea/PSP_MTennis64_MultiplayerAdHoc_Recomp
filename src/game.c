@@ -78,7 +78,7 @@ void rt_main(const char* dir) {
 #define MT_BUILD_ID "dev"
 #endif
     LOGI(LOG_BOOT, "Mario Tennis PSP runtime, build %s (%s %s)", MT_BUILD_ID, __DATE__, __TIME__);
-    LOGI(LOG_BOOT, "mode: graphics on the %s, audio tasks discarded, %s",
+    LOGI(LOG_BOOT, "mode: graphics on the %s, audio on the game's microcode in C (Media Engine on the PSP), %s",
 #ifdef __psp__
          "GE",
 #else
@@ -87,6 +87,8 @@ void rt_main(const char* dir) {
          plat_unpaced() ? "unpaced" : "paced to 60 Hz");
     plat_sysinfo();
     plat_writer_init();
+    plat_me_init();
+    plat_audio_init();
     /* RDRAM first: the ROM can fall back to reading from the Memory Stick, RDRAM cannot. */
     g_rdram = (uint8_t*)plat_alloc_big(RDRAM_SIZE + RDRAM_EXTRA, "N64 RAM");
     if (!g_rdram) rt_fatal("no memory for the N64 RAM (8 MiB)");

@@ -127,6 +127,14 @@ static uint16_t batch[3 * 2048];
 static int batch_n;
 static uint32_t color_ver = 1;
 static int state_dirty = 1, on_screen, drew_screen, frame_open, inited, init_failed;
+/* The state commands (combiner, other modes, geometry mode, prim, env, blend colour, prim depth,
+ * G_TEXTURE) only set soft_dirty; the first draw after them compares the state with the one it was
+ * last drawn with, and a new GE batch (state_dirty) and new vertex colours (color_ver) follow only
+ * when it changed. The game sets the same values again and again (each piece of a player's model
+ * sets its combiner and turns culling off and on): each of those cut the batch and made every
+ * vertex's colour again. */
+static int soft_dirty = 1;
+static void soft_settle(void);
 static uint32_t task_vi;
 
 /* ---------- the N64 picture on the PSP's 16:9 screen ----------
@@ -201,7 +209,7 @@ static inline float map_x1(float x) { return aspect == ASPECT_WIDE && x >= n64_x
 /* ---------- statistics (PERF window) ---------- */
 
 static struct {
-    uint32_t tex_srckey, tex_key_vol, tex_key_mixed, tl_deferred, tl_applied, tl_eager, tl_dropped;
+    uint32_t tex_srckey, tex_key_vol, tex_key_mixed, tl_deferred, tl_applied, tl_eager, tl_dropped, soft_same;
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
@@ -518,6 +526,7 @@ static void gc_compute(void) {
 }
 static uint32_t ge_color(const uint8_t sh[4]) {
     PHASE(GPH_COLOR);
+    if (soft_dirty) soft_settle();
     if (gc_ver != color_ver) gc_update();
     float o[4];
     if (gc_lin) {
@@ -1041,6 +1050,7 @@ static int prim_depth_value(void) {
 
 /* GE state for triangles (rect = 0) or rectangles. */
 static void make_state(GbState* s, int rect) {
+    if (soft_dirty) soft_settle();
     memset(s, 0, sizeof(*s));
     rect_depth = 0;
     int cyc = CYCLE_TYPE();
@@ -1085,7 +1095,23 @@ static void make_state(GbState* s, int rect) {
     if (bound_gi) gi_state(s);
 }
 
+static struct { uint32_t cc_hi, cc_lo, geom, om_l, om_h, prim, env, lod; uint32_t blend, prim_z, tx0, tx1, tx2; } soft_last;
+static void soft_settle(void) {
+    soft_dirty = 0;
+    __typeof__(soft_last) k;
+    memset(&k, 0, sizeof(k));
+    k.cc_hi = cc_hi; k.cc_lo = cc_lo; k.geom = geom; k.om_l = om_l; k.om_h = om_h;
+    memcpy(&k.prim, prim_rgba, 4); memcpy(&k.env, env_rgba, 4); k.lod = prim_lod;
+    memcpy(&k.blend, blend_rgba, 4); k.prim_z = prim_z;
+    k.tx0 = (uint32_t)texs.on | (uint32_t)texs.tile << 8 | (uint32_t)texs.level << 16; k.tx1 = texs.sc; k.tx2 = texs.tc;
+    if (!memcmp(&k, &soft_last, sizeof(k))) { st.soft_same++; return; }
+    /* the vertex colours depend on the combiner, the other modes, the geometry mode, prim and env */
+    if (memcmp(&k, &soft_last, offsetof(__typeof__(soft_last), blend))) color_ver++;
+    state_dirty = 1;
+    soft_last = k;
+}
 static void prepare_tris(void) {
+    if (soft_dirty) soft_settle();
     if (!state_dirty) return;
     flush_batch();
     PHASE(GPH_STATE);
@@ -1799,14 +1825,38 @@ static void tmem_sync(uint32_t lo, uint32_t hi) {
 static void tmem_sync_all(void) { tmem_sync(0, 8192); }
 /* TMEM [lo, hi) is loaded again: what was there before is no longer what earlier loads left.
  * solid: every byte of it written (a pending load wholly under it never needs doing). */
+/* Every load calls this (twice for most): it also drops, in the same pass and in order, the
+ * records with nothing left to do or to tell, so the list stays as short as what TMEM holds (it
+ * grew to 32 records before tl_new cleaned it: each load read them all, two passes of ~28 cache
+ * lines on the PSP). */
 static void tl_trim(uint32_t lo, uint32_t hi, int solid) {
+    int j = 0;
     for (int i = 0; i < tl_n; i++) {
         TLoad* r = &tl[i];
         if (solid && r->pending && hi <= 4096 && lo <= r->dlo && r->dhi <= hi) { r->pending = 0; r->lo = r->hi; st.tl_dropped++; continue; }
-        if (r->lo >= r->hi || !tl_over(r->lo, r->hi, lo, hi)) continue;
-        if (hi > 4096 || lo <= r->lo) { if (hi > 4096 || hi >= r->hi) r->lo = r->hi; else r->lo = hi; }
-        else r->hi = lo;
+        if (r->lo < r->hi && tl_over(r->lo, r->hi, lo, hi)) {
+            if (hi > 4096 || lo <= r->lo) { if (hi > 4096 || hi >= r->hi) r->lo = r->hi; else r->lo = hi; }
+            else r->hi = lo;
+        }
+        if (!r->pending && r->lo >= r->hi) continue;
+        if (j != i) tl[j] = *r;
+        j++;
     }
+    tl_n = j;
+}
+/* The second call for a load, same TMEM: tl_trim's first pass left nothing overlapping it, so only
+ * the pending loads it covers whole go (solid: no gaps between its rows). */
+static void tl_drop_covered(uint32_t lo, uint32_t hi) {
+    if (hi > 4096) return;
+    int j = 0;
+    for (int i = 0; i < tl_n; i++) {
+        TLoad* r = &tl[i];
+        if (r->pending && lo <= r->dlo && r->dhi <= hi) { r->pending = 0; r->lo = r->hi; st.tl_dropped++; }
+        if (!r->pending && r->lo >= r->hi) continue;
+        if (j != i) tl[j] = *r;
+        j++;
+    }
+    tl_n = j;
 }
 static TLoad* tl_new(void) {
     if (tl_n >= TL_N / 2) {                          /* records with nothing left to do or to tell go */
@@ -1985,6 +2035,7 @@ static struct { uint32_t lo, hi, flo, fhi; } gr[GI_N];
 static int gr_dirty = 1;
 static int n_gi, gi_disabled = -1, gt_replay;
 static uint32_t gt_seq;
+static int gt_live;                    /* records on: most loads find none and skip the 32 */
 static uint32_t gi_seq;                /* draws into images so far (orders fills and draws) */
 #define ZSCRATCH_W 384                 /* the depth buffer as a scratch image (the VS screen decodes a picture there) */
 static uint32_t zfill_v = 0xFFFC;      /* the last value the depth buffer was filled with */
@@ -2390,7 +2441,7 @@ static Gi* gi_src(uint32_t lo, uint32_t hi) {
             uint32_t all = nb >= 32 ? ~0u : (1u << nb) - 1;
             if (nb && (g->bram & all) == all && g->addr != zimg) {
                 int busy = 0;
-                for (int k = 0; k < GT_N && !busy; k++) busy = gt[k].on && gt[k].g == g;
+                for (int k = 0; k < GT_N && !busy && gt_live; k++) busy = gt[k].on && gt[k].g == g;
                 if (!busy) {
                     LOGI(LOG_GFX, "image 0x%06X: the game wrote over all of it %u frames after the last draw: its RAM again, the VRAM freed",
                          (unsigned)g->addr, (unsigned)(off_task - g->drawn_task));
@@ -2483,7 +2534,7 @@ static void load_tile(uint32_t w0, uint32_t w1);
 /* The CPU needs record k's texels in TMEM: the image is read back and the load done again. */
 static void gt_fill(int k) {
     if (!gt[k].on) return;
-    gt[k].on = 0;
+    gt[k].on = 0; gt_live--;
     LOG_N(10, LV_INFO, LOG_GFX, "image 0x%06X drawn by the GE: read back for the CPU (drawing into 0x%06X %u wide, on screen %d, %s)", (unsigned)gt[k].g->addr,
           (unsigned)cimg.addr, (unsigned)cimg.width, on_screen, off_img ? "an image the CPU draws" : "no CPU image");
     gi_spill(gt[k].g, gt[k].a, gt[k].n);
@@ -2497,15 +2548,16 @@ static void gt_fill(int k) {
 }
 /* The CPU is about to read TMEM [lo, hi): records there become texels. */
 static void gt_fill_range(uint32_t lo, uint32_t hi) {
+    if (!gt_live) return;
     for (int k = 0; k < GT_N; k++) if (gt[k].on && lo < gt[k].hi && hi > gt[k].lo) gt_fill(k);
 }
 /* TMEM [lo, hi) is about to be loaded: a record whose first texels go is over (the game loads a
  * texture before it draws with it); one loaded over at its end keeps its start. No read-back. */
 static void gt_written(uint32_t lo, uint32_t hi) {
-    if (gt_replay) return;
+    if (gt_replay || !gt_live) return;
     for (int k = 0; k < GT_N; k++) {
         if (!gt[k].on || hi <= gt[k].lo || lo >= gt[k].hi) continue;
-        if (lo <= gt[k].lo) gt[k].on = 0;
+        if (lo <= gt[k].lo) { gt[k].on = 0; gt_live--; }
         else gt[k].hi = lo;
     }
 }
@@ -2545,7 +2597,7 @@ static int gt_load(int block, uint32_t w0, uint32_t w1, uint32_t src, uint32_t b
         gt_fill(k);
     }
     gt[k].seq = ++gt_seq;
-    gt[k].on = 1; gt[k].block = block; gt[k].g = g; gt[k].lo = lo; gt[k].hi = hi;
+    gt[k].on = 1; gt_live++; gt[k].block = block; gt[k].g = g; gt[k].lo = lo; gt[k].hi = hi;
     gt[k].x0 = (int)x0; gt[k].y0 = (int)y0; gt[k].line = line; gt[k].a = a; gt[k].n = bytes;
     gt[k].w0 = w0; gt[k].w1 = w1; gt[k].ti = (w1 >> 24) & 7; gt[k].tile = tiles[gt[k].ti]; gt[k].img = timg;
     tmem_mark(lo, hi, 1);
@@ -2557,6 +2609,7 @@ static int gt_load(int block, uint32_t w0, uint32_t w1, uint32_t src, uint32_t b
 /* A tile over TMEM loaded from an image the GE draws: its texture is the VRAM image (1), when the
  * GE can read the image as the tile's format; else the texels go to TMEM for the CPU (0). */
 static int gt_texture(const Tile* t, int w, int h, int clamp_s, int clamp_t, int for_rect, TexUse* u) {
+    if (!gt_live) return 0;
     uint32_t lo = t->tmem * 8, n = t->line * 8 * (uint32_t)h;
     if (!n) n = 8;
     for (int k = 0; k < GT_N; k++) {
@@ -3005,6 +3058,7 @@ static void rect(float x0, float y0, float x1, float y1, int tile, float s0, flo
     rect_draw(x0, y0, x1, y1, tile, s0, t0, dsdx, dtdy, flip, textured);
 }
 static void rect_draw(float x0, float y0, float x1, float y1, int tile, float s0, float t0, float dsdx, float dtdy, int flip, int textured) {
+    if (soft_dirty) soft_settle();          /* before the combiner is changed for a moment below */
     /* The RDP draws nothing when the lower right corner is above or left of the upper left one
      * (a sprite partly off the left or top edge: its corner wraps to 1023). Drawn, it would cover
      * the screen. */
@@ -3172,7 +3226,7 @@ static void load_block(uint32_t w0, uint32_t w1) {
     tmem_mark(dst, dst + words * 8, rb || off_overlaps(src, words * 8));
     if (!rb && !tmem_from_screen && !gt_replay && !(src & 3) && src + words * 8 <= RDRAM_SIZE && dst + words * 8 <= 4096 &&
         !off_overlaps(src, words * 8) && tl_enabled()) {
-        tl_trim(dst, dst + words * 8, 1);
+        tl_drop_covered(dst, dst + words * 8);
         TLoad* r = tl_new();
         r->block = 1; r->pending = 1; r->a = src; r->b = 1u << 28; r->d = words * 8; r->dxt = dxt; r->tstride = 8;
         r->dlo = r->lo = dst; r->dhi = r->hi = dst + words * 8;
@@ -3182,7 +3236,7 @@ static void load_block(uint32_t w0, uint32_t w1) {
         PHASE_END();
         return;
     }
-    tl_trim(dst, dst + words * 8, 1);
+    tl_drop_covered(dst, dst + words * 8);
     tmem_sync(dst, dst + words * 8);
     st.tl_eager++;
     /* d is a multiple of 8: the big-endian bytes go in with one store per word */
@@ -3292,7 +3346,7 @@ static void load_tile(uint32_t w0, uint32_t w1) {
         uint32_t lo = t->tmem * 8, hi = lo + (y1 - y0 + 1) * stride;
         if (!rb && !shadow && !tmem_from_screen && !gt_replay && !sl_replay && last <= RDRAM_SIZE && stride && hi <= 4096 &&
             x0 < 4096 && y0 < 4096 && timg.width < 65536 && tl_enabled()) {
-            tl_trim(lo, hi, rowbytes == stride);
+            if (rowbytes == stride) tl_drop_covered(lo, hi);
             TLoad* r = tl_new();
             r->block = 0; r->pending = 1; r->a = timg.addr; r->b = x0 | y0 << 12 | siz << 24; r->c = timg.width | (y1 - y0 + 1) << 16;
             r->d = rowbytes; r->tstride = stride;
@@ -3304,7 +3358,7 @@ static void load_tile(uint32_t w0, uint32_t w1) {
             PHASE_END();
             return;
         }
-        tl_trim(lo, hi, rowbytes == stride);
+        if (rowbytes == stride) tl_drop_covered(lo, hi);
         tmem_sync(lo, hi);
         st.tl_eager++;
     }
@@ -3580,7 +3634,7 @@ static void run_dl(uint32_t pc) {
         case 0xD7:                                                      /* G_TEXTURE */
             texs.level = (w0 >> 11) & 7; texs.tile = (w0 >> 8) & 7; texs.on = (w0 >> 1) & 0x7F;
             texs.sc = w1 >> 16; texs.tc = w1 & 0xFFFF;
-            state_dirty = 1;
+            soft_dirty = 1;
             break;
         case 0xD8: {                                                    /* G_POPMTX */
             int n = (int)(w1 / 64);
@@ -3590,7 +3644,7 @@ static void run_dl(uint32_t pc) {
         }
         case 0xD9:                                                      /* G_GEOMETRYMODE */
             geom = (geom & (w0 | 0xFF000000u)) | w1;
-            state_dirty = 1; color_ver++;
+            soft_dirty = 1;
             break;
         case 0xDA: {                                                    /* G_MTX */
             uint32_t p = (w0 & 0xFF) ^ 1;
@@ -3660,7 +3714,7 @@ static void run_dl(uint32_t pc) {
             uint32_t mask = len >= 32 ? 0xFFFFFFFFu : ((1u << len) - 1) << shift;
             uint32_t* om = (w0 >> 24) == 0xE2 ? &om_l : &om_h;
             *om = (*om & ~mask) | (w1 & mask);
-            state_dirty = 1; color_ver++;
+            soft_dirty = 1;
             break;
         }
         case 0xE4: case 0xE5: {                                         /* G_TEXRECT(FLIP) + RDPHALF_1/2 */
@@ -3681,8 +3735,8 @@ static void run_dl(uint32_t pc) {
             scis_x1 = (int)(((w1 >> 12) & 0xFFF) / 4); scis_y1 = (int)((w1 & 0xFFF) / 4);
             set_scissor();
             break;
-        case 0xEE: prim_z = w1 >> 16; state_dirty = 1; break;           /* G_SETPRIMDEPTH */
-        case 0xEF: om_h = (om_h & 0xFF000000u) | (w0 & 0x00FFFFFFu); om_l = w1; state_dirty = 1; color_ver++; break;
+        case 0xEE: prim_z = w1 >> 16; soft_dirty = 1; break;           /* G_SETPRIMDEPTH */
+        case 0xEF: om_h = (om_h & 0xFF000000u) | (w0 & 0x00FFFFFFu); om_l = w1; soft_dirty = 1; break;
         case 0xF0: load_tlut(w0, w1); state_dirty = 1; break;
         case 0xF1: break;                                               /* G_RDPHALF_2 */
         case 0xF2: {                                                    /* G_SETTILESIZE */
@@ -3712,17 +3766,17 @@ static void run_dl(uint32_t pc) {
         }
         case 0xF7: fill_color = w1; break;
         case 0xF8: fog_rgba[0] = w1 >> 24; fog_rgba[1] = w1 >> 16; fog_rgba[2] = w1 >> 8; fog_rgba[3] = w1; break;
-        case 0xF9: blend_rgba[0] = w1 >> 24; blend_rgba[1] = w1 >> 16; blend_rgba[2] = w1 >> 8; blend_rgba[3] = w1; state_dirty = 1; break;
+        case 0xF9: blend_rgba[0] = w1 >> 24; blend_rgba[1] = w1 >> 16; blend_rgba[2] = w1 >> 8; blend_rgba[3] = w1; soft_dirty = 1; break;
         case 0xFA:
             prim_lod = w0 & 0xFF;
             prim_rgba[0] = w1 >> 24; prim_rgba[1] = w1 >> 16; prim_rgba[2] = w1 >> 8; prim_rgba[3] = w1;
-            state_dirty = 1; color_ver++;
+            soft_dirty = 1;
             break;
         case 0xFB:
             env_rgba[0] = w1 >> 24; env_rgba[1] = w1 >> 16; env_rgba[2] = w1 >> 8; env_rgba[3] = w1;
-            state_dirty = 1; color_ver++;
+            soft_dirty = 1;
             break;
-        case 0xFC: cc_hi = w0 & 0x00FFFFFFu; cc_lo = w1; state_dirty = 1; color_ver++; break;
+        case 0xFC: cc_hi = w0 & 0x00FFFFFFu; cc_lo = w1; soft_dirty = 1; break;
         case 0xFD: timg.fmt = (w0 >> 21) & 7; timg.siz = (w0 >> 19) & 3; timg.width = (w0 & 0xFFF) + 1; timg.addr = segaddr(w1); break;
         case 0xFE: zimg = segaddr(w1); break;
         case 0xFF: set_cimg(w0, w1); break;
@@ -4001,7 +4055,7 @@ void gfx_run_task(uint32_t task) {
         frame_open = 1; drew_screen = 0;
         layout2d = 0; frame_tris = 0; frame_rect_area = 0;
         color_ver++;
-        state_dirty = 1;
+        state_dirty = 1; soft_dirty = 1;
         if (scis_x1 > scis_x0) set_scissor();
         if (vp_sx != 0) send_viewport();
     }
@@ -4018,6 +4072,10 @@ void gfx_run_task(uint32_t task) {
     off_task++;
     bad_addr = 0;
     uint32_t tris0 = st.tris, rects0 = st.rects;
+#ifdef MT_HOST
+    {   int on = 0; for (int k = 0; k < GT_N; k++) on += gt[k].on;
+        if (on != gt_live) { fprintf(stderr, "gt_live %d but %d records on\n", gt_live, on); abort(); } }
+#endif
     g_gfx_phase = GPH_DL;
     run_dl(dl);
     if (sl.nowait) sl.on = sl.nowait = 0;   /* drawn into an image from the GE's picture: nothing left to read */

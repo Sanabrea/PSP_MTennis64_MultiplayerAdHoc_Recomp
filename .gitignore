@@ -8,3 +8,4 @@ build/
 run-host*/
 run-det*/
 local-art/
+__pycache__/

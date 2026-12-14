@@ -48,9 +48,18 @@ void plat_baton_post(plat_baton* b) { sceKernelSignalSema(b->sema, 1); }
 typedef struct { void (*fn)(void*); void* arg; } Start;
 static int tramp(SceSize args, void* argp) { (void)args; Start* s = (Start*)argp; s->fn(s->arg); return 0; }
 
+/* The threads made here and their stacks (the watchdog logs how much of each was ever used, so
+ * THREAD_STACK_KB in sched.c is kept to what the PSP needs). */
+static struct { SceUID th; int kb; char name[12]; } stk[24];
+static int n_stk;
 static int start_thread(const char* name, void (*fn)(void*), void* arg, int stack_kb, int prio) {
     SceUID th = sceKernelCreateThread(name, tramp, prio, stack_kb * 1024, PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, NULL);
     if (th < 0) { LOGE(LOG_THR, "sceKernelCreateThread(%s, %d KB) failed: %08X (free %u KB)", name, stack_kb, (unsigned)th, (unsigned)(sceKernelMaxFreeMemSize() / 1024)); return -1; }
+    if (n_stk < (int)(sizeof(stk) / sizeof(stk[0]))) {
+        stk[n_stk].th = th; stk[n_stk].kb = stack_kb;
+        snprintf(stk[n_stk].name, sizeof(stk[n_stk].name), "%s", name);
+        n_stk++;
+    }
     Start s = { fn, arg };
     sceKernelStartThread(th, sizeof(s), &s);   /* the kernel copies s onto the new thread's stack */
     return 0;
@@ -474,6 +483,20 @@ static void watchdog(void* arg) {
             LOGI(LOG_MEM, "PSP: free memory %u KB (largest block %u KB, lowest %u KB), battery %d%%%s, %d C",
                  (unsigned)kb, (unsigned)(sceKernelMaxFreeMemSize() / 1024), (unsigned)low_kb,
                  scePowerGetBatteryLifePercent(), scePowerIsPowerOnline() ? " (on the charger)" : "", scePowerGetBatteryTemp());
+        }
+        /* From 60 s, every 2 minutes: the most each thread's stack ever used (the kernel reads the
+         * stack's untouched fill from its end: ~0.3 ms for a 64 KB stack, and this thread is above
+         * the game's, so one thread a tick), then one line. */
+        static int stk_used[24];
+        int ph = ticks % 480 - 240;
+        if (ticks >= 240 && ph >= 0 && ph < n_stk) {
+            int fr = sceKernelGetThreadStackFreeSize(stk[ph].th);
+            stk_used[ph] = fr < 0 ? -1 : (stk[ph].kb * 1024 - fr + 1023) / 1024;   /* -1: that thread is gone */
+        } else if (ticks >= 240 && ph == n_stk) {
+            char b[400]; int o = 0;
+            for (int i = 0; i < n_stk && o < (int)sizeof(b) - 40; i++)
+                if (stk_used[i] >= 0) o += snprintf(b + o, sizeof(b) - (size_t)o, "%s%s %d/%d", o ? ", " : "", stk[i].name, stk_used[i], stk[i].kb);
+            LOGI(LOG_MEM, "PSP: stack used at most (KB used/KB of each thread's stack): %s", o ? b : "none");
         }
         if (t - last > 2000000) vi_t = t;              /* the PSP was asleep: not the game's time */
         last = t;

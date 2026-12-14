@@ -716,6 +716,58 @@ hasta el final completo", in every mode.
   takes the detailed branch) is never used by the game in the matches: no gain there. The TLB slow
   path is ~250k calls a second in doubles (~3% of the CPU).
 
+## Vertices of objects wholly outside the view are not transformed (2026-12-14)
+
+The user's log d56afa4e (9509e6a, 87 s: a Bowser Stage match and a normal-court match, left with
+HOME; no stop; "crash reports on"; free memory 4127 KB at 30 s, 2847 KB at 60 s: the 768 + 512 KB of
+the CPU's images and one frame's textures, taken at 31.3 s, so no leak). In matches the CPU is 96-99%
+busy: renderer ~57%, game logic ~25%, audio thread ~11%, T18 ~5%. Frames shown: Bowser singles 75-76
+a window, the normal court 73; even Bowser has 12-14 pairs of frames left undrawn in a row a window.
+
+Where the rest goes (Mac `sample` of a doubles match, line info from a `-g` build of the game file):
+- game thread: `func_seg31_800CB470` is ~33% of it (skeletal animation: per bone, a binary search of
+  the keyframe times, then the quaternions, slerp, layers blended); the TLB slow path ~13% (its data
+  is in the mapped segment 0x02000000: 28 entries of 8 KB, contiguous, to physical 0x1DC000). The
+  binary search (800CBEC4) is a quarter of the function.
+- renderer (beside the Mac's software GE): the vertex loads, then triangles; texture bookkeeping is
+  small on the Mac but 11% (TMEM loads) + 7% (texture lookup) of the PSP's samples.
+
+**The change.** On the normal court 31-53% of a match's vertices (55% at the serve, 31% in rallies;
+doubles up to 67%) are in loads wholly outside one side of the view (the crowd, judges and stands
+behind the camera, the far side), 15% on the Bowser Stage; the PSP transformed every one (~1.5 us each:
+the vertex phase is 15% of its samples) and then dropped their triangles. `load_vertices` now tests
+each load of 3 or more vertices first: the positions' box, its centre through the
+model-view-projection and each clip coordinate's reach (|row| . half size), with a margin of 1e-4 of
+the magnitudes (the per-vertex test's rounding is ~1e-7 of them). A load wholly outside one side is
+not transformed: its vertices keep that side's bit (all of them have it, so a triangle of them is
+dropped as before) and their RAM words, and the matrices and lights of the load go into a record
+(16, reference-counted). A triangle not dropped by the bits known, G_MODIFYVTX, or G_CULLDL whose
+known bits do not cull transforms them then (`vtx_late`) through the same `vtx_one` (VFPU loaded
+with the record's matrices), so every number is the one the load would have given. ~1% of them are
+transformed later. Mac: pictures, sound and RAM identical in the 9 mac-check scenes; the PSP
+simulation does not price vertices (its fit gave them 0), so the PSP log is the measure: on the
+normal court ~2-4 ms less a drawn frame (5-9% of the renderer), on the Bowser Stage ~1 ms.
+
+**The PSP's memory: the threads' stacks.** tools/psp-mem said 4.9 MB free while playing; the log said
+2847 KB. Its model (a5b0b63's log: free after loading less the blocks the game takes) missed the
+stacks of the eight threads made after loading (the boot thread and T1, T3, T4, T6, T17, T18, T19:
+256 KB each, 2048 KB: 6199 KB free after the texture cache, 4127 at 30 s). Measured: on the Mac
+(MT_STACKS=1 in plat_host.c: each stack filled with a pattern, the most used at the exit) no thread
+used more than 8 KB in any mode played to the end (T17 7.7 KB, T1 5.2, T4 4.4, the others 3.3-3.7),
+the same in every mode (the deepest point is in the boot and the log's formatting); the game's
+functions compiled for the PSP have frames ~1/3 of the Mac's (-fstack-usage on both: median 0.29,
+90% under 0.50, the largest 232 bytes), the runtime's largest is 2.2 KB (load_tile). THREAD_STACK_KB
+256 -> 64 (8 times the Mac's most): 1536 KB back, ~4.3 MB free while playing, over the 4 MB kept for
+ad hoc. The PSP log now says each stack's most at 60 s and every 2 minutes ("stack used at most":
+the kernel reads a stack's untouched fill, one thread a watchdog tick since that thread is above the
+game's). tools/psp-mem/reference.txt is now 9509e6a's measured 2847 KB with the stack size it had,
+and check.sh counts THREAD_STACK_KB against it (fails under 2048 KB, warns under the 4096 for ad hoc).
+
+Gates on this build: mac-check passed (pictures, sound, RAM identical in the 9 scenes); full-match
+passed with all frames and with force2 (and MT_STACKS=1: the same stack figures); psp-sim at the
+standard. psp-sim must run alone: run beside two ASan full-match runs (load 30 on 10 cores) it fell
+below the standard (exhibition 70 frames shown against 82) with the same code that passes alone.
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

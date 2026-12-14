@@ -1,7 +1,20 @@
+# build  mt.elf_bytes(psp-size dec)  free_KB_while_playing(PSP log)  minimum_free_KB  ad_hoc_target_KB  stack_KB_each  threads
+# 9509e6a on the PSP (log d56afa4e, 2026-12-14, its own lowest-free line): 8247 KB free after
+# loading, 6199 after the texture cache, 4127 at 30 s, 2847 KB at 60 s (after the CPU images 768 KB
+# and one frame's textures 512 KB). The ~2 MB the a5b0b63 line below missed are the stacks of the
+# eight threads made at the start (256 KB each, src/sched.c THREAD_STACK_KB): the model counted the
+# blocks the game takes and not them, so it said 4965 KB where the PSP had ~2.8 MB. That much is
+# enough to play (nothing large is allocated after the first minute): 2048 KB is the minimum. The
+# 4096 KB kept for ad hoc are not there yet: the stacks are the way (the PSP log now says how much
+# of each was used: "stack used at most").
+# (9509e6a's mt.elf: this build's size less the growth of gfx.o and plat_psp.o, compiled from
+# 9509e6a's own sources with the same flags.)
+9509e6a 8983388 2847 2048 4096 256 8
+# Before (the stacks not counted):
 # build  mt.elf_bytes(psp-size dec)  free_KB_while_playing(PSP log)  minimum_free_KB
 # a5b0b63 on the PSP (log 808d794d, 2026-12-11): 8293 KB free after loading, then the blocks taken
 # in the game: texture cache 2048 KB, images drawn by the CPU 768 KB, textures of one frame 512 KB
 # (all from the kernel's partition, the log's MEM lines): 4965 KB free while playing. (fccb1f4's
 # reference counted the texture cache only: 1280 KB too optimistic.) 4096 KB are kept free for ad
 # hoc (the PSP's network modules and buffers) and for safety.
-a5b0b63 8934760 4965 4096
+# a5b0b63 8934760 4965 4096

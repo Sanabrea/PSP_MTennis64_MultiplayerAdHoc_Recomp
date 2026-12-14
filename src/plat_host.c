@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,11 +65,35 @@ void plat_baton_post(plat_baton* b) {
 
 typedef struct { void (*fn)(void*); void* arg; } Start;
 static void* tramp(void* p) { Start s = *(Start*)p; free(p); s.fn(s.arg); return NULL; }
+/* MT_STACKS=1: each thread's stack is filled with a pattern, and at the exit stderr says how much of
+ * each was ever used (the PSP's stacks are the game's memory for ad hoc: their real use, measured over
+ * whole matches here; the PSP log says it for the PSP). */
+static struct { unsigned char* lo; size_t size; char name[16]; } hstk[32];
+static int n_hstk;
+static void hstk_report(void) {
+    for (int i = 0; i < n_hstk; i++) {
+        size_t k = 0;
+        while (k < hstk[i].size && hstk[i].lo[k] == 0xA5) k++;
+        fprintf(stderr, "STACK %-10s used at most %6zu bytes (%zu KB) of %zu KB\n", hstk[i].name, hstk[i].size - k, (hstk[i].size - k + 1023) / 1024, hstk[i].size / 1024);
+    }
+}
 int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_kb) {
-    (void)name;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, (size_t)stack_kb * 1024 * 4);   /* desktop frames are bigger */
+    static int measure = -1;
+    if (measure < 0) { measure = getenv("MT_STACKS") != NULL; if (measure) atexit(hstk_report); }
+    if (measure && n_hstk < 32) {
+        size_t sz = (size_t)stack_kb * 1024 * 4;
+        unsigned char* lo = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (lo != MAP_FAILED) {
+            memset(lo, 0xA5, sz);
+            pthread_attr_setstack(&a, lo, sz);
+            hstk[n_hstk].lo = lo; hstk[n_hstk].size = sz;
+            snprintf(hstk[n_hstk].name, sizeof(hstk[n_hstk].name), "%s", name);
+            n_hstk++;
+        }
+    }
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     Start* s = malloc(sizeof(*s));
     s->fn = fn; s->arg = arg;

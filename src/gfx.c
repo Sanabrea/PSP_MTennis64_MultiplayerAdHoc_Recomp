@@ -121,6 +121,8 @@ typedef struct {
 } V;
 #define NV 64
 static V vb[NV];
+static uint8_t vlazy[NV];              /* record + 1 of a vertex not transformed yet (load_vertices); 0: transformed */
+static void vtx_late(int i);
 
 static GbVertex* arena;
 static int arena_cap, arena_used;
@@ -213,7 +215,7 @@ static struct {
     uint32_t tex_srckey, tex_key_vol, tex_key_mixed, tl_deferred, tl_applied, tl_eager, tl_dropped, soft_same, state_kept;
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
-             off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, stale_tris, wide_rects, pass2_tris, pass2_skipped,
+             off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, vtx_wait, vtx_late, stale_tris, wide_rects, pass2_tris, pass2_skipped,
              gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2, gi_scis_clamped, gi_mirror;
     uint32_t scr_other, scr_other_rows;   /* copies of another screen whose last picture holds a different N64 frame */
     uint32_t mo_n, mo_even, mo_fast, mo_slow, mo_lat_max;
@@ -1289,6 +1291,12 @@ static void tri_body(int i0, int i1, int i2) {
     }
     if ((a->rej | b->rej | c->rej) & 0x80) { st.stale_tris++; return; }
     if (a->rej & b->rej & c->rej) { st.rejected++; return; }
+    if (vlazy[i0] | vlazy[i1] | vlazy[i2]) {         /* not dropped by the bits known: transformed now */
+        if (vlazy[i0]) vtx_late(i0);
+        if (vlazy[i1]) vtx_late(i1);
+        if (vlazy[i2]) vtx_late(i2);
+        if (a->rej & b->rej & c->rej) { st.rejected++; return; }
+    }
     PHASE(GPH_TRI);
     if ((geom & (G_CULL_FRONT | G_CULL_BACK)) && !((a->rej | b->rej | c->rej) & 64)) {
         /* the projected area times aw * bw * cw (all w > 0 here): its sign without six divisions */
@@ -1358,8 +1366,132 @@ static void vfpu_check(void) {
 }
 #endif
 
+/* What a load's transform reads besides the matrices, in locals (load_vertices): its byte stores
+ * (the colours) may alias any global, so the compiler read the geometry mode, the lights and the fog
+ * again for every vertex. */
+typedef struct {
+    float lk[7][3], lc[7][3], amb[3], la[2][3];
+    float tsc, ttc, fmul, foff;
+    int nl, lit, tgen, tlin, fog;
+} VxLit;
+
+/* One vertex from its four RAM words: the same operations whether done at its load or later
+ * (vtx_late). The VFPU holds M and P (vfpu_load) when vfpu_mode is set. */
+static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                                                          const Mat* M, const Mat* P, const VxLit* L) {
+    float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
+    float cx, cy, cz, cw;
+#ifdef __psp__
+    if (vfpu_mode) {
+        vf_in[0] = x; vf_in[1] = y; vf_in[2] = z; vf_in[3] = 1.0f;
+        if (vfpu_mode == 1) vfpu_xform_e(); else vfpu_xform_m();
+        v->vx = vf_eye[0]; v->vy = vf_eye[1]; v->vz = vf_eye[2];
+        cx = vf_clip[0]; cy = vf_clip[1]; cz = vf_clip[2]; cw = vf_clip[3];
+    } else
+#endif
+    {
+        v->vx = x * M->m[0][0] + y * M->m[1][0] + z * M->m[2][0] + M->m[3][0];
+        v->vy = x * M->m[0][1] + y * M->m[1][1] + z * M->m[2][1] + M->m[3][1];
+        v->vz = x * M->m[0][2] + y * M->m[1][2] + z * M->m[2][2] + M->m[3][2];
+        cx = x * P->m[0][0] + y * P->m[1][0] + z * P->m[2][0] + P->m[3][0];
+        cy = x * P->m[0][1] + y * P->m[1][1] + z * P->m[2][1] + P->m[3][1];
+        cz = x * P->m[0][2] + y * P->m[1][2] + z * P->m[2][2] + P->m[3][2];
+        cw = x * P->m[0][3] + y * P->m[1][3] + z * P->m[2][3] + P->m[3][3];
+    }
+    v->cx = cx; v->cy = cy; v->cz = cz; v->cw = cw;
+    uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
+    float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
+    uint8_t c0, c1, c2, c3 = al;
+    if (L->lit) {
+        float nx = (int8_t)r, ny = (int8_t)g, nz = (int8_t)b;
+        float cr = L->amb[0], cg = L->amb[1], cb = L->amb[2];
+        for (int l = 0; l < L->nl; l++) {
+            float d = (nx * L->lk[l][0] + ny * L->lk[l][1] + nz * L->lk[l][2]) * (1.0f / 127.0f);
+            if (d > 0) { cr += d * L->lc[l][0]; cg += d * L->lc[l][1]; cb += d * L->lc[l][2]; }
+        }
+        /* never below 0 (the ambient and the lights are bytes, d > 0): through int, as in f2b */
+        c0 = cr > 255 ? 255 : (uint8_t)(int)cr; c1 = cg > 255 ? 255 : (uint8_t)(int)cg; c2 = cb > 255 ? 255 : (uint8_t)(int)cb;
+        if (L->tgen) {
+            float dx = (nx * L->la[0][0] + ny * L->la[0][1] + nz * L->la[0][2]) * (1.0f / 127.0f);
+            float dy = (nx * L->la[1][0] + ny * L->la[1][1] + nz * L->la[1][2]) * (1.0f / 127.0f);
+            if (L->tlin) { dx = acosf(-dx) * (0.5f / 3.14159265f); dy = acosf(-dy) * (0.5f / 3.14159265f); }
+            else { dx = (dx + 1.0f) * 0.25f; dy = (dy + 1.0f) * 0.25f; }
+            s = dx * 65536.0f; t = dy * 65536.0f;    /* the RSP: S10.5 coordinate = d * scale */
+        }
+    } else {
+        c0 = r; c1 = g; c2 = b;
+    }
+    v->s = s * L->tsc; v->t = t * L->ttc;
+    if (L->fog) {
+        float w = cw > 0.001f ? cw : 0.001f;
+        float f = cz / w * L->fmul + L->foff;
+        c3 = f < 0 ? 0 : f > 255 ? 255 : (uint8_t)(int)f;
+    }
+    v->c[0] = c0; v->c[1] = c1; v->c[2] = c2; v->c[3] = c3;
+    uint8_t k = 0;                                   /* vtx_codes, from the registers */
+    if (cx < -cw) k |= 1;
+    if (cx > cw) k |= 2;
+    if (cy < -cw) k |= 4;
+    if (cy > cw) k |= 8;
+    if (cz < -cw) k |= 16;
+    if (cz > cw) k |= 32;
+    if (cw < WMIN) k |= 64;
+    v->rej = k;
+    v->clip = (k & (16 | 32 | 64)) || fabsf(cx) > GUARD * cw || fabsf(cy) > GUARD * cw;
+    v->ver = 0;
+}
+
+/* A load wholly outside one side of the view (on the normal courts, about 30% of a match's vertices:
+ * the crowd, the judges and the stands behind the camera, the off-screen side of the court) is not
+ * transformed: its vertices keep that side's bit (every one of them has it, so a triangle of them is
+ * dropped as before; their other bits are not known) and their RAM words, and a triangle that is not
+ * dropped by the bits known transforms them then (vtx_late), with the matrices and lights of their
+ * load (kept in a record), so every number is what the load would have given. The test: the
+ * positions' box, its centre through the model-view-projection and each clip coordinate's reach
+ * (|row| . half size: an upper bound); a margin of 1e-4 of the magnitudes keeps it on the safe side
+ * of the per-vertex test's rounding (whose error is ~1e-7 of them). */
+#define VREC_N 16
+typedef struct { Mat M, P; VxLit L; uint32_t refs; } __attribute__((aligned(16))) VxRec;   /* 16: the VFPU loads M and P (lv.q) */
+_Static_assert(sizeof(VxRec) % 16 == 0 && offsetof(VxRec, P) % 16 == 0, "every record's matrices 16-byte aligned");
+static VxRec vrec[VREC_N];
+static uint32_t vraw[NV][4];
+static int vrec_next;
+static inline void vlazy_drop(int i) { if (vlazy[i]) { vrec[vlazy[i] - 1].refs--; vlazy[i] = 0; } }
+static void vlazy_reset(void) { memset(vlazy, 0, sizeof(vlazy)); for (int k = 0; k < VREC_N; k++) vrec[k].refs = 0; }
+static uint8_t box_outside(const float lo[3], const float hi[3], const Mat* P) {
+    float c[3], h[3], cc[4], e[4], mag = 0;
+    for (int k = 0; k < 3; k++) { c[k] = (lo[k] + hi[k]) * 0.5f; h[k] = (hi[k] - lo[k]) * 0.5f; }
+    for (int j = 0; j < 4; j++) {
+        float a0 = c[0] * P->m[0][j], a1 = c[1] * P->m[1][j], a2 = c[2] * P->m[2][j];
+        cc[j] = a0 + a1 + a2 + P->m[3][j];
+        e[j] = fabsf(P->m[0][j]) * h[0] + fabsf(P->m[1][j]) * h[1] + fabsf(P->m[2][j]) * h[2];
+        mag += fabsf(a0) + fabsf(a1) + fabsf(a2) + fabsf(P->m[3][j]) + e[j];
+    }
+    float m = 1e-4f * mag + 1e-3f;
+    uint8_t k = 0;
+    if (cc[0] + cc[3] + e[0] + e[3] < -m) k |= 1;      /* x + w < 0 at every point of the box */
+    if (cc[0] - cc[3] - e[0] - e[3] > m) k |= 2;       /* x - w > 0 */
+    if (cc[1] + cc[3] + e[1] + e[3] < -m) k |= 4;
+    if (cc[1] - cc[3] - e[1] - e[3] > m) k |= 8;
+    if (cc[2] + cc[3] + e[2] + e[3] < -m) k |= 16;
+    if (cc[2] - cc[3] - e[2] - e[3] > m) k |= 32;
+    if (cc[3] + e[3] < WMIN - m) k |= 64;
+    return k;
+}
+/* The transform of a vertex whose load was left untransformed (a triangle or a command needs it). */
+static void vtx_late(int i) {
+    VxRec* r = &vrec[vlazy[i] - 1];
+#ifdef __psp__
+    if (vfpu_mode) vfpu_load(&r->M, &r->P);       /* load_vertices loads its own matrices again each time */
+#endif
+    vtx_one(&vb[i], vraw[i][0], vraw[i][1], vraw[i][2], vraw[i][3], &r->M, &r->P, &r->L);
+    vlazy_drop(i);
+    st.vtx_late++;
+}
+
 static void load_vertices(uint32_t addr, int n, int dest) {
     if (dest < 0 || n < 0 || dest + n > NV) { st.bad_cmd++; return; }
+    for (int i = 0; i < n; i++) vlazy_drop(dest + i);
     /* 3D drawn into an image is not drawn here (off_tri): its vertices (the players' shadows, a
      * quarter of a match's) are not transformed. Marked (0x80, no plane bit: G_CULLDL keeps the
      * list); a triangle on the screen that used one would be dropped and counted. */
@@ -1373,93 +1505,66 @@ static void load_vertices(uint32_t addr, int n, int dest) {
     if (lights_dirty && (geom & G_LIGHTING)) update_lights();
     if (lookat_dirty && (geom & G_LIGHTING) && (geom & G_TEXTURE_GEN)) update_lookat();
     const Mat* M = &mv[mv_top];
-    float tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f), ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
-#ifdef __psp__
-    if (vfpu_mode < 0) vfpu_check();
-    if (vfpu_mode) vfpu_load(M, &mp);
-#endif
-    /* What the loop reads, in locals: its byte stores (the colours) may alias any global, so the
-     * compiler read the geometry mode, the lights and the fog again for every vertex. The same
-     * numbers and the same operations as before. */
     const uint32_t gm = geom;
-    const int lit = (gm & G_LIGHTING) != 0, tgen = lit && (gm & G_TEXTURE_GEN), tlin = (gm & G_TEXTURE_GEN_LINEAR) != 0, fog = (gm & G_FOG) != 0;
-    int nl = 0;
-    float lk[7][3], lc[7][3], amb[3] = { 0, 0, 0 }, la[2][3];
-    if (lit) {
-        nl = nlights < 7 ? nlights : 7;
-        for (int l = 0; l < nl; l++)
-            for (int j = 0; j < 3; j++) { lk[l][j] = light_coef[l][j]; lc[l][j] = light_col[l][j]; }
-        for (int j = 0; j < 3; j++) amb[j] = light_col[nlights][j];
-        if (tgen) memcpy(la, lookat_coef, sizeof(la));
+    VxLit L;
+    L.lit = (gm & G_LIGHTING) != 0; L.tgen = L.lit && (gm & G_TEXTURE_GEN); L.tlin = (gm & G_TEXTURE_GEN_LINEAR) != 0; L.fog = (gm & G_FOG) != 0;
+    L.nl = 0;
+    if (L.lit) {
+        L.nl = nlights < 7 ? nlights : 7;
+        for (int l = 0; l < L.nl; l++)
+            for (int j = 0; j < 3; j++) { L.lk[l][j] = light_coef[l][j]; L.lc[l][j] = light_col[l][j]; }
+        for (int j = 0; j < 3; j++) L.amb[j] = light_col[nlights][j];
+        if (L.tgen) memcpy(L.la, lookat_coef, sizeof(L.la));
     }
-    const float fmul = (float)fog_mul, foff = (float)fog_off;
+    L.tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f); L.ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
+    L.fmul = (float)fog_mul; L.foff = (float)fog_off;
     /* the RAM read directly when the whole load is inside it (P32 checks every word) */
     const uint32_t* src = (addr & 3) == 0 && addr < RDRAM_SIZE && (uint32_t)n * 16 <= RDRAM_SIZE - addr ? (const uint32_t*)(const void*)(g_rdram + addr) : NULL;
+#ifdef __psp__
+    if (vfpu_mode < 0) vfpu_check();               /* before any vertex is transformed, now or later */
+#endif
+    if (n >= 3) {                                    /* wholly outside one side: left for later */
+        float lo[3] = { 32767, 32767, 32767 }, hi[3] = { -32768, -32768, -32768 };
+        for (int i = 0; i < n; i++) {
+            uint32_t w0 = src ? src[4 * i] : P32(addr + 16u * (uint32_t)i), w1 = src ? src[4 * i + 1] : P32(addr + 16u * (uint32_t)i + 4);
+            float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
+            lo[0] = x < lo[0] ? x : lo[0]; hi[0] = x > hi[0] ? x : hi[0];
+            lo[1] = y < lo[1] ? y : lo[1]; hi[1] = y > hi[1] ? y : hi[1];
+            lo[2] = z < lo[2] ? z : lo[2]; hi[2] = z > hi[2] ? z : hi[2];
+        }
+        uint8_t out = box_outside(lo, hi, &mp);
+        int k = -1;
+        if (out)
+            for (int t = 0; t < VREC_N; t++) { int q = (vrec_next + t) % VREC_N; if (!vrec[q].refs) { k = q; break; } }
+        if (k >= 0) {
+            VxRec* r = &vrec[k];
+            vrec_next = (k + 1) % VREC_N;
+            r->M = *M; r->P = mp;
+            if (L.lit) r->L = L;                     /* the lights only when lit */
+            else memcpy(&r->L.tsc, &L.tsc, sizeof(L) - offsetof(VxLit, tsc));
+            r->refs = (uint32_t)n;
+            for (int i = 0; i < n; i++) {
+                uint32_t* w = vraw[dest + i];
+                if (src) memcpy(w, src + 4 * i, 16);
+                else for (int j = 0; j < 4; j++) w[j] = P32(addr + 16u * (uint32_t)i + 4u * (uint32_t)j);
+                V* v = &vb[dest + i];
+                v->rej = out; v->clip = 0; v->ver = 0;
+                vlazy[dest + i] = (uint8_t)(k + 1);
+            }
+            st.vtx += (uint32_t)n; st.vtx_wait += (uint32_t)n;
+            PHASE_END();
+            return;
+        }
+    }
+#ifdef __psp__
+    if (vfpu_mode) vfpu_load(M, &mp);
+#endif
     V* v = &vb[dest];
     for (int i = 0; i < n; i++, addr += 16, v++) {
         uint32_t w0, w1, w2, w3;
         if (src) { w0 = src[0]; w1 = src[1]; w2 = src[2]; w3 = src[3]; src += 4; }
         else { w0 = P32(addr); w1 = P32(addr + 4); w2 = P32(addr + 8); w3 = P32(addr + 12); }
-        float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
-        float cx, cy, cz, cw;
-#ifdef __psp__
-        if (vfpu_mode) {
-            vf_in[0] = x; vf_in[1] = y; vf_in[2] = z; vf_in[3] = 1.0f;
-            if (vfpu_mode == 1) vfpu_xform_e(); else vfpu_xform_m();
-            v->vx = vf_eye[0]; v->vy = vf_eye[1]; v->vz = vf_eye[2];
-            cx = vf_clip[0]; cy = vf_clip[1]; cz = vf_clip[2]; cw = vf_clip[3];
-        } else
-#endif
-        {
-            v->vx = x * M->m[0][0] + y * M->m[1][0] + z * M->m[2][0] + M->m[3][0];
-            v->vy = x * M->m[0][1] + y * M->m[1][1] + z * M->m[2][1] + M->m[3][1];
-            v->vz = x * M->m[0][2] + y * M->m[1][2] + z * M->m[2][2] + M->m[3][2];
-            cx = x * mp.m[0][0] + y * mp.m[1][0] + z * mp.m[2][0] + mp.m[3][0];
-            cy = x * mp.m[0][1] + y * mp.m[1][1] + z * mp.m[2][1] + mp.m[3][1];
-            cz = x * mp.m[0][2] + y * mp.m[1][2] + z * mp.m[2][2] + mp.m[3][2];
-            cw = x * mp.m[0][3] + y * mp.m[1][3] + z * mp.m[2][3] + mp.m[3][3];
-        }
-        v->cx = cx; v->cy = cy; v->cz = cz; v->cw = cw;
-        uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
-        float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
-        uint8_t c0, c1, c2, c3 = al;
-        if (lit) {
-            float nx = (int8_t)r, ny = (int8_t)g, nz = (int8_t)b;
-            float cr = amb[0], cg = amb[1], cb = amb[2];
-            for (int l = 0; l < nl; l++) {
-                float d = (nx * lk[l][0] + ny * lk[l][1] + nz * lk[l][2]) * (1.0f / 127.0f);
-                if (d > 0) { cr += d * lc[l][0]; cg += d * lc[l][1]; cb += d * lc[l][2]; }
-            }
-            /* never below 0 (the ambient and the lights are bytes, d > 0): through int, as in f2b */
-            c0 = cr > 255 ? 255 : (uint8_t)(int)cr; c1 = cg > 255 ? 255 : (uint8_t)(int)cg; c2 = cb > 255 ? 255 : (uint8_t)(int)cb;
-            if (tgen) {
-                float dx = (nx * la[0][0] + ny * la[0][1] + nz * la[0][2]) * (1.0f / 127.0f);
-                float dy = (nx * la[1][0] + ny * la[1][1] + nz * la[1][2]) * (1.0f / 127.0f);
-                if (tlin) { dx = acosf(-dx) * (0.5f / 3.14159265f); dy = acosf(-dy) * (0.5f / 3.14159265f); }
-                else { dx = (dx + 1.0f) * 0.25f; dy = (dy + 1.0f) * 0.25f; }
-                s = dx * 65536.0f; t = dy * 65536.0f;    /* the RSP: S10.5 coordinate = d * scale */
-            }
-        } else {
-            c0 = r; c1 = g; c2 = b;
-        }
-        v->s = s * tsc; v->t = t * ttc;
-        if (fog) {
-            float w = cw > 0.001f ? cw : 0.001f;
-            float f = cz / w * fmul + foff;
-            c3 = f < 0 ? 0 : f > 255 ? 255 : (uint8_t)(int)f;
-        }
-        v->c[0] = c0; v->c[1] = c1; v->c[2] = c2; v->c[3] = c3;
-        uint8_t k = 0;                                   /* vtx_codes, from the registers */
-        if (cx < -cw) k |= 1;
-        if (cx > cw) k |= 2;
-        if (cy < -cw) k |= 4;
-        if (cy > cw) k |= 8;
-        if (cz < -cw) k |= 16;
-        if (cz > cw) k |= 32;
-        if (cw < WMIN) k |= 64;
-        v->rej = k;
-        v->clip = (k & (16 | 32 | 64)) || fabsf(cx) > GUARD * cw || fabsf(cy) > GUARD * cw;
-        v->ver = 0;
+        vtx_one(v, w0, w1, w2, w3, M, &mp, &L);
     }
     st.vtx += (uint32_t)n;
     PHASE_END();
@@ -3742,6 +3847,7 @@ static void run_dl(uint32_t pc) {
         case 0x02: {                                                    /* G_MODIFYVTX */
             int where = (w0 >> 16) & 0xFF, i = (w0 & 0xFFFF) / 2;
             if (i >= NV) break;
+            if (vlazy[i]) vtx_late(i);
             if (where == 0x10) { vb[i].c[0] = w1 >> 24; vb[i].c[1] = w1 >> 16; vb[i].c[2] = w1 >> 8; vb[i].c[3] = w1; vb[i].ver = 0; }
             else if (where == 0x14) { vb[i].s = (float)(int16_t)(w1 >> 16) / 32.0f; vb[i].t = (float)(int16_t)w1 / 32.0f; vb[i].ver = 0; }
             else LOG_N(5, LV_INFO, LOG_GFX, "G_MODIFYVTX 0x%02X not handled", where);
@@ -3751,6 +3857,11 @@ static void run_dl(uint32_t pc) {
             int v0 = (w0 & 0xFFFF) / 2, v1 = (w1 & 0xFFFF) / 2;
             uint8_t all = 0xFF;
             for (int i = v0; i <= v1 && i < NV; i++) all &= vb[i].rej;
+            if (!(all & 63)) {                          /* with the bits known; then all of them */
+                int late = 0;
+                for (int i = v0; i <= v1 && i < NV; i++) if (vlazy[i]) { vtx_late(i); late = 1; }
+                if (late) { all = 0xFF; for (int i = v0; i <= v1 && i < NV; i++) all &= vb[i].rej; }
+            }
             if (all & 63) { if (sp == 0) return; pc = stack[--sp]; }
             break;
         }
@@ -4113,6 +4224,7 @@ static void reset_rsp(void) {
     mv_top = 0; mat_ident(&mv[0]); mat_ident(&proj); mp_dirty = lights_dirty = lookat_dirty = 1;
     geom = 0; nlights = 1; texs.on = 0;
     for (int i = 0; i < NV; i++) { vb[i].ver = 0; vb[i].rej = 0x7F; vb[i].clip = 0; }
+    vlazy_reset();
     update_proj();
 }
 
@@ -4392,6 +4504,9 @@ void gfx_report(void) {
     if (st.pass2_tris || st.pass2_skipped)
         LOGI(LOG_PERF, "GFX two textures: %u triangles drawn again to multiply by the second texture, %u batches left with the first only (blended or cut out)",
              (unsigned)st.pass2_tris, (unsigned)st.pass2_skipped);
+    if (st.vtx_wait)
+        LOGI(LOG_PERF, "GFX vertices in loads wholly outside one side of the view: %u not transformed (%.0f%% of all), %u of them transformed later for a triangle",
+             (unsigned)st.vtx_wait, st.vtx ? 100.0 * st.vtx_wait / st.vtx : 0.0, (unsigned)st.vtx_late);
     if (st.off_idle_rects || st.vtx_hidden || st.depth_fills || st.stale_tris || st.wide_rects)
         LOGI(LOG_PERF, "GFX work left out: %u rectangles into images nothing reads, %u vertices of 3D drawn into images (not transformed), %u screen triangles that used one of those vertices; %u partial depth fills, %u full-width pictures carried to the wide screen's edges",
              (unsigned)st.off_idle_rects, (unsigned)st.vtx_hidden, (unsigned)st.stale_tris, (unsigned)st.depth_fills, (unsigned)st.wide_rects);

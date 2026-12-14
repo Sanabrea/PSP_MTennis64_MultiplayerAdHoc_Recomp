@@ -14,7 +14,13 @@
 enum { ST_STOPPED = 1, ST_RUNNABLE = 2, ST_RUNNING = 4, ST_WAITING = 8, ST_DEAD = 0x10 };
 enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
 #define MAX_THREADS 32
-#define THREAD_STACK_KB 256
+/* Each game thread's own stack (and the boot thread's). 256 KB each was ~2 MB of the PSP's memory
+ * (log d56afa4e: 2847 KB free while playing, short of the 4 MB kept for ad hoc). Measured
+ * 2026-12-14: on the Mac (MT_STACKS=1, every mode to the end of its matches) no thread used more
+ * than 8 KB, and the game's functions compiled for the PSP have frames ~1/3 of the Mac's (-fstack-usage:
+ * median 0.29, the largest 232 bytes; the runtime's largest 2.2 KB, load_tile). 64 KB: 8 times the
+ * Mac's most; the PSP log says each thread's real most ("stack used at most"). */
+#define THREAD_STACK_KB 64
 
 typedef struct Thr {
     int used, id, pri, state, spin, wait_kind;

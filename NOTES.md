@@ -635,9 +635,17 @@ two drawn keeps the speed only under ~38 ms a drawn task.
   command for the display list alone, ~1.6 us a vertex with the transform on the VFPU, ~22 us a
   TMEM load), several times what the Mac's instruction counts would give. The hot renderer code
   (gfx_run_task 15 KB, get_texture 10.6, rect_draw 13, load_tile 5, load_vertices 4.8) is far over
-  the 16 KB instruction cache, so on the PSP `log_write` is cold and gfx.c / gfx_gu.c are built
-  with `-freorder-blocks-and-partition`: 9 KB of rarely run blocks (the branches that log, the
-  report) leave the hot code (gfx.o .text 99.4 -> 89.9 KB). Not measurable on the Mac.
+  the 16 KB instruction cache. e051f52 tried `log_write` cold and gfx.c / gfx_gu.c built with
+  `-freorder-blocks-and-partition` (9 KB of rare blocks out of the hot code): **it broke the game
+  on the PSP** (user, log 9b31344f: characters without eyes and wrong shadows in the intro movie,
+  texture loads from past the end of the RAM, 58 MB a window, the frame skip's log line garbage,
+  then a freeze that switched the PSP off at the title screen). gcc left the %hi of some addresses
+  in .text and their %lo in .text.unlikely; the PSP's loader pairs each HI16 relocation with the
+  next LO16, so those addresses came out wrong (47 in gfx.o). The Mac cannot show it. Reverted,
+  and `tools/psp-mem/check.sh` now runs `relocs.py`: every HI16 of every PSP object must be
+  followed by the LO16 of the same symbol in its section (all 64 objects paired after the revert).
+  Lesson: a PSP-only build flag changes nothing the Mac gates see; only a check of the PSP binary
+  itself can clear it.
 - **The normal build's log now has `GFX time split`** (sampled at every vblank by the thread that
   puts frames on screen), so every PSP log shows where the renderer's time goes, not only the
   profiling build's.

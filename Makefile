@@ -70,10 +70,6 @@ endif
 # ---------------------------------------------------------------- PSP
 PSP_CC   := $(PSPDEV)/bin/psp-gcc
 PSP_OUT  ?= build/psp
-# The renderer's rarely run blocks (the branches that log, mostly) in their own section after its
-# code (log_write is cold on the PSP): its hot paths ~7% smaller for the 16 KB instruction cache.
-# (After PSP_OUT: a target's name is expanded where it is read.)
-$(PSP_OUT)/rt/gfx.o $(PSP_OUT)/rt/gfx_gu.o: RT_FLAGS += -freorder-blocks-and-partition
 PSP_CFLAGS := -O2 -G0 -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
 PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
 PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c src/gfx_gu.c) $(PSP_OUT)/rt/xlat_psp.o

@@ -656,8 +656,73 @@ two drawn keeps the speed only under ~38 ms a drawn task.
   105 ms (cup doubles 131 -> 101, Ring Shot 130 -> 93, Piranha 128 -> 99), motion as even
   (doubles 93.7% -> 97.2%). Host: `MT_FS_LATE2=50000` gives the old rule.
 
+## The PSP switched itself off in a cup doubles match; every mode played to its end (2026-12-14)
+
+The user (log 4d80877a, eeprom a601ecb6, build c71bcea): "todo va rápido", but Bowser feels more
+fluid than the other modes, and "cuando pasé en copa al siguiente partido, se bloqueó la consola y
+se apagó"; earlier builds also broke "cuando se acaba" a match; "el juego debe ser probado de inicio
+hasta el final completo", in every mode.
+
+- **What the log shows.** 339 s, 9 matches loaded, each left 20-45 s in from its pause menu:
+  exhibition singles and doubles, Bowser Stage singles and doubles, two normal-court singles, cup
+  singles (intro, menus, match), then cup doubles (intro 308.0 s, menus 309.9, match 312.0; the
+  same loads as the Mac's cup doubles start). The log stops at 339.04 s (VI 18900, its PERF
+  window), 27 s into that first cup doubles match: no error, no watchdog line (it logs a game
+  stopped for 4 s and a GE stuck for 1.5 s), no exit line, so the whole PSP stopped (or the Memory
+  Stick did), not one thread. Battery 85% at the start. Nothing unusual in the last windows (free
+  VRAM 196 KB, texture cache full and evicting as everywhere, no ROM read errors). The eeprom.bin
+  is the blank one written at the start (no eeprom.bin was there). Of the user's ~50 PSP logs none
+  reached the end of a match; the abrupt ends: a1fab7b, fccb1f4 (frozen exit, fixed), e051f52
+  (the relocations), c71bcea (this one).
+- **tools/full-match** (new gate): every mode from the boot to the end of its matches and the
+  screens after them, on the ASan/UBSan build (`make host-asan`) with the real renderer: exhibition
+  singles and doubles, Mushroom Cup singles and doubles (its three matches, the final in two sets,
+  the trophy, the save, a new cup), Bowser Stage singles and doubles, Piranha Challenge, Ring Shot
+  (left from its pause menu twice: it ends only when the rings are scored), and `marathon`: the
+  user's session in one run (tools/full-match/marathon.py: the same modes in the same order, each
+  left ~25 s in, the cup singles with End Game, then the whole cup doubles). Matches play
+  themselves: player 1 held as a computer player from the match setup (RAM 80065238 = FF, the
+  controller byte; 00 is controller 1), and in the cups player 1 always serving (80153445 = 0).
+  MT_WATCH / MT_POKE (plat_host.c) watch and write game RAM at every controller read. RAM found:
+  80153445 server; 8015344A/4B points of each side (0/15/30/40, then deuce and tiebreak values);
+  4C the last point's winner; 4D/4E games; 4F/50 sets; 80065217/1B/1F/23 characters of players 1-4;
+  80065238-3B their controllers (FF: computer). Cup pause menu: five icons, the fifth "Save" (save
+  and quit) opens the save slots with End Game below them (down three times, A, left off Cancel, A).
+  Runs: all scenes with every frame drawn and with `MT_FRAMESKIP=force2` (the PSP's undrawn
+  frames); the marathon also PSP-paced (`MT_PACED=1 MT_FRAMESKIP=auto MT_GFX_SLOW=psp`). The Mac
+  never reproduced the freeze: no sanitizer report, no error, every match ended and every cup won.
+  The script runs a copy of itself (editing it once broke a run in progress).
+- **Crash reports on the PSP** (the Mac cannot show a PSP-only fault): mt_me.prx (now version 3,
+  replaced together with the EBOOT) registers a default exception handler (tools/me/exc.S). A CPU
+  exception in a user-mode thread saves the registers into the EBOOT's `mt_crash_blk` (me_share.h,
+  struct MtCrash) and returns into `mt_crash_entry`, which logs `CRASH: CPU exception ... at ...,
+  bad address ..., in thread ...; main() at ...` and the registers (LOGE: written at once), then
+  the error screen. Map an address: subtract main()'s run-time address, add main's address in
+  build/psp/mt.elf (psp-nm), psp-addr2line. Kernel-mode exceptions and a second one go to the
+  handler that was there before. Untested by construction (no PSP fault to try it on); the boot
+  log says "crash reports on" when registered.
+- **Every 30 s on the PSP**: free memory (largest block, lowest so far), battery %, charger, battery
+  temperature; and a warning when the PSP reports a low battery (nothing logged while it suspends).
+- **Fluidity per mode** (log 4d80877a, medians of the 5 s windows): Bowser singles 79 frames shown
+  (15.8 a second), normal singles 71 (14.2), Bowser doubles 69 (13.8), normal doubles 61 (12.2); the
+  game thread 5.8 / 6.8 / 7.9 / 9.0 ms a game frame, the renderer ~21 ms a game frame everywhere (the
+  frame skip spends the same time; heavier frames, fewer of them). Per object in a doubles frame
+  (Mac, MT_DLPROF experiment, not kept): the four players ~530 vertices each on both courts; the
+  normal court adds seven animated characters around it (umpire, line judges, spectators: ~2150
+  vertices with their matrices, textures and state) and four objects wholly off the screen (~880
+  vertices transformed for nothing; the game uses no G_CULLDL for them). No single hot spot: the
+  time split is display list 12-17%, vertices 16-18%, triangles 10-16%, texture lookup 8%, TMEM
+  loads 7-10%, matrices 4-8%, vertex colours 5-6%. G_BRANCH_Z (level of detail; the renderer always
+  takes the detailed branch) is never used by the game in the matches: no gain there. The TLB slow
+  path is ~250k calls a second in doubles (~3% of the CPU).
+
 ## Next steps
 
+-1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with
+   none, the 30 s memory/battery lines (a leak, the power, the temperature). Normal courts toward
+   Bowser's fluidity: the seven characters around the court and the objects wholly off the screen
+   (a vertex load wholly outside the frame before: test its bounding box first), the audio copies,
+   the TLB slow path.
 0. Margin for ad hoc before ad hoc (asleep 0-4% of the time in every mode on the calibrated
    simulation; doubles at ~70% speed on the PSP): the renderer's cost per batch (49 us) and per
    triangle (8.25 us), the shadows (8.6 ms a drawn doubles task), the audio copies (the 16-byte map

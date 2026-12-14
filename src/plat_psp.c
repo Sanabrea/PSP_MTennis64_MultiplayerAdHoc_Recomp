@@ -88,8 +88,69 @@ static void writer(void* arg) {
 static struct MeCtl me_ctl_mem __attribute__((aligned(64)));
 _Static_assert(sizeof(struct MeCtl) == 64, "the control line is one whole cache line");
 static volatile struct MeCtl* me;                 /* the uncached alias: the only pointer used */
-static struct { uint32_t magic[4]; volatile struct MeCtl* ctl; uint32_t check, pad[2]; } me_block __attribute__((aligned(16), used)) =
-    { { ME_MAGIC0, ME_MAGIC1, ME_MAGIC2, ME_MAGIC3 }, NULL, 0, { 0, 0 } };
+static struct { uint32_t magic[4]; volatile struct MeCtl* ctl; uint32_t check; volatile struct MtCrash* crash; uint32_t crash_check; } me_block __attribute__((aligned(16), used)) =
+    { { ME_MAGIC0, ME_MAGIC1, ME_MAGIC2, ME_MAGIC3 }, NULL, 0, NULL, 0 };
+
+/* ---- crash reports (me_share.h: mt_me.prx's exception handler sends a faulting thread here) ----
+ * The thread comes back from the exception into mt_crash_entry with its registers in mt_crash_blk,
+ * on mt_crash_stack (its own stack may be what broke), and writes them to log.txt, then the error
+ * screen. Map an address to the code: subtract the logged run-time address of main, add main's
+ * address in build/psp/mt.elf (psp-nm), then psp-addr2line -f -e build/psp/mt.elf. */
+_Static_assert(__builtin_offsetof(struct MtCrash, r) == MT_CRASH_R && __builtin_offsetof(struct MtCrash, status) == MT_CRASH_STATUS,
+               "the crash block's layout is exc.S's");
+volatile struct MtCrash mt_crash_blk __attribute__((aligned(64), used));
+static uint8_t mt_crash_stack[24 * 1024] __attribute__((aligned(16)));
+int main(int argc, char** argv);
+void mt_crash_report(volatile struct MtCrash* c) __attribute__((used, noinline, noreturn));
+__asm__(
+    "    .text\n"
+    "    .globl mt_crash_entry\n"
+    "    .ent mt_crash_entry\n"
+    "mt_crash_entry:\n"
+    "    .set push\n"
+    "    .set noreorder\n"
+    "    lui   $a0, %hi(mt_crash_blk)\n"
+    "    addiu $a0, $a0, %lo(mt_crash_blk)\n"
+    "    lw    $sp, 8($a0)\n"
+    "    jal   mt_crash_report\n"
+    "    addiu $sp, $sp, -64\n"
+    "1:  b     1b\n"
+    "    nop\n"
+    "    .set pop\n"
+    "    .end mt_crash_entry\n");
+void mt_crash_entry(void);
+static const char* crash_kind(unsigned code) {
+    switch (code) {
+        case 1: return "TLB modification"; case 2: return "TLB miss (load or fetch)"; case 3: return "TLB miss (store)";
+        case 4: return "address error (load or fetch)"; case 5: return "address error (store)";
+        case 6: return "bus error (fetch)"; case 7: return "bus error (data)"; case 9: return "break";
+        case 10: return "reserved instruction"; case 11: return "coprocessor unusable"; case 12: return "overflow";
+        case 13: return "trap"; case 15: return "floating point";
+        default: return "other";
+    }
+}
+void mt_crash_report(volatile struct MtCrash* c) {
+    unsigned code = (c->cause >> 2) & 31;
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.size = sizeof(ti);
+    const char* tname = sceKernelReferThreadStatus(sceKernelGetThreadId(), &ti) >= 0 ? ti.name : "?";
+    static char where[200];
+    gfx_where(where, sizeof(where));
+    LOGE(LOG_ERR, "CRASH: CPU exception %u (%s) at 0x%08X, bad address 0x%08X, in thread %s (game thread T%d); ra 0x%08X sp 0x%08X; main() at 0x%08X; renderer: %s",
+         code, crash_kind(code), (unsigned)c->epc, (unsigned)c->badvaddr, tname, sched_current_id(),
+         (unsigned)c->r[31], (unsigned)c->r[29], (unsigned)(uintptr_t)&main, where);
+    static const char* const rn[32] = { "zr", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra" };
+    for (int h = 0; h < 2; h++) {
+        char line[400];
+        int n = 0;
+        for (int i = h * 16; i < h * 16 + 16; i++) n += snprintf(line + n, sizeof(line) - n, " %s %08X", rn[i], (unsigned)c->r[i]);
+        LOGE(LOG_ERR, "CRASH registers:%s", line);
+    }
+    LOGE(LOG_ERR, "CRASH status %08X cause %08X lo %08X hi %08X", (unsigned)c->status, (unsigned)c->cause, (unsigned)c->lo, (unsigned)c->hi);
+    rt_fatal("CPU fault (%s) at 0x%08X", crash_kind(code), (unsigned)c->epc);
+}
 typedef struct __attribute__((aligned(64))) { void (*fn)(void*); void* arg; uint32_t seq, size; uint32_t pad[12]; } MeTicket;  /* CPU writes */
 typedef struct __attribute__((aligned(64))) { uint32_t seq; uint32_t pad[15]; } MeStamp;                                         /* ME writes */
 static MeTicket me_ticket[8];                     /* slot seq & 7, as the ME's (me_share.h) */
@@ -303,6 +364,12 @@ void plat_me_init(void) {
     me->init = 1;
     me_block.ctl = me;
     me_block.check = ~(uint32_t)me;                    /* a stale copy of the block (zeros) is not taken */
+    mt_crash_blk.entry = (uint32_t)(uintptr_t)mt_crash_entry;
+    mt_crash_blk.stack = (uint32_t)(uintptr_t)(mt_crash_stack + sizeof(mt_crash_stack));
+    mt_crash_blk.registered = 1;
+    mt_crash_blk.state = 0;
+    me_block.crash = &mt_crash_blk;
+    me_block.crash_check = ~(uint32_t)(uintptr_t)&mt_crash_blk;
     sceKernelDcacheWritebackAll();                     /* mt_me.prx looks for the block in RAM */
     if (sceIoDevctl("kemulator:", 3, NULL, 0, NULL, 0) >= 0) {   /* it would hang starting a kernel module */
         me_why = "an emulator";
@@ -338,6 +405,8 @@ void plat_me_init(void) {
         return;
     }
     LOGI(LOG_BOOT, "Media Engine: running (mt_me.prx; answered in %u us)", (unsigned)(plat_time_us() - t0));
+    if (mt_crash_blk.registered == 0) LOGI(LOG_BOOT, "crash reports on: a CPU fault writes its address to log.txt (main() at 0x%08X)", (unsigned)(uintptr_t)&main);
+    else LOGW(LOG_BOOT, "crash reports off: the exception handler was not registered (%08X)", (unsigned)mt_crash_blk.registered);
     me_bench();
 }
 /* After a resume the ME was reset: mt_me.prx starts it again (its kernel thread) */
@@ -391,11 +460,21 @@ static void watchdog(void* arg) {
     (void)arg;
     uint32_t vi = g_vi_count;
     uint64_t last = plat_time_us(), vi_t = last;
-    int told = 0;
+    int told = 0, ticks = 0;
+    uint32_t low_kb = ~0u;
     for (;;) {
         sceKernelDelayThread(250000);
         if (halted) { sceKernelSleepThread(); continue; }
         uint64_t t = plat_time_us();
+        /* Every 30 s: free memory and the battery (2026-12-14 the PSP switched itself off in a cup
+         * match after 9 matches loaded, with nothing in the log: a leak or the power would show here). */
+        if (++ticks % 120 == 0) {
+            uint32_t kb = (uint32_t)(sceKernelTotalFreeMemSize() / 1024);
+            if (kb < low_kb) low_kb = kb;
+            LOGI(LOG_MEM, "PSP: free memory %u KB (largest block %u KB, lowest %u KB), battery %d%%%s, %d C",
+                 (unsigned)kb, (unsigned)(sceKernelMaxFreeMemSize() / 1024), (unsigned)low_kb,
+                 scePowerGetBatteryLifePercent(), scePowerIsPowerOnline() ? " (on the charger)" : "", scePowerGetBatteryTemp());
+        }
         if (t - last > 2000000) vi_t = t;              /* the PSP was asleep: not the game's time */
         last = t;
         uint64_t gs = gb_sync_since;
@@ -458,6 +537,7 @@ void plat_file_close(plat_file* f) { sceIoClose(f->fd); free(f); }
 static void __attribute__((noreturn)) safe_exit(const char* perf_why, const char* log_why) {
     static volatile int once;
     if (once++) { for (;;) sceKernelSleepThread(); }
+    mt_crash_blk.state = 2;             /* exiting: the PSP's own handling again */
     halted = 1;
     me_park();
     SceUInt timeout = 5000000;
@@ -570,6 +650,14 @@ static int exit_cb(int a, int b, void* c) {
 static int power_cb(int a, int flags, void* c) {
     (void)a; (void)c;
     if (flags & PSP_POWER_CB_RESUME_COMPLETE) me_resumed();
+    /* Low battery, once (the PSP turns itself off soon after); nothing while it suspends: no
+     * Memory Stick writes then. */
+    static int told_low;
+    if ((flags & PSP_POWER_CB_BATTERY_LOW) && !told_low &&
+        !(flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_STANDBY))) {
+        told_low = 1;
+        LOGW(LOG_BOOT, "the PSP says its battery is low (%d%%): it turns itself off soon", flags & PSP_POWER_CB_BATTPOWER);
+    }
     return 0;
 }
 static int cb_thread(SceSize args, void* argp) {

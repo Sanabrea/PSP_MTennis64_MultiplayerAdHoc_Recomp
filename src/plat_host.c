@@ -4,7 +4,11 @@
  *   MT_SECONDS   stop after this many emulated seconds (default 30)
  *   MT_PACED     pace to 60 Hz like the PSP (default: as fast as possible)
  *   MT_PRESS     "vi:buttons,vi:buttons,..." scripted controller 1 input, e.g. "600:1000,610:0";
- *                "vi:buttons/x/y" sets the stick too (-80 .. 80; y up) */
+ *                "vi:buttons/x/y" sets the stick too (-80 .. 80; y up)
+ *   MT_WATCH     "addr,addr,..." game RAM bytes logged (EVT) whenever they change, read at each
+ *                controller read (e.g. the score: 8015344A..80153450)
+ *   MT_POKE      "vi-vi:addr=val,..." game RAM bytes written at each controller read between those
+ *                VIs, as a GameShark does (whole matches in a test: the score held near the end) */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,7 +111,48 @@ int plat_unpaced(void) {
 }
 void plat_status(int line, const char* text) { fprintf(stderr, "[screen %d] %s\n", line, text); }
 
+/* Test hooks on the game's RAM, at each controller read (a fixed point of the game frame, so runs
+ * stay reproducible). */
+static void ram_hooks(void) {
+    static int init;
+    static uint32_t watch[16], nwatch;
+    static uint8_t last[16];
+    if (!init) {
+        init = 1;
+        const char* w = getenv("MT_WATCH");
+        while (w && *w && nwatch < 16) {
+            watch[nwatch] = (uint32_t)strtoul(w, NULL, 16) & 0x3FFFFF;
+            last[nwatch] = g_rdram[watch[nwatch] ^ 3];
+            nwatch++;
+            w = strchr(w, ',');
+            if (w) w++;
+        }
+    }
+    for (uint32_t i = 0; i < nwatch; i++) {
+        uint8_t v = g_rdram[watch[i] ^ 3];
+        if (v != last[i]) {
+            LOGI(LOG_EVT, "RAM %08X: %02X -> %02X", (unsigned)(watch[i] | 0x80000000u), (unsigned)last[i], (unsigned)v);
+            last[i] = v;
+        }
+    }
+    const char* p = getenv("MT_POKE");     /* "from-to:addr=val,addr=val;from-to:..." */
+    while (p && *p) {
+        unsigned from, to;
+        if (sscanf(p, "%u-%u:", &from, &to) != 2) break;
+        const char* q = strchr(p, ':') + 1, *end = strchr(p, ';');
+        while (q && *q && (!end || q < end)) {
+            unsigned a, v;
+            if (sscanf(q, "%x=%x", &a, &v) != 2) break;
+            if (g_vi_count >= from && g_vi_count < to) g_rdram[(a & 0x3FFFFF) ^ 3] = (uint8_t)v;
+            q = strchr(q, ',');
+            if (q) q++;
+        }
+        p = end ? end + 1 : NULL;
+    }
+}
+
 uint32_t plat_pad(int8_t* sx, int8_t* sy) {
+    ram_hooks();
     *sx = *sy = 0;
     const char* p = getenv("MT_PRESS");
     uint32_t b = 0;

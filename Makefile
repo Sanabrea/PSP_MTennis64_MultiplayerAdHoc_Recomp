@@ -87,7 +87,7 @@ ME_CFLAGS := -O2 -G0 -Wall -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
 $(PSP_OUT)/me/%.o: tools/me/% src/me_share.h
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(ME_CFLAGS) -c $< -o $@
-$(PSP_OUT)/mt_me.prx: $(PSP_OUT)/me/mek.c.o $(PSP_OUT)/me/me_stub.S.o
+$(PSP_OUT)/mt_me.prx: $(PSP_OUT)/me/mek.c.o $(PSP_OUT)/me/me_stub.S.o $(PSP_OUT)/me/exc.S.o
 	$(PSP_CC) -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 -nostdlib -nostartfiles \
 	    $(PSPSDK)/lib/prxexports.o $^ -L$(PSPSDK)/lib -lpspmodinfo -lpspkernel -lgcc -o $(PSP_OUT)/me/mt_me.elf
 	$(PSPDEV)/bin/psp-fixup-imports $(PSP_OUT)/me/mt_me.elf
@@ -171,7 +171,7 @@ $(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o: $(BUILD_ID_FILE)
 $(HOST_OUT)/rt/native_math.o $(PSP_OUT)/rt/native_math.o: RT_FLAGS += -ffp-contract=off -DMT_NATIVE=$(NATIVE)
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -O1 -g -DMT_HOST $(RT_FLAGS) $(INCS) -c $< -o $@
+	$(HOST_CC) -O1 -g -DMT_HOST $(HOST_SAN) $(RT_FLAGS) $(INCS) -c $< -o $@
 
 HOST_ASP_OBJS := $(HOST_OUT)/rt/audio_rsp.o $(HOST_OUT)/rt/aspMain.o
 $(HOST_OUT)/rt/audio_rsp.o: src/audio_rsp.cpp src/audio_rsp.h src/rsp/librecomp/rsp.hpp
@@ -182,9 +182,14 @@ $(HOST_OUT)/rt/aspMain.o: $(ASP_SRC) src/rsp/librecomp/rsp.hpp
 	c++ -std=c++17 -O2 -g -DMT_HOST $(CXX_FLAGS) -c $< -o $@
 
 $(HOST_OUT)/mt_host: $(HOST_GEN_OBJS) $(HOST_RT_OBJS) $(HOST_ASP_OBJS)
-	$(HOST_CC) -o $@ $^ -lpthread -lm -lz
+	$(HOST_CC) $(HOST_SAN) -o $@ $^ -lpthread -lm -lz
 
 host: $(HOST_OUT)/mt_host
+# The runtime (renderer, audio, OS, loader) with AddressSanitizer and UBSan: a read or write out of
+# its buffers stops the run with where it happened (on the PSP it is a crash that switches it off).
+host-asan:
+	$(MAKE) host HOST_OUT=build/host-asan HOST_SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize=alignment"
+.PHONY: host-asan
 
 # Trace builds: every game function logs its first call and feeds a per-thread ring of recent calls
 # (src/trace.c). Needs the traced code: cd ../MarioTennisRecomp && python tools/make_trace_config.py

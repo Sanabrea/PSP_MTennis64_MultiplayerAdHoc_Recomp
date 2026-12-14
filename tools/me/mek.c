@@ -10,6 +10,7 @@
  * results reach RAM. Shipped in the zip next to EBOOT.PBP (never written by the EBOOT). */
 #include <pspkernel.h>
 #include <pspsysreg.h>
+#include <pspexception.h>
 #include "../../src/me_share.h"
 
 PSP_MODULE_INFO("mt_me", 0x1000, 1, 0);
@@ -58,6 +59,22 @@ static void cpu_dcache_wbinv_all(void) {
 
 static volatile struct MeCtl* sMe;
 
+/* Crash reports (me_share.h, exc.S): the EBOOT's crash block and the default exception handler
+ * that was there before ours (a kernel-mode exception, or a second one, goes to it). */
+extern void mt_exc_handler(void);
+volatile struct MtCrash* mt_crash_blk_k;
+void* mt_prev_handler;
+static void crash_handler_on(volatile struct MtCrash* c) {
+    if ((unsigned int)c & 3u) return;
+    mt_prev_handler = sceKernelGetActiveDefaultExceptionHandler();
+    mt_crash_blk_k = c;
+    cpu_dcache_wbinv_all();
+    __asm__ volatile ("sync");
+    int r = sceKernelRegisterDefaultExceptionHandler((void*)((unsigned int)mt_exc_handler | 0x80000000u));
+    if (r < 0) mt_crash_blk_k = 0;
+    c->registered = r;
+}
+
 static void me_boot(volatile struct MeCtl* m) {
     volatile unsigned int* dst = (volatile unsigned int*)0xbfc00040u;
     const unsigned int* src = (const unsigned int*)me_stub;
@@ -102,6 +119,7 @@ int module_start(SceSize args, void* argp) {
         if (p[0] == ME_MAGIC0 && p[1] == ME_MAGIC1 && p[2] == ME_MAGIC2 && p[3] == ME_MAGIC3
             && p[4] && p[5] == ~p[4] && (p[4] & 0xF0000000u) == 0x40000000u) {
             sMe = (volatile struct MeCtl*)p[4];
+            if (p[6] && p[7] == ~p[6] && (p[6] & 0xF0000000u) == 0x00000000u) crash_handler_on((volatile struct MtCrash*)p[6]);
             break;
         }
     }

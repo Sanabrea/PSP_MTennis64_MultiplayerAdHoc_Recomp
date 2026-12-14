@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "rt.h"
+#include "lobby.h"
 #include "snap.h"
 #include "gfx.h"
 #include "audio.h"
@@ -257,6 +258,7 @@ static int8_t pad_x[MAXCONT], pad_y[MAXCONT];
 void input_poll(void) {
     uint16_t old = pad_buttons[0];
     pad_buttons[0] = (uint16_t)plat_pad(&pad_x[0], &pad_y[0]);
+    pad_buttons[0] = lobby_pad(pad_buttons[0], &pad_x[0], &pad_y[0]);   /* nothing while the ad hoc window is open */
     if (pad_buttons[0] != old) LOG_N(40, LV_INFO, LOG_INPUT, "controller 1 buttons %04X", (unsigned)pad_buttons[0]);
 #ifdef MT_HOST
     if (n_connected > 1) { extern uint32_t plat_pad2(int8_t*, int8_t*); pad_buttons[1] = (uint16_t)plat_pad2(&pad_x[1], &pad_y[1]); }

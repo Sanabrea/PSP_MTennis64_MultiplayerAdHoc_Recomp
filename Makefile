@@ -37,7 +37,7 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c src/snap.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c src/snap.c src/lobby.c
 # The audio microcode, recompiled (rsp/aspMain.cpp, from the ROM: not in git) on src/rsp/librecomp/rsp.hpp.
 ASP_SRC  := $(RECOMP)/rsp/aspMain.cpp
 CXX_FLAGS := -fno-exceptions -fno-rtti -fno-strict-aliasing -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Isrc/rsp -Isrc
@@ -209,10 +209,13 @@ run-host: host
 	MT_ROM="$(ROM)" ./$(HOST_OUT)/mt_host
 
 # ---------------------------------------------------------------- generated code
+# MarioTennisRecomp's mt.us.toml stays as upstream has it: tools/port_toml.py writes build/mt.port.toml
+# from it plus the port's own hooks (recomp/hooks.toml), and N64Recomp reads that.
 gen:
 	cd $(RECOMP) && $(PY) tools/gen_symbols.py "$(ROM)" && $(PY) tools/check_branches.py | tail -1 && \
 	  $(PY) tools/find_spins.py | tail -1 && rm -rf RecompiledFuncs && mkdir RecompiledFuncs && \
-	  $(N64RECOMP)/N64Recomp mt.us.toml | grep -v '^\[Info\]' || true
+	  $(PY) -I $(CURDIR)/tools/port_toml.py mt.us.toml $(CURDIR)/recomp/hooks.toml $(CURDIR)/build/mt.port.toml && \
+	  $(N64RECOMP)/N64Recomp $(CURDIR)/build/mt.port.toml | grep -v '^\[Info\]' || true
 	cd $(RECOMP) && $(N64RECOMP)/RSPRecomp aspMain.us.toml
 
 clean:

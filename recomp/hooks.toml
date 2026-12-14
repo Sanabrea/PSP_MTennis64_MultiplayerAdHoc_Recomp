@@ -1,0 +1,11 @@
+# The port's own N64Recomp hooks, added to MarioTennisRecomp/mt.us.toml (which stays as upstream has
+# it) by tools/port_toml.py when `make gen` writes build/mt.port.toml.
+
+# Ad hoc: A on 2P, 3P or 4P in the main menu opens the Host/Join window (src/lobby.c) instead of the
+# mode. Right after the menu's input code loads the pressed buttons (0x800638B0) into $v1, with the
+# cursor (0 = 1P .. 3 = 4P) in $s3: mt_lobby_menu gives back the buttons the menu goes on with (without
+# that A, or none while the window is open) and plays the window's sounds with the menu's own call.
+[[patches.hook]]
+func = "func_seg71_800EAC94"
+before_vram = 0x800EAF04
+text = "    { uint32_t mt_lobby_menu(uint8_t* rdram, recomp_context* ctx, uint32_t buttons, uint32_t cursor, uint32_t sp); ctx->r3 = mt_lobby_menu(rdram, ctx, (uint32_t)ctx->r3, (uint32_t)ctx->r19, (uint32_t)ctx->r29); }"

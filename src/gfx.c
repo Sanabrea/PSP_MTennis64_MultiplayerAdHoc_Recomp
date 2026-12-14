@@ -36,6 +36,7 @@
 #include <malloc.h>
 #endif
 #include <string.h>
+#include "lobby.h"
 #include "rt.h"
 #include "gfx.h"
 #include "gfx_be.h"
@@ -4045,11 +4046,14 @@ static void trace_cmd(uint32_t pc, uint32_t w0, uint32_t w1) {
 }
 #endif
 
+/* A display list's words: the game's RAM, or the ad hoc window's list past it (lobby.h), which only
+ * run_dl reads (P32 and chk, which the vertex loads use too, stay as they were). */
+static inline uint32_t DL32(uint32_t pa) { return pa - LOBBY_PHYS < LOBBY_BYTES ? *(const uint32_t*)(g_rdram + pa) : P32(pa); }
 static void run_dl(uint32_t pc) {
     uint32_t stack[18]; int sp = 0;
     uint32_t half1 = 0;
     for (uint32_t guard = 0; guard < 400000; guard++) {
-        uint32_t w0 = P32(pc), w1 = P32(pc + 4);
+        uint32_t w0 = DL32(pc), w1 = DL32(pc + 4);
         cur_w0 = w0; cur_w1 = w1;
         pc += 8;
         if (!(++st.cmds & 1023)) audio_ai_early();   /* sound whose audio tasks are done, during a long frame too */
@@ -4182,7 +4186,7 @@ static void run_dl(uint32_t pc) {
             break;
         }
         case 0xE4: case 0xE5: {                                         /* G_TEXRECT(FLIP) + RDPHALF_1/2 */
-            uint32_t h1 = P32(pc + 4), h2 = P32(pc + 12);
+            uint32_t h1 = DL32(pc + 4), h2 = DL32(pc + 12);
             pc += 16;
             float lrx = ((w0 >> 12) & 0xFFF) / 4.0f, lry = (w0 & 0xFFF) / 4.0f;
             float ulx = ((w1 >> 12) & 0xFFF) / 4.0f, uly = (w1 & 0xFFF) / 4.0f;
@@ -4565,6 +4569,7 @@ void gfx_run_task(uint32_t task) {
 #endif
     g_gfx_phase = GPH_DL;
     run_dl(dl);
+    { uint32_t ldl = lobby_dl(); if (ldl) run_dl(ldl); }   /* the ad hoc window over the main menu (lobby.c) */
     if (sl.nowait) sl.on = sl.nowait = 0;   /* drawn into an image from the GE's picture: nothing left to read */
     sl_fill();                          /* the picture it points to is shown no more after this */
     flush_batch();

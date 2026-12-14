@@ -7,6 +7,7 @@
  * pointers) go through get_function(). Same logic as upstream's src/game/mt_game.cpp. */
 #include <string.h>
 #include "rt.h"
+#include "snap.h"
 #include "librecomp/sections.h"
 #include "recomp_overlays.inl"      /* RecompiledFuncs: section_table, num_sections */
 
@@ -147,4 +148,29 @@ void mt_on_segment_loaded(uint8_t* rdram, uint32_t rom_end, uint32_t dest, uint3
     }
     if (tlb) overlays_activate(info->vrom, info->vram, info->size);
     overlays_activate(info->vrom, dest, info->size);
+}
+
+/* ---- the state for an ad hoc session's start (snap.c): the sections in place, the table again ---- */
+
+void overlays_ser(Ser* s) {
+    uint32_t n = (uint32_t)n_placed;
+    ser_tmp(s, &n, sizeof(n));
+    if (!s->bad && n > MAX_PLACED) { ser_fail(s, "%u code sections placed", (unsigned)n); return; }
+    static struct { int sec; uint32_t base; } in[MAX_PLACED];
+    for (uint32_t i = 0; i < n && !s->bad; i++) {
+        if (!s->load) { in[i].sec = placed[i].sec; in[i].base = placed[i].base; }
+        ser_tmp(s, &in[i], sizeof(in[i]));
+        if (s->load && !s->bad && (in[i].sec < 0 || (size_t)in[i].sec >= ARRLEN(section_table))) { ser_fail(s, "unknown code section %d", in[i].sec); return; }
+    }
+    SER(s, sec_addr);
+    if (s->load != 1 || s->bad) return;
+    memset(hkey, 0, sizeof(hkey));
+    memset(hval, 0, sizeof(hval));
+    hcount = 0;
+    n_placed = (int)n;
+    for (uint32_t i = 0; i < n; i++) {
+        const SectionTableEntry* sec = &section_table[in[i].sec];
+        placed[i].sec = in[i].sec; placed[i].base = in[i].base;
+        for (size_t f = 0; f < sec->num_funcs; f++) map_put(in[i].base + sec->funcs[f].offset, sec->funcs[f].func);
+    }
 }

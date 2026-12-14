@@ -5,6 +5,10 @@
  *   MT_PACED     pace to 60 Hz like the PSP (default: as fast as possible)
  *   MT_PRESS     "vi:buttons,vi:buttons,..." scripted controller 1 input, e.g. "600:1000,610:0";
  *                "vi:buttons/x/y" sets the stick too (-80 .. 80; y up)
+ *   MT_PRESS2    the same for controller 2, once a test session's start made it present (src/snap.c)
+ *   MT_SNAP_SAVE "vi:file" save the game's whole state at that VI (or the first after it where
+ *                every game thread waits), and play on with 2 controllers (src/snap.c)
+ *   MT_SNAP_LOAD "vi:file" load such a state at this run's VI vi: from then on this run is the other
  *   MT_WATCH     "addr,addr,..." game RAM bytes logged (EVT) whenever they change, read at each
  *                controller read (e.g. the score: 8015344A..80153450)
  *   MT_POKE      "vi-vi:addr=val,..." game RAM bytes written at each controller read between those
@@ -176,10 +180,8 @@ static void ram_hooks(void) {
     }
 }
 
-uint32_t plat_pad(int8_t* sx, int8_t* sy) {
-    ram_hooks();
+static uint32_t press_at(const char* p, int8_t* sx, int8_t* sy) {
     *sx = *sy = 0;
-    const char* p = getenv("MT_PRESS");
     uint32_t b = 0;
     while (p && *p) {             /* the last entry at or before now wins */
         unsigned vi, buttons;
@@ -193,6 +195,14 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
     }
     return b;
 }
+
+uint32_t plat_pad(int8_t* sx, int8_t* sy) {
+    ram_hooks();
+    return press_at(getenv("MT_PRESS"), sx, sy);
+}
+
+/* Controller 2 in a test of a session's start (snap.c): MT_PRESS2, same form. */
+uint32_t plat_pad2(int8_t* sx, int8_t* sy) { return press_at(getenv("MT_PRESS2"), sx, sy); }
 
 void plat_sysinfo(void) { LOGI(LOG_BOOT, "host test build, folder %s", dir); }
 struct plat_file { FILE* f; };

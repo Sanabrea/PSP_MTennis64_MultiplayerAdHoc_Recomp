@@ -8,6 +8,7 @@
 #include "rt.h"
 #include "audio.h"
 #include "gfx.h"
+#include "snap.h"
 
 Perf g_perf;
 
@@ -99,6 +100,17 @@ static uint32_t rdram_hash32(void) {
     }
     return ((h0 * 16777619u ^ h1) * 16777619u ^ h2) * 16777619u ^ h3;
 }
+#ifdef MT_HOST
+/* "3000" or "2700,3000,3300": is this VI one of them? (MT_DUMP_RAM_AT) */
+static int vi_listed(const char* e) {
+    for (;;) {
+        if ((uint32_t)atoi(e) == g_vi_count) return 1;
+        e = strchr(e, ',');
+        if (!e) return 0;
+        e++;
+    }
+}
+#endif
 
 static void report(void) {
     g_perf.xlat_slow += mt_xlat_count - xlat_seen;
@@ -147,7 +159,7 @@ static void report(void) {
     uint64_t th = plat_time_us();
     uint32_t h32 = rdram_hash32();
 #ifdef MT_HOST
-    { const char* e = getenv("MT_DUMP_RAM_AT"); if (e && (uint32_t)atoi(e) == g_vi_count) { char p[600]; snprintf(p, sizeof p, "%s/ram-%u.bin", plat_dir(), (unsigned)g_vi_count); FILE* f = fopen(p, "wb"); if (f) { fwrite(g_rdram, 1, 0x400000, f); fclose(f); } } }
+    { const char* e = getenv("MT_DUMP_RAM_AT"); if (e && vi_listed(e)) { char p[600]; snprintf(p, sizeof p, "%s/ram-%u.bin", plat_dir(), (unsigned)g_vi_count); FILE* f = fopen(p, "wb"); if (f) { fwrite(g_rdram, 1, 0x400000, f); fclose(f); } } }
 #endif
     LOGI(LOG_PERF, "RDRAM hash32 at VI %u: %08X (%u ms)", (unsigned)g_vi_count, (unsigned)h32, (unsigned)((plat_time_us() - th) / 1000));
 #ifdef MT_HOST
@@ -195,3 +207,5 @@ void perf_final(const char* why) {
          why, (unsigned)(g_vi_count / 60), (unsigned)((plat_time_us() - run_real0) / 1000000), (unsigned long long)tot_frames, MS(avg), MS(tot_max));
     sched_dump_threads(LV_INFO);
 }
+
+void perf_session_start(void) { window_reset(); }

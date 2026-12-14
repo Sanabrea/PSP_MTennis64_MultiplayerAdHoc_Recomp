@@ -10,6 +10,7 @@
 #include <string.h>
 #include "rt.h"
 #include "audio.h"
+#include "snap.h"
 
 enum { ST_STOPPED = 1, ST_RUNNABLE = 2, ST_RUNNING = 4, ST_WAITING = 8, ST_DEAD = 0x10 };
 enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
@@ -24,6 +25,7 @@ enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
 
 typedef struct Thr {
     int used, id, pri, state, spin, wait_kind;
+    int in_spin;                    /* inside mt_spin_yield: a busy-wait loop (both of the game's reload RAM each turn) */
     uint32_t addr, entry, arg, sp, wait_mq;
     uint64_t seq, cpu_us;
 #ifdef MT_HOST
@@ -31,6 +33,7 @@ typedef struct Thr {
 #endif
     uint32_t runs;
     plat_baton* baton;
+    uintptr_t nbase, nsp;           /* its C stack where it began and where it last called schedule() (snap.c checks the depth) */
     recomp_context ctx;
 } Thr;
 
@@ -109,7 +112,7 @@ static void account(void) {
 }
 
 static void switch_to(Thr* n) {
-    if (n == cur) return;
+    if (n == cur) { if (n->state != ST_RUNNING) set_state(n, ST_RUNNING); return; }   /* (after sched_sync_normalize) */
     Thr* prev = cur;
     account();
     if (prev && prev->state == ST_RUNNING) set_state(prev, ST_RUNNABLE);
@@ -205,6 +208,7 @@ static void advance_time(void) {
                 g_perf.late_vis++;
             }
         }
+        session_vi();                  /* ad hoc: the session's start and its inputs (every game thread waits here) */
         vi_on_retrace();
         audio_ai_early();
         slice_start += perf_vi();  /* the PERF report and RDRAM hash are not game CPU time */
@@ -229,6 +233,7 @@ static void advance_time(void) {
 
 /* Run the best thread; if none can run, deliver RSP completions, then advance time. */
 static void schedule(void) {
+    if (cur) cur->nsp = (uintptr_t)__builtin_frame_address(0);
     for (;;) {
         Thr* n = pick();
         if (n) { vi_since_run = 0; switch_to(n); return; }
@@ -252,7 +257,9 @@ void mt_spin_yield(uint8_t* rdram, uint32_t id) {
     if (!cur) return;
     g_perf.spins++;
     cur->spin = 1;
+    cur->in_spin = 1;
     schedule();
+    cur->in_spin = 0;
     cur->spin = 0;
 }
 
@@ -362,6 +369,7 @@ static void thread_main(void* arg) {
     Thr* t = (Thr*)arg;
     plat_baton_wait(t->baton);          /* first switch_to() to this thread */
     TCPU_MARK(t);
+    t->nbase = (uintptr_t)__builtin_frame_address(0);
     memset(&t->ctx, 0, sizeof(t->ctx));
     t->ctx.r29 = A(t->sp);
     t->ctx.r4 = A(t->arg);
@@ -458,12 +466,12 @@ void func_80031C4C(uint8_t* rdram, recomp_context* ctx) { osStartThread_recomp(r
 
 /* ---- time ---- */
 
+static uint64_t count_last;
 void osGetCount_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
     /* Emulated, so identical on every PSP; it creeps forward between events so polling loops end. */
-    static uint64_t last;
-    last = g_now > last + 500 ? g_now : last + 500;
-    ret32(ctx, (int32_t)(uint32_t)last);
+    count_last = g_now > count_last + 500 ? g_now : count_last + 500;
+    ret32(ctx, (int32_t)(uint32_t)count_last);
 }
 
 void osSetTimer_recomp(uint8_t* rdram, recomp_context* ctx) {
@@ -510,4 +518,102 @@ void osJamMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
     clear_spin();
     ret32(ctx, 0);
     if (cur) schedule();
+}
+
+/* ---- the state for an ad hoc session's start (snap.c) ---- */
+
+int sched_sync_ready(void) {
+    if (n_later) return 0;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        const Thr* t = &thr[i];
+        if (t->used && (t->state == ST_RUNNABLE || t->state == ST_RUNNING) && !t->in_spin) return 0;
+    }
+    return 1;
+}
+
+/* Which thread runs the scheduler at this VI differs between machines (the last to wait), and
+ * switch_to() changes its state as it leaves it: do that now on both, so the states (also in the
+ * game's OSThread) are the same whichever thread it was. */
+void sched_sync_normalize(void) {
+    if (cur && cur->state == ST_RUNNING) set_state(cur, ST_RUNNABLE);
+}
+
+void sched_repace(void) {
+    real_base = plat_time_us() - (uint64_t)g_vi_count * 1000000ull / 60;
+    vi_late = 0;
+}
+
+typedef struct {
+    uint32_t addr, entry, arg, sp, wait_mq, depth, f_odd_off;
+    int32_t id, pri, state, spin, wait_kind, in_spin;
+    uint64_t seq;
+    recomp_context ctx;
+} ThrRec;
+
+static uint32_t thr_depth(const Thr* t) { return t->nbase && t->nsp && t->nbase >= t->nsp ? (uint32_t)(t->nbase - t->nsp) : 0; }
+static const char* const kind_names[] = { "", "receive", "send" };
+
+void sched_ser(Ser* s) {
+    static ThrRec rec[MAX_THREADS];
+    static Thr* match[MAX_THREADS];
+    uint32_t nrec = 0;
+    if (!s->load) {
+        for (int i = 0; i < MAX_THREADS; i++) {
+            const Thr* t = &thr[i];
+            if (!t->used) continue;
+            ThrRec* r = &rec[nrec++];
+            memset(r, 0, sizeof(*r));
+            r->addr = t->addr; r->entry = t->entry; r->arg = t->arg; r->sp = t->sp; r->wait_mq = t->wait_mq;
+            r->id = t->id; r->pri = t->pri; r->state = t->state; r->spin = t->spin; r->wait_kind = t->wait_kind;
+            r->seq = t->seq; r->depth = thr_depth(t); r->in_spin = t->in_spin;
+            r->ctx = t->ctx;
+            r->ctx.f_odd = NULL;
+            r->f_odd_off = t->ctx.f_odd ? (uint32_t)((const uint8_t*)t->ctx.f_odd - (const uint8_t*)&t->ctx) : ~0u;
+        }
+    }
+    ser_tmp(s, &nrec, sizeof(nrec));
+    if (!s->bad && nrec > MAX_THREADS) { ser_fail(s, "%u game threads", (unsigned)nrec); return; }
+    for (uint32_t k = 0; k < nrec && !s->bad; k++) ser_tmp(s, &rec[k], sizeof(rec[k]));
+    if (s->bad) return;
+    if (s->load) {
+        if (!sched_sync_ready()) { ser_fail(s, "a game thread here is not waiting"); return; }
+        for (uint32_t k = 0; k < nrec; k++) {
+            const ThrRec* r = &rec[k];
+            Thr* m = NULL;
+            for (int i = 0; i < MAX_THREADS; i++) if (thr[i].used && thr[i].addr == r->addr) { m = &thr[i]; break; }
+            match[k] = m;
+            if (r->f_odd_off != ~0u && r->f_odd_off + 4 > sizeof(recomp_context)) { ser_fail(s, "thread id %d: bad FPU mode", (int)r->id); return; }
+            if (!m) {
+                if (r->state != ST_DEAD) { ser_fail(s, "thread id %d (0x%08X) does not exist here", (int)r->id, (unsigned)r->addr); return; }
+                continue;
+            }
+            if (m->state != r->state || m->wait_mq != r->wait_mq || m->wait_kind != r->wait_kind || m->entry != r->entry ||
+                m->in_spin != r->in_spin || thr_depth(m) != r->depth) {
+                ser_fail(s, "thread id %d is elsewhere here: %s%s %s 0x%08X, %u bytes of stack (there: %s%s %s 0x%08X, %u bytes)", (int)r->id,
+                         state_name(m->state), m->in_spin ? " busy-waiting" : "", kind_names[m->wait_kind % 3], (unsigned)m->wait_mq, (unsigned)thr_depth(m),
+                         state_name(r->state), r->in_spin ? " busy-waiting" : "", kind_names[r->wait_kind % 3], (unsigned)r->wait_mq, (unsigned)r->depth);
+                return;
+            }
+        }
+        for (int i = 0; i < MAX_THREADS; i++) {
+            const Thr* t = &thr[i];
+            if (!t->used || t->state == ST_DEAD) continue;
+            uint32_t k = 0;
+            while (k < nrec && rec[k].addr != t->addr) k++;
+            if (k == nrec) { ser_fail(s, "thread id %d (0x%08X) exists only here", t->id, (unsigned)t->addr); return; }
+        }
+    }
+    SER(s, seq_ctr); SER(s, g_now); SER(s, g_vi_count); SER(s, vi_next);
+    SER(s, ev_mq); SER(s, ev_msg); SER(s, timers); SER(s, count_last); SER(s, vi_since_run);
+    if (s->load != 1 || s->bad) return;
+    for (uint32_t k = 0; k < nrec; k++) {
+        Thr* t = match[k];
+        const ThrRec* r = &rec[k];
+        if (!t) continue;
+        t->entry = r->entry; t->arg = r->arg; t->sp = r->sp; t->wait_mq = r->wait_mq;
+        t->id = r->id; t->pri = r->pri; t->state = r->state; t->spin = r->spin; t->wait_kind = r->wait_kind;
+        t->seq = r->seq;
+        t->ctx = r->ctx;
+        t->ctx.f_odd = r->f_odd_off == ~0u ? NULL : (uint32_t*)(void*)((uint8_t*)&t->ctx + r->f_odd_off);
+    }
 }

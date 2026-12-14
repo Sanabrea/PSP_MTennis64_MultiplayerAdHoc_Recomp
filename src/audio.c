@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "snap.h"
 #include "audio.h"
 #include "audio_rsp.h"
 #include "aout.h"
@@ -729,4 +730,20 @@ void audio_ai_early(void) {
     sched_not_game(mac);                               /* priced here, whichever thread sends */
     if (sim > 0) spin_until(plat_time_us() + (uint64_t)(AUD_K_APPLY * (float)mac / 1000.0f));
 #endif
+}
+
+/* An ad hoc session's start (snap.c): every task's writes in the RAM, then the maps that decide
+ * which copies to skip as they are at boot, so both machines skip the same ones from here on. */
+void audio_session_reset(void) {
+    if (aud_mode <= M_OFF) return;
+    apply_upto(next_seq - 1);
+    memset(wpred, 0, sizeof(wpred));
+    memset(lw_idx, 0, sizeof(lw_idx));
+    memset(lw_seq, 0, sizeof(lw_seq));
+    memset(lw_wi, 0, sizeof(lw_wi));
+    lw_used = 0;
+    memset(read_pg, 0, sizeof(read_pg));
+    memset(ai_seen, 0, sizeof(ai_seen));
+    ucode_data = ~0u;
+    ucode_loop = 0;
 }

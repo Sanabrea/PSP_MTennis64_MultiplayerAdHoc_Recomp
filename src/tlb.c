@@ -5,6 +5,7 @@
  * code goes through mt_xlat (include/recomp.h); KSEG0 stays a single compare, the rest lands here. */
 #include <string.h>
 #include "rt.h"
+#include "snap.h"
 
 #define PAGE_SHIFT 12
 #define KUSEG_PAGES (0x80000000u >> PAGE_SHIFT)
@@ -100,4 +101,23 @@ void mt_osVirtualToPhysical(uint8_t* rdram, recomp_context* ctx) {
     uint32_t a = (uint32_t)ctx->r4;
     uint32_t phys = (a & 0xC0000000u) == 0x80000000u ? a & 0x1FFFFFFFu : (uint32_t)mt_xlat_slow(A(a)) & 0x1FFFFFFFu;
     ctx->r2 = A(phys);
+}
+
+/* ---- the state for an ad hoc session's start (snap.c) ---- */
+
+/* The page table from the entries, in index order (both machines then have the same one, whatever
+ * order the entries were set in). */
+void tlb_rebuild(void) {
+    memset(mt_page_table, 0xFF, sizeof(mt_page_table));
+    for (int i = 0; i < TLB_ENTRIES; i++) {
+        if (!entries[i].size) continue;
+        uint32_t half = entries[i].size >> 1;
+        if (entries[i].even != 0xFFFFFFFFu) map_range(entries[i].vaddr, half, entries[i].even);
+        if (entries[i].odd != 0xFFFFFFFFu) map_range(entries[i].vaddr + half, half, entries[i].odd);
+    }
+}
+
+void tlb_ser(Ser* s) {
+    SER(s, entries);
+    if (s->load == 1 && !s->bad) tlb_rebuild();
 }

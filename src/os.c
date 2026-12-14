@@ -2,7 +2,9 @@
  * (controllers), EEPROM, caches and interrupts. Graphics tasks go to gfx.c, audio tasks to audio.c. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "rt.h"
+#include "snap.h"
 #include "gfx.h"
 #include "audio.h"
 
@@ -239,12 +241,16 @@ void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) {
 }
 
 /* ---- SI: controllers. OSContStatus {u16 type, u8 status, u8 errno}, OSContPad {u16 button,
- * s8 stick_x, s8 stick_y, u8 errno} (6 bytes). Controller 1 is the PSP; the others are absent for
- * now (ad hoc will fill controller 2 from the other PSP). ---- */
+ * s8 stick_x, s8 stick_y, u8 errno} (6 bytes). Controller 1 is this PSP. All four are plugged in
+ * from boot, as on an N64 with four controllers: the game counts them once at boot, and its main
+ * menu then takes 2, 3 or 4 players (with 1 it says "Not enough Controllers"); pressing A there
+ * opens the ad hoc window, and in a session controller 2 is the other PSP. The others stay idle,
+ * as an unused controller does (1-player play is the same: the pictures and the sound of every
+ * Mac check scene did not change, 2026-12-14). ---- */
 
 #define MAXCONT 4
 #define CONT_NO_RESPONSE 8
-static int n_connected = 1;
+static int n_connected = MAXCONT;
 static uint16_t pad_buttons[MAXCONT];
 static int8_t pad_x[MAXCONT], pad_y[MAXCONT];
 
@@ -252,6 +258,9 @@ void input_poll(void) {
     uint16_t old = pad_buttons[0];
     pad_buttons[0] = (uint16_t)plat_pad(&pad_x[0], &pad_y[0]);
     if (pad_buttons[0] != old) LOG_N(40, LV_INFO, LOG_INPUT, "controller 1 buttons %04X", (unsigned)pad_buttons[0]);
+#ifdef MT_HOST
+    if (n_connected > 1) { extern uint32_t plat_pad2(int8_t*, int8_t*); pad_buttons[1] = (uint16_t)plat_pad2(&pad_x[1], &pad_y[1]); }
+#endif
 }
 
 static void write_status(uint32_t st) {
@@ -263,8 +272,13 @@ static void write_status(uint32_t st) {
     }
 }
 
+void os_session_pads(int n);
+
 void osContInit_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
+#ifdef MT_HOST
+    if (getenv("MT_PADS")) os_session_pads(atoi(getenv("MT_PADS")));   /* test: controllers plugged in at boot */
+#endif
     wr8(ARG(5), (uint8_t)((1u << n_connected) - 1));
     write_status(ARG(6));
     LOGI(LOG_SI, "osContInit(queue 0x%08X): %d controller(s)", (unsigned)ARG(4), n_connected);
@@ -279,8 +293,8 @@ static void si_done(uint32_t mq) {
     sched_preempt();
 }
 
-void osContStartQuery_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ret32(ctx, 0); si_done(ARG(4)); }
-void osContGetQuery_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; write_status(ARG(4)); }
+void osContStartQuery_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; LOG_N(20, LV_INFO, LOG_SI, "osContStartQuery"); ret32(ctx, 0); si_done(ARG(4)); }
+void osContGetQuery_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; LOG_N(20, LV_INFO, LOG_SI, "osContGetQuery (%d controllers)", n_connected); write_status(ARG(4)); }
 void osContStartReadData_recomp(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ret32(ctx, 0); si_done(ARG(4)); }
 void osContGetReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
@@ -363,9 +377,9 @@ void osEepromLongWrite_recomp(uint8_t* rdram, recomp_context* ctx) {
 
 /* ---- reachable only through function pointers (listed in the section table) ---- */
 
+static uint32_t csr = 0x01000800;
 void __osSetFpcCsr_recomp(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
-    static uint32_t csr = 0x01000800;
     uint32_t old = csr;
     csr = ARG(4);
     LOG_N(5, LV_INFO, LOG_OS, "__osSetFpcCsr(0x%08X)", (unsigned)csr);
@@ -390,3 +404,18 @@ void osGetTime_recomp(uint8_t* rdram, recomp_context* ctx) {
     ctx->r2 = A((uint32_t)(g_now >> 32));
     ctx->r3 = A((uint32_t)g_now);
 }
+
+/* ---- the state for an ad hoc session's start (snap.c) ---- */
+
+void os_ser(Ser* s) {
+    SER(s, int_mask); SER(s, vi_mq); SER(s, vi_msg); SER(s, vi_retrace); SER(s, fb_cur); SER(s, fb_next); SER(s, fb_seen);
+    SER(s, g_vi_mode); SER(s, g_vi_xscale); SER(s, g_vi_yscale);
+    SER(s, ai_dacrate); SER(s, ai_len); SER(s, ai_n); SER(s, ai_start);
+    SER(s, n_connected); SER(s, pad_buttons); SER(s, pad_x); SER(s, pad_y);
+    SER(s, csr);
+    SER(s, eep);                        /* the host's save: what the game reads in the session */
+}
+
+/* How many controllers the game sees (a session: one per PSP). */
+/* Mac tests: MT_PADS=n controllers at boot (1: as before 2026-12-14). */
+void os_session_pads(int n) { n_connected = n < 1 ? 1 : n > MAXCONT ? MAXCONT : n; }

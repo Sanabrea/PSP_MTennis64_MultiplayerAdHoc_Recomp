@@ -37,7 +37,7 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c src/snap.c
 # The audio microcode, recompiled (rsp/aspMain.cpp, from the ROM: not in git) on src/rsp/librecomp/rsp.hpp.
 ASP_SRC  := $(RECOMP)/rsp/aspMain.cpp
 CXX_FLAGS := -fno-exceptions -fno-rtti -fno-strict-aliasing -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Isrc/rsp -Isrc

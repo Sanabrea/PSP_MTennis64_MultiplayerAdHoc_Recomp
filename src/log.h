@@ -22,7 +22,15 @@ enum {
 enum { LV_INFO, LV_WARN, LV_ERROR };
 
 void log_init(const char* dir);
-void log_write(int cat, int level, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+/* Cold on the PSP: every branch that logs is laid out apart from the code around it (gfx.c is built
+ * with -freorder-blocks-and-partition), so the renderer's hot paths take less of the 16 KB
+ * instruction cache. */
+#ifdef __psp__
+#define LOG_COLD cold,
+#else
+#define LOG_COLD
+#endif
+void log_write(int cat, int level, const char* fmt, ...) __attribute__((LOG_COLD format(printf, 3, 4)));
 void log_drain(void);              /* writer thread: ring -> file (takes plat_io_lock) */
 void log_drain_locked(void);       /* the caller holds plat_io_lock */
 int  log_pending(void);

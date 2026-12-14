@@ -603,6 +603,51 @@ renderer, +30% audio thread) and always plays slower.
   loading), not ~6250. Still over the 4096 kept for ad hoc; the 2 MB static `mt_page_table` is the
   biggest block to win back.
 
+## Exhibition and doubles toward Bowser's speed (2026-12-14)
+
+The user (log 5427bcb1, build 04e2949): exhibition is not as fast as Bowser, "que sea perfecto".
+On that log the exhibition match (court CA4170) runs at ~81% of the game's speed: 6139 ms a
+300-VI window, 63 of 150 frames drawn, the renderer 56.5 ms a drawn task (Bowser 37.8-39.3) with
+11178 commands and 7226 vertices a task (Bowser ~6600 and ~2900), the GE never waited for. One in
+two drawn keeps the speed only under ~38 ms a drawn task.
+
+- **Exact speed-ups** (all 9 mac-check scenes pixel for pixel and sound byte for byte): f2b and
+  the vertex colours through a signed conversion (an unsigned one is ~20 instructions on the PSP);
+  ge_color remembers its last result (a quarter of the vertices repeat the shade before; a
+  combiner with all slopes 0, the shadows, gives one colour); palettes hashed again only when
+  their own 128 bytes of TMEM change; a cartridge DMA skips the 1024 texture sources unless one is
+  in its 64 KB regions; gi_begin's fast path for the same image again; the triangle state worked
+  out before the waiting triangles are drawn, so the same state keeps one draw (batches a task in
+  the match windows about halved: exhibition 85.7 -> 49.4, Bowser 50.8 -> 20.9 over the run);
+  load_vertices keeps what it reads in locals (with -fno-strict-aliasing every colour byte stored
+  made the compiler read the geometry mode, lights and fog again), reads the RAM directly and works
+  out the clip codes from registers; a texture load from RAM no image is near (64 KB regions)
+  skips the image list; the 128 screen strips a frame copied into the idle 32x32 screen sample
+  (every match, Bowser too) are only recorded (each covered by the next), not copied.
+  mac-check caught a first try of the region filter: quit's menus differed in one row (4 of its
+  pictures) because gi_src, finding no image, still marks views only filled so far as used (their
+  fill ranges), and an image not drawn yet (an empty range) still meets a load over its first byte;
+  the regions now cover both ranges, empty ones included.
+  The Mac's instructions per drawn task: -4% (exhibition 3300k -> 3158k, doubles 3904k -> 3747k,
+  Bowser 2819k -> 2711k). psp-sim (count-based): the renderer 37.9 -> 37.6 ms in exhibition, 54.2
+  -> 52.3 in doubles, 33.5 -> 30.7 at Bowser.
+- **The PSP's own cost per unit is the open question** (from 323746b7's split: ~0.76 us a
+  command for the display list alone, ~1.6 us a vertex with the transform on the VFPU, ~22 us a
+  TMEM load), several times what the Mac's instruction counts would give. The hot renderer code
+  (gfx_run_task 15 KB, get_texture 10.6, rect_draw 13, load_tile 5, load_vertices 4.8) is far over
+  the 16 KB instruction cache, so on the PSP `log_write` is cold and gfx.c / gfx_gu.c are built
+  with `-freorder-blocks-and-partition`: 9 KB of rarely run blocks (the branches that log, the
+  report) leave the hot code (gfx.o .text 99.4 -> 89.9 KB). Not measurable on the Mac.
+- **The normal build's log now has `GFX time split`** (sampled at every vblank by the thread that
+  puts frames on screen), so every PSP log shows where the renderer's time goes, not only the
+  profiling build's.
+- **Frame skip: the second undrawn frame in a row as soon as the game is a VI late** (it was three
+  VIs). A drawn task too slow for one in two let the game fall behind until the scheduler gave
+  the time up at 100 ms late (the lost speed). Simulated: doubles 90.6% -> 95.9% of the speed,
+  cup doubles 97.9% -> 99%, the same frames a second (10.5, 11.3), the delay to the screen 133 ->
+  105 ms (cup doubles 131 -> 101, Ring Shot 130 -> 93, Piranha 128 -> 99), motion as even
+  (doubles 93.7% -> 97.2%). Host: `MT_FS_LATE2=50000` gives the old rule.
+
 ## Next steps
 
 0. Margin for ad hoc before ad hoc (asleep 0-4% of the time in every mode on the calibrated

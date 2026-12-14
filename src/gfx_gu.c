@@ -17,6 +17,7 @@
 #include <string.h>
 #include "rt.h"
 #include "gfx_be.h"
+#include "gfx.h"
 
 #define BUF_W 512
 #define FB_BYTES (BUF_W * GB_H * 2)    /* RGB565, dithered like the N64's own 16-bit pictures */
@@ -76,6 +77,11 @@ static void flipper(void* arg) {
     (void)arg;
     while (!fl_stop) {
         sceDisplayWaitVblankStart();
+#if !MT_PROF
+        /* What the renderer is doing at each vblank (GFX time split in the log): this thread wakes
+         * anyway, so the normal build gets the split without a sampler of its own. */
+        { uint8_t ph = g_gfx_phase; if (ph < GPH_N) g_gfx_phase_samples[ph]++; }
+#endif
         int q = fl_queued;
         if (fl_stop || q < 0) continue;
         uint64_t now = plat_time_us();

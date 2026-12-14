@@ -1366,19 +1366,17 @@ static void vfpu_check(void) {
 }
 #endif
 
-/* What a load's transform reads besides the matrices, in locals (load_vertices): its byte stores
- * (the colours) may alias any global, so the compiler read the geometry mode, the lights and the fog
- * again for every vertex. */
-typedef struct {
-    float lk[7][3], lc[7][3], amb[3], la[2][3];
-    float tsc, ttc, fmul, foff;
-    int nl, lit, tgen, tlin, fog;
-} VxLit;
+/* What a load's transform reads besides the matrices is passed by value (load_vertices keeps it in
+ * locals, as before 2026-12-14): the colours' byte stores may alias any global, and the VFPU's asm
+ * clobbers memory, so anything read through a pointer is read again for every vertex. d8321ce kept
+ * it in a struct passed by its address: its vertex phase took 12-19% longer on the PSP a vertex
+ * transformed (log 8b779098), more than the vertices it left untransformed saved in doubles. */
 
 /* One vertex from its four RAM words: the same operations whether done at its load or later
  * (vtx_late). The VFPU holds M and P (vfpu_load) when vfpu_mode is set. */
 static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
-                                                          const Mat* M, const Mat* P, const VxLit* L) {
+        const Mat* M, const Mat* P, int lit, int tgen, int tlin, int fog, int nl, float tsc, float ttc, float fmul, float foff,
+        const float lk[][3], const float lc[][3], const float amb[3], const float la[][3]) {
     float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
     float cx, cy, cz, cw;
 #ifdef __psp__
@@ -1402,29 +1400,29 @@ static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uin
     uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
     float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
     uint8_t c0, c1, c2, c3 = al;
-    if (L->lit) {
+    if (lit) {
         float nx = (int8_t)r, ny = (int8_t)g, nz = (int8_t)b;
-        float cr = L->amb[0], cg = L->amb[1], cb = L->amb[2];
-        for (int l = 0; l < L->nl; l++) {
-            float d = (nx * L->lk[l][0] + ny * L->lk[l][1] + nz * L->lk[l][2]) * (1.0f / 127.0f);
-            if (d > 0) { cr += d * L->lc[l][0]; cg += d * L->lc[l][1]; cb += d * L->lc[l][2]; }
+        float cr = amb[0], cg = amb[1], cb = amb[2];
+        for (int l = 0; l < nl; l++) {
+            float d = (nx * lk[l][0] + ny * lk[l][1] + nz * lk[l][2]) * (1.0f / 127.0f);
+            if (d > 0) { cr += d * lc[l][0]; cg += d * lc[l][1]; cb += d * lc[l][2]; }
         }
         /* never below 0 (the ambient and the lights are bytes, d > 0): through int, as in f2b */
         c0 = cr > 255 ? 255 : (uint8_t)(int)cr; c1 = cg > 255 ? 255 : (uint8_t)(int)cg; c2 = cb > 255 ? 255 : (uint8_t)(int)cb;
-        if (L->tgen) {
-            float dx = (nx * L->la[0][0] + ny * L->la[0][1] + nz * L->la[0][2]) * (1.0f / 127.0f);
-            float dy = (nx * L->la[1][0] + ny * L->la[1][1] + nz * L->la[1][2]) * (1.0f / 127.0f);
-            if (L->tlin) { dx = acosf(-dx) * (0.5f / 3.14159265f); dy = acosf(-dy) * (0.5f / 3.14159265f); }
+        if (tgen) {
+            float dx = (nx * la[0][0] + ny * la[0][1] + nz * la[0][2]) * (1.0f / 127.0f);
+            float dy = (nx * la[1][0] + ny * la[1][1] + nz * la[1][2]) * (1.0f / 127.0f);
+            if (tlin) { dx = acosf(-dx) * (0.5f / 3.14159265f); dy = acosf(-dy) * (0.5f / 3.14159265f); }
             else { dx = (dx + 1.0f) * 0.25f; dy = (dy + 1.0f) * 0.25f; }
             s = dx * 65536.0f; t = dy * 65536.0f;    /* the RSP: S10.5 coordinate = d * scale */
         }
     } else {
         c0 = r; c1 = g; c2 = b;
     }
-    v->s = s * L->tsc; v->t = t * L->ttc;
-    if (L->fog) {
+    v->s = s * tsc; v->t = t * ttc;
+    if (fog) {
         float w = cw > 0.001f ? cw : 0.001f;
-        float f = cz / w * L->fmul + L->foff;
+        float f = cz / w * fmul + foff;
         c3 = f < 0 ? 0 : f > 255 ? 255 : (uint8_t)(int)f;
     }
     v->c[0] = c0; v->c[1] = c1; v->c[2] = c2; v->c[3] = c3;
@@ -1451,7 +1449,12 @@ static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uin
  * (|row| . half size: an upper bound); a margin of 1e-4 of the magnitudes keeps it on the safe side
  * of the per-vertex test's rounding (whose error is ~1e-7 of them). */
 #define VREC_N 16
-typedef struct { Mat M, P; VxLit L; uint32_t refs; } __attribute__((aligned(16))) VxRec;   /* 16: the VFPU loads M and P (lv.q) */
+typedef struct {
+    Mat M, P;                                      /* first: 16-byte aligned for the VFPU (lv.q) */
+    float lk[7][3], lc[7][3], amb[3], la[2][3], tsc, ttc, fmul, foff;
+    int lit, tgen, tlin, fog, nl;
+    uint32_t refs;
+} __attribute__((aligned(16))) VxRec;
 _Static_assert(sizeof(VxRec) % 16 == 0 && offsetof(VxRec, P) % 16 == 0, "every record's matrices 16-byte aligned");
 static VxRec vrec[VREC_N];
 static uint32_t vraw[NV][4];
@@ -1484,7 +1487,8 @@ static void vtx_late(int i) {
 #ifdef __psp__
     if (vfpu_mode) vfpu_load(&r->M, &r->P);       /* load_vertices loads its own matrices again each time */
 #endif
-    vtx_one(&vb[i], vraw[i][0], vraw[i][1], vraw[i][2], vraw[i][3], &r->M, &r->P, &r->L);
+    vtx_one(&vb[i], vraw[i][0], vraw[i][1], vraw[i][2], vraw[i][3], &r->M, &r->P, r->lit, r->tgen, r->tlin, r->fog, r->nl,
+            r->tsc, r->ttc, r->fmul, r->foff, r->lk, r->lc, r->amb, r->la);
     vlazy_drop(i);
     st.vtx_late++;
 }
@@ -1505,33 +1509,37 @@ static void load_vertices(uint32_t addr, int n, int dest) {
     if (lights_dirty && (geom & G_LIGHTING)) update_lights();
     if (lookat_dirty && (geom & G_LIGHTING) && (geom & G_TEXTURE_GEN)) update_lookat();
     const Mat* M = &mv[mv_top];
+    const float tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f), ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
     const uint32_t gm = geom;
-    VxLit L;
-    L.lit = (gm & G_LIGHTING) != 0; L.tgen = L.lit && (gm & G_TEXTURE_GEN); L.tlin = (gm & G_TEXTURE_GEN_LINEAR) != 0; L.fog = (gm & G_FOG) != 0;
-    L.nl = 0;
-    if (L.lit) {
-        L.nl = nlights < 7 ? nlights : 7;
-        for (int l = 0; l < L.nl; l++)
-            for (int j = 0; j < 3; j++) { L.lk[l][j] = light_coef[l][j]; L.lc[l][j] = light_col[l][j]; }
-        for (int j = 0; j < 3; j++) L.amb[j] = light_col[nlights][j];
-        if (L.tgen) memcpy(L.la, lookat_coef, sizeof(L.la));
+    const int lit = (gm & G_LIGHTING) != 0, tgen = lit && (gm & G_TEXTURE_GEN), tlin = (gm & G_TEXTURE_GEN_LINEAR) != 0, fog = (gm & G_FOG) != 0;
+    int nl = 0;
+    float lk[7][3], lc[7][3], amb[3] = { 0, 0, 0 }, la[2][3];
+    if (lit) {
+        nl = nlights < 7 ? nlights : 7;
+        for (int l = 0; l < nl; l++)
+            for (int j = 0; j < 3; j++) { lk[l][j] = light_coef[l][j]; lc[l][j] = light_col[l][j]; }
+        for (int j = 0; j < 3; j++) amb[j] = light_col[nlights][j];
+        if (tgen) memcpy(la, lookat_coef, sizeof(la));
     }
-    L.tsc = (float)texs.sc * (1.0f / 65536.0f / 32.0f); L.ttc = (float)texs.tc * (1.0f / 65536.0f / 32.0f);
-    L.fmul = (float)fog_mul; L.foff = (float)fog_off;
+    const float fmul = (float)fog_mul, foff = (float)fog_off;
     /* the RAM read directly when the whole load is inside it (P32 checks every word) */
     const uint32_t* src = (addr & 3) == 0 && addr < RDRAM_SIZE && (uint32_t)n * 16 <= RDRAM_SIZE - addr ? (const uint32_t*)(const void*)(g_rdram + addr) : NULL;
 #ifdef __psp__
     if (vfpu_mode < 0) vfpu_check();               /* before any vertex is transformed, now or later */
 #endif
-    if (n >= 3) {                                    /* wholly outside one side: left for later */
-        float lo[3] = { 32767, 32767, 32767 }, hi[3] = { -32768, -32768, -32768 };
+    if (n >= 4) {                                    /* wholly outside one side: left for later */
+        /* the box in integers (the PSP's min/max instructions; no float compare and branch a vertex) */
+        int lx = 32767, ly = 32767, lz = 32767, hx = -32768, hy = -32768, hz = -32768;
         for (int i = 0; i < n; i++) {
-            uint32_t w0 = src ? src[4 * i] : P32(addr + 16u * (uint32_t)i), w1 = src ? src[4 * i + 1] : P32(addr + 16u * (uint32_t)i + 4);
-            float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
-            lo[0] = x < lo[0] ? x : lo[0]; hi[0] = x > hi[0] ? x : hi[0];
-            lo[1] = y < lo[1] ? y : lo[1]; hi[1] = y > hi[1] ? y : hi[1];
-            lo[2] = z < lo[2] ? z : lo[2]; hi[2] = z > hi[2] ? z : hi[2];
+            uint32_t w0, w1;
+            if (src) { w0 = src[4 * i]; w1 = src[4 * i + 1]; }
+            else { w0 = P32(addr + 16u * (uint32_t)i); w1 = P32(addr + 16u * (uint32_t)i + 4); }
+            int x = (int16_t)(w0 >> 16), y = (int16_t)w0, z = (int16_t)(w1 >> 16);
+            lx = x < lx ? x : lx; hx = x > hx ? x : hx;
+            ly = y < ly ? y : ly; hy = y > hy ? y : hy;
+            lz = z < lz ? z : lz; hz = z > hz ? z : hz;
         }
+        const float lo[3] = { (float)lx, (float)ly, (float)lz }, hi[3] = { (float)hx, (float)hy, (float)hz };
         uint8_t out = box_outside(lo, hi, &mp);
         int k = -1;
         if (out)
@@ -1540,8 +1548,13 @@ static void load_vertices(uint32_t addr, int n, int dest) {
             VxRec* r = &vrec[k];
             vrec_next = (k + 1) % VREC_N;
             r->M = *M; r->P = mp;
-            if (L.lit) r->L = L;                     /* the lights only when lit */
-            else memcpy(&r->L.tsc, &L.tsc, sizeof(L) - offsetof(VxLit, tsc));
+            r->lit = lit; r->tgen = tgen; r->tlin = tlin; r->fog = fog; r->nl = nl;
+            r->tsc = tsc; r->ttc = ttc; r->fmul = fmul; r->foff = foff;
+            if (lit) {                               /* the lights only when lit */
+                memcpy(r->lk, lk, sizeof(lk[0]) * (size_t)nl); memcpy(r->lc, lc, sizeof(lc[0]) * (size_t)nl);
+                memcpy(r->amb, amb, sizeof(amb));
+                if (tgen) memcpy(r->la, la, sizeof(la));
+            }
             r->refs = (uint32_t)n;
             for (int i = 0; i < n; i++) {
                 uint32_t* w = vraw[dest + i];
@@ -1564,7 +1577,7 @@ static void load_vertices(uint32_t addr, int n, int dest) {
         uint32_t w0, w1, w2, w3;
         if (src) { w0 = src[0]; w1 = src[1]; w2 = src[2]; w3 = src[3]; src += 4; }
         else { w0 = P32(addr); w1 = P32(addr + 4); w2 = P32(addr + 8); w3 = P32(addr + 12); }
-        vtx_one(v, w0, w1, w2, w3, M, &mp, &L);
+        vtx_one(v, w0, w1, w2, w3, M, &mp, lit, tgen, tlin, fog, nl, tsc, ttc, fmul, foff, lk, lc, amb, la);
     }
     st.vtx += (uint32_t)n;
     PHASE_END();

@@ -1,4 +1,9 @@
 # build  mt.elf_bytes(psp-size dec)  free_KB_while_playing(PSP log)  minimum_free_KB  ad_hoc_target_KB  stack_KB_each  threads
+# d8321ce on the PSP (log 8b779098, 2026-12-14, 403 s of play): 4369 KB free while playing from
+# 60 s to the end (the model said 4372); the stacks used at most 5 KB of their 64 (T17; the others
+# 1-4 KB: "stack used at most" at 60 s, 3 and 5 minutes).
+d8321ce 8995484 4369 2048 4096 64 8
+# Before (9509e6a, the stacks counted from then on):
 # 9509e6a on the PSP (log d56afa4e, 2026-12-14, its own lowest-free line): 8247 KB free after
 # loading, 6199 after the texture cache, 4127 at 30 s, 2847 KB at 60 s (after the CPU images 768 KB
 # and one frame's textures 512 KB). The ~2 MB the a5b0b63 line below missed are the stacks of the
@@ -9,7 +14,7 @@
 # of each was used: "stack used at most").
 # (9509e6a's mt.elf: this build's size less the growth of gfx.o and plat_psp.o, compiled from
 # 9509e6a's own sources with the same flags.)
-9509e6a 8983388 2847 2048 4096 256 8
+# 9509e6a 8983388 2847 2048 4096 256 8
 # Before (the stacks not counted):
 # build  mt.elf_bytes(psp-size dec)  free_KB_while_playing(PSP log)  minimum_free_KB
 # a5b0b63 on the PSP (log 808d794d, 2026-12-11): 8293 KB free after loading, then the blocks taken

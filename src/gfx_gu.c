@@ -8,6 +8,7 @@
  * frame ends with sceGuSync, so the next frame may reuse the vertex store and evicted textures. */
 #include <pspdisplay.h>
 #include <pspge.h>
+#include <pspintrman.h>
 #include <pspgu.h>
 #include <pspkernel.h>
 #include <psputils.h>
@@ -62,14 +63,20 @@ uint32_t gb_list_peak, gb_list_restarts, gb_dropped, gb_mid_syncs, gb_wrong_targ
 
 /* ---------- frames put on screen at their vblank ---------- */
 
-/* A thread above the game wakes at every vblank and shows the finished frame waiting, once the
- * vblank nearest its time has come (gfx.c picks the time: the frame's game time plus a delay the
- * same for every frame, so the motion keeps the game's speed). One frame waits at most: a second
- * one waits in gb_present (the game is ahead then). The picture drawn next is neither the one on
- * screen nor the one waiting, so nothing is ever drawn into a picture the TV is reading. */
+/* A thread above the game wakes at every vblank and shows the oldest finished frame waiting, once
+ * the vblank nearest its time has come (gfx.c picks the time: the frame's game time plus a delay
+ * the same for every frame, so the motion keeps the game's speed). Two frames may wait (with the
+ * one on screen, the three pictures): a finished frame is queued at once and the game goes on;
+ * only the next frame's start waits, if both still wait then, for a picture to draw into
+ * (gb_begin). Until 2026-12-14 one frame waited at most and the next one waited at its end, with
+ * the game held: 2-11 ms a drawn frame on the Bowser Stage (log 8b779098), while the game ran
+ * late; the game logic before the next frame now runs in that time. The picture drawn next is
+ * neither the one on screen nor one waiting, so nothing is ever drawn into a picture the TV is
+ * reading. The queue is changed with interrupts off (the flipper is above the game). */
 #define VBL_US 16683                    /* the PSP's vblank period (59.94 Hz) */
-static volatile int fl_shown, fl_queued = -1, fl_stop, fl_on;
-static volatile uint64_t fl_due, fl_game;
+static volatile int fl_shown, fl_stop, fl_on;
+static volatile int fq_buf[2], fq_head, fq_n;    /* waiting frames: fq_buf[fq_head] goes on first */
+static volatile uint64_t fq_due[2], fq_game[2];
 static int last_done;                   /* the last finished frame (waiting or on screen): gb_shown */
 uint64_t gb_hold_us;
 uint32_t gb_replaced;
@@ -82,14 +89,16 @@ static void flipper(void* arg) {
          * anyway, so the normal build gets the split without a sampler of its own. */
         { uint8_t ph = g_gfx_phase; if (ph < GPH_N) g_gfx_phase_samples[ph]++; }
 #endif
-        int q = fl_queued;
-        if (fl_stop || q < 0) continue;
-        uint64_t now = plat_time_us();
-        if (fl_due && now + VBL_US / 2 < fl_due) continue;      /* a later vblank is nearer its time */
+        if (fl_stop || fq_n == 0) continue;
+        int h = fq_head, q = fq_buf[h];
+        uint64_t now = plat_time_us(), due = fq_due[h], game = fq_game[h];
+        if (due && now + VBL_US / 2 < due) continue;            /* a later vblank is nearer its time */
         sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[q]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_IMMEDIATE);
+        unsigned int f = sceKernelCpuSuspendIntr();
         fl_shown = q;
-        fl_queued = -1;
-        gfx_shown(fl_game, now);
+        fq_head = h ^ 1; fq_n--;
+        sceKernelCpuResumeIntr(f);
+        gfx_shown(game, now);
     }
     fl_on = 0;
 }
@@ -187,7 +196,30 @@ static void apply_scissor(void) {
     sceGuScissor(x0, y0, x1, y1);                     /* pspsdk: the last two are the (excluded) end */
 }
 
+/* The picture the next frame is drawn into: neither on screen nor waiting. With two frames waiting
+ * there is none until the older goes on screen: wait for it (at most 8 vblanks; then it is
+ * dropped, so a stuck thread cannot stop the game). */
+static void pick_buffer(void) {
+    if (fq_n >= 2) {
+        uint8_t ph = g_gfx_phase;
+        g_gfx_phase = GPH_END;
+        uint64_t t0 = plat_time_us();
+        for (int i = 0; i < 8 && fq_n >= 2; i++) sceDisplayWaitVblankStart();
+        gb_hold_us += plat_time_us() - t0;
+        unsigned int f = sceKernelCpuSuspendIntr();
+        if (fq_n >= 2) { fq_head ^= 1; fq_n--; gb_replaced++; }
+        sceKernelCpuResumeIntr(f);
+        g_gfx_phase = ph;
+    }
+    unsigned int f = sceKernelCpuSuspendIntr();
+    int used = 1 << fl_shown;
+    for (int i = 0; i < fq_n; i++) used |= 1 << fq_buf[(fq_head + i) & 1];
+    sceKernelCpuResumeIntr(f);
+    draw_buf = !(used & 1) ? 0 : !(used & 2) ? 1 : 2;
+}
+
 void gb_begin(uint32_t clear) {
+    if (fl_on) pick_buffer();
     sceGuStart(GU_DIRECT, list);
     synced_at = -1;
     in_frame = 1;
@@ -255,19 +287,13 @@ void gb_present(uint64_t due_us, uint64_t game_us) {
         draw_buf = (draw_buf + 1) % 3;
         return;
     }
-    /* the frame before still waits for its vblank: this one waits for it to go on screen (at most
-     * the delay; then it is replaced, so a stuck thread cannot stop the game) */
-    if (fl_queued >= 0) {
-        uint64_t t0 = plat_time_us();
-        for (int i = 0; i < 8 && fl_queued >= 0; i++) sceDisplayWaitVblankStart();
-        gb_hold_us += plat_time_us() - t0;
-        int q = fl_queued;
-        if (q >= 0) { fl_queued = -1; if (fl_shown != q) gb_replaced++; }
-    }
-    fl_game = game_us; fl_due = due_us;
-    fl_queued = draw_buf;
-    int s = fl_shown, q = draw_buf;
-    draw_buf = s == q ? (q + 1) % 3 : 3 - s - q;     /* neither on screen nor waiting */
+    /* queued for its vblank (gb_begin left a picture free, so at most one waits before it); the
+     * next frame's picture is picked when it starts */
+    unsigned int f = sceKernelCpuSuspendIntr();
+    int t = (fq_head + fq_n) & 1;
+    fq_buf[t] = draw_buf; fq_due[t] = due_us; fq_game[t] = game_us;
+    fq_n++;
+    sceKernelCpuResumeIntr(f);
 }
 
 /* The GE runs what was sent so far (one wait), then a new list starts: the CPU reads the picture

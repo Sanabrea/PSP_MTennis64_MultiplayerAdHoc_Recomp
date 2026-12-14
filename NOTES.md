@@ -768,6 +768,57 @@ passed with all frames and with force2 (and MT_STACKS=1: the same stack figures)
 standard. psp-sim must run alone: run beside two ASan full-match runs (load 30 on 10 cores) it fell
 below the standard (exhibition 70 frames shown against 82) with the same code that passes alone.
 
+## The finished frame queued, not waited for (2026-12-14)
+
+The user's log 8b779098 (d8321ce, 403 s, HOME exit clean, 0 errors): free memory 4369 KB while
+playing from 60 s on (tools/psp-mem said 4372), the stacks at most 5 KB of 64 (T17). Frames shown a
+window (300 VIs) against the logs before, grouped by the scene's vertices and triangles a task:
+normal-court singles 76-78 in the first match (9509e6a: 73; renderer CPU a drawn frame 41 ms against
+43.6); a later singles match (66-70: a heavier scene, 46-50 ms a drawn frame, which one is not in the
+log); doubles median 58 (c71bcea 59.5: no gain; 22% of vertices skipped there); Bowser Stage 68-75
+(9509e6a 75-76).
+
+The renderer's time a drawn frame on the Bowser Stage (same 2930 vertices a task in every log)
+went from 36.4 to 43.5 ms between windows and logs, and that spread is "waiting for the frame
+before" (motion line): the work less that wait is 33-36 ms everywhere, the wait 2-11 ms a drawn frame
+(c71bcea 11.5, 9509e6a 2-7.7, d8321ce 1.7-8.2). gb_present waited there, at the end of a frame,
+for the frame before to go on screen at its vblank (one frame could wait), with the game's baton
+held: the game threads could not run, while the game was 220-280 VIs late a window. In singles the
+wait was 2-5 ms a drawn frame, in doubles ~0 (the renderer is behind there).
+
+**The change** (gfx_gu.c, and the Mac's model in gfx_sw.c): two finished frames may wait for their
+vblanks (with the one on screen, the three pictures); gb_present queues the frame and returns; the
+next frame's start (gb_begin) picks a picture neither on screen nor waiting and waits only if both
+still wait (at most 8 vblanks, then the older is dropped, as before). The game logic between the
+two frames now runs in that time. The queue is a two-slot ring changed with interrupts off (the
+flipper thread is above the game). The order the game runs in is untouched (the renderer's waits
+are in real time only): pictures, sound and RAM as before. psp-sim (alone): Bowser Stage 102.3 ->
+111.7 frames shown, its renderer 32.3 -> 29.5 ms a drawn frame, its wait 202 -> 118 ms a window;
+exhibition 83.5 -> 84.1 (the Mac's model waits ~14 ms a window there, the PSP 200-300: the PSP's
+gain in singles should be larger than the simulation's); the motion as even (97-98% of the frames at
+the game's speed, none replaced, latency 72 against 69 ms on the Bowser Stage).
+
+## d8321ce's vertex loop was slower on the PSP; fixed (2026-12-14)
+
+Log 8b779098 by scene (same work a task: commands, vertices, triangles, batches, TMEM loads):
+doubles took 56.7 ms of renderer a drawn frame against c71bcea's 53.3 with the same work; a
+singles scene with 170 rectangles a task 45.5 against 42.5; the other singles scene 37.9 against
+~40 (the gain). The vertex phase (time split x the renderer's time) grew in every scene though
+22-40% of the vertices were no longer transformed: doubles 11.1 -> 13.0 ms, singles 7.0 -> 8.3 and
+6.6 -> 7.8. Why (the PSP's code, tools/psp-codegen/loopstat.py on gfx.o of each build): the
+per-vertex loop read the lights, fog and modes through a struct passed by its address (VxLit),
+which the VFPU asm's memory clobber and the colours' byte stores make the compiler read again for
+every vertex: 163 instructions and 23 loads (7 from the stack) against 9509e6a's 155 and 17 (1);
+and the box test before every load of 3 or more did 3 int-to-float conversions and 6 float
+compares with branches a vertex (49-61 instructions). The Mac could not show it (psp-sim prices
+no vertex; the Mac's compiler and CPU differ).
+
+Fixed: the transform takes those values by value again (load_vertices' locals, as 9509e6a: the
+loop is 155 instructions, 17 loads, 1 from the stack, the same as 9509e6a's), the record keeps them
+as fields, the box is in integers (16 instructions a vertex: the PSP's min/max) and only for loads
+of 4 or more (box_outside costs about one vertex). **Rule: a change to a PSP hot loop is compared
+with the build before it with tools/psp-codegen/loopstat.py before any EBOOT.**
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

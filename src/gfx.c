@@ -63,7 +63,7 @@ static inline uint32_t P8(uint32_t pa) { return g_rdram[chk(pa) ^ 3]; }
 
 typedef struct { float m[4][4]; } Mat;
 #define MV_DEPTH 32
-static Mat mv[MV_DEPTH] __attribute__((aligned(16))), proj, mp __attribute__((aligned(16)));   /* 16: the VFPU loads them */
+static Mat mv[MV_DEPTH] __attribute__((aligned(16))), proj __attribute__((aligned(16))), mp __attribute__((aligned(16)));   /* 16: the VFPU loads them */
 static int mv_top, mp_dirty = 1, lights_dirty = 1, lookat_dirty = 1;
 static uint32_t seg[16];
 static uint32_t geom;
@@ -111,16 +111,17 @@ static int scis_x0, scis_y0, scis_x1, scis_y1;  /* N64 pixels */
 /* ---------- vertices ---------- */
 
 typedef struct {
-    float vx, vy, vz;              /* camera space */
-    float cx, cy, cz, cw;          /* clip space */
+    float cx, cy, cz, cw;          /* clip space (first and 16-byte aligned: the VFPU stores them at once) */
+    float vx, vy, vz;              /* camera space (the VFPU's store of them writes 1 into s, set after) */
     float s, t;                    /* texels (before the tile's shift and origin) */
     uint8_t c[4];                  /* shade colour after lighting / fog */
     uint8_t rej, clip;             /* outside the frustum (bits per plane); needs clipping */
     uint16_t ge;                   /* index in the backend's vertex arena */
     uint32_t ver;                  /* colour version of that copy (0: none) */
 } V;
+_Static_assert(sizeof(V) % 16 == 0 && offsetof(V, vx) == 16, "the VFPU's stores into a vertex");
 #define NV 64
-static V vb[NV];
+static V vb[NV] __attribute__((aligned(16)));
 static uint8_t vlazy[NV];              /* record + 1 of a vertex not transformed yet (load_vertices); 0: transformed */
 static void vtx_late(int i);
 
@@ -224,7 +225,14 @@ static struct {
 
 /* ---------- matrices ---------- */
 
+#ifdef __psp__
+static int vmm_mode;                  /* 0: C; 1-4: the VFPU's vmmul in the operand form checked at boot (vfpu_fast_check) */
+static void vfpu_matmul(Mat* r, const Mat* a, const Mat* b, int form);
+#endif
 static void mat_mul(Mat* r, const Mat* a, const Mat* b) {         /* r = a * b (row vectors) */
+#ifdef __psp__
+    if (vmm_mode && !(((uintptr_t)r | (uintptr_t)a | (uintptr_t)b) & 15)) { vfpu_matmul(r, a, b, vmm_mode); return; }
+#endif
     Mat t;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
@@ -240,7 +248,7 @@ static void mat_read(Mat* m, uint32_t a) {
     }
 }
 
-static Mat proj_ge;                /* the projection with the wide-screen x factor */
+static Mat proj_ge __attribute__((aligned(16)));   /* the projection with the wide-screen x factor */
 typedef struct Gi Gi;
 static Gi* bound_gi;               /* the image the GE draws into (NULL: the picture) */
 static Gi* gi_cur;                 /* the colour image, when the GE draws it */
@@ -1319,13 +1327,72 @@ static void tri_body(int i0, int i1, int i2) {
  * C code the first time, in both orientations of the matrix registers: the C code stays if
  * neither gives the same numbers. */
 static int vfpu_mode = -1;                    /* -1 not checked, 0 C code, 1 transposed (e), 2 plain (m) */
+static int vfpu_fast;                         /* vfpu_mode when vtx_fast gives the same bits faster (vfpu_fast_check), else 0 */
+#define VFPU_FAST vfpu_fast
 static float vf_in[4] __attribute__((aligned(16))) = { 0, 0, 0, 1 };
 static float vf_eye[4] __attribute__((aligned(16))), vf_clip[4] __attribute__((aligned(16)));
 static void vfpu_load(const Mat* m_view, const Mat* m_proj) {
+    union { float f; uint32_t u; } wmin = { WMIN };
     __asm__ volatile(
         "lv.q c700,  0(%0)\n" "lv.q c710, 16(%0)\n" "lv.q c720, 32(%0)\n" "lv.q c730, 48(%0)\n"
         "lv.q c400,  0(%1)\n" "lv.q c410, 16(%1)\n" "lv.q c420, 32(%1)\n" "lv.q c430, 48(%1)\n"
-        :: "r"(m_proj), "r"(m_view) : "memory");
+        /* for vtx_fast: the position's w, the ones, WMIN beside x y z, the guard band's factor */
+        "vone.s s203\n" "vone.q c310\n" "mtv %2, s013\n" "vfim.s s331, 4.0\n"
+        :: "r"(m_proj), "r"(m_view), "r"(wmin.u) : "memory");
+}
+/* A vertex's position wholly in the VFPU's registers (vfpu_fast; checked and timed at boot against
+ * the path through memory, vfpu_xform_*, and used only when every bit is the same and it is faster):
+ * the RAM's integers in, both positions stored straight into the vertex, and the clip bits from
+ * the VFPU's compares: (x y z WMIN) > w, (-x -y -z) > w, and (x y -x -y) > 4w for the guard band
+ * (GUARD). On the PSP the compare's bits are read after a vsync: read at once they are the
+ * previous compare's (the MK64 port's lesson). */
+#define VTX_FAST_ASM(VIEW, PROJ) \
+    __asm__ volatile( \
+        "mtv     %3, s200\n" "mtv %4, s201\n" "mtv %5, s202\n" \
+        "vi2f.t  c200, c200, 0\n" \
+        "vtfm4.q c000, " PROJ ", c200\n" \
+        "vtfm4.q c100, " VIEW ", c200\n" \
+        "sv.q    c000, 0(%6)\n" \
+        "sv.q    c100, 16(%6)\n" \
+        "vscl.q  c020, c310, s003\n" \
+        "vmov.t  c010, c000\n" \
+        "vcmp.q  GT, c010, c020\n" \
+        "vneg.t  c030, c000\n" \
+        "vsync\n" \
+        "mfvc    %0, $131\n" \
+        "vcmp.t  GT, c030, c020\n" \
+        "vmov.p  c110, c000\n" \
+        "vneg.p  c112, c000\n" \
+        "vscl.q  c120, c020, s331\n" \
+        "vsync\n" \
+        "mfvc    %1, $131\n" \
+        "vcmp.q  GT, c110, c120\n" \
+        "vsync\n" \
+        "mfvc    %2, $131\n" \
+        : "=&r"(c1), "=&r"(c2), "=&r"(c3) : "r"(ix), "r"(iy), "r"(iz), "r"(v) : "memory")
+static const uint8_t vcc_hi[16] = { 0, 2, 8, 10, 32, 34, 40, 42, 64, 66, 72, 74, 96, 98, 104, 106 };   /* x>w 2, y>w 8, z>w 32, WMIN>w 64 */
+static const uint8_t vcc_lo[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };                                    /* -x>w 1, -y>w 4, -z>w 16 */
+static inline __attribute__((always_inline)) void vtx_fast(V* v, int ix, int iy, int iz, int mode, uint8_t* k, uint8_t* clip) {
+    uint32_t c1, c2, c3;
+    if (mode == 1) VTX_FAST_ASM("e400", "e700"); else VTX_FAST_ASM("m400", "m700");
+    uint8_t b = vcc_hi[c1 & 15] | vcc_lo[c2 & 7];
+    *k = b;
+    *clip = (b & (16 | 32 | 64)) || (c3 & 15);
+}
+static void vfpu_matmul(Mat* r, const Mat* a, const Mat* b, int form) {
+#define VMM(OP) __asm__ volatile( \
+        "lv.q c100, 0(%1)\n" "lv.q c110, 16(%1)\n" "lv.q c120, 32(%1)\n" "lv.q c130, 48(%1)\n" \
+        "lv.q c200, 0(%2)\n" "lv.q c210, 16(%2)\n" "lv.q c220, 32(%2)\n" "lv.q c230, 48(%2)\n" \
+        OP "\n" \
+        "sv.q c000, 0(%0)\n" "sv.q c010, 16(%0)\n" "sv.q c020, 32(%0)\n" "sv.q c030, 48(%0)\n" \
+        :: "r"(r), "r"(a), "r"(b) : "memory")
+    switch (form) {
+    case 1: VMM("vmmul.q m000, m100, m200"); break;
+    case 2: VMM("vmmul.q m000, e100, m200"); break;
+    case 3: VMM("vmmul.q m000, m100, e200"); break;
+    default: VMM("vmmul.q m000, e100, e200"); break;
+    }
+#undef VMM
 }
 static inline void vfpu_xform_e(void) {
     __asm__ volatile(
@@ -1364,6 +1431,8 @@ static void vfpu_check(void) {
     if (vfpu_mode) LOGI(LOG_GFX, "vertices transformed on the VFPU (%s matrix registers; checked against the C code)", vfpu_mode == 1 ? "transposed" : "plain");
     else LOGW(LOG_GFX, "the VFPU's vertex transform differs from the C code: the C code is used");
 }
+#else
+#define VFPU_FAST 0
 #endif
 
 /* What a load's transform reads besides the matrices is passed by value (load_vertices keeps it in
@@ -1376,9 +1445,16 @@ static void vfpu_check(void) {
  * (vtx_late). The VFPU holds M and P (vfpu_load) when vfpu_mode is set. */
 static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
         const Mat* M, const Mat* P, int lit, int tgen, int tlin, int fog, int nl, float tsc, float ttc, float fmul, float foff,
-        const float lk[][3], const float lc[][3], const float amb[3], const float la[][3]) {
+        const float lk[][3], const float lc[][3], const float amb[3], const float la[][3], int fast) {
+    float cx = 0, cy = 0, cz = 0, cw = 0;
+    uint8_t k = 0, clipf;
+#ifdef __psp__
+    if (fast) vtx_fast(v, (int16_t)(w0 >> 16), (int16_t)w0, (int16_t)(w1 >> 16), fast, &k, &clipf);
+    else
+#endif
+    {
+    (void)fast;
     float x = (float)(int16_t)(w0 >> 16), y = (float)(int16_t)w0, z = (float)(int16_t)(w1 >> 16);
-    float cx, cy, cz, cw;
 #ifdef __psp__
     if (vfpu_mode) {
         vf_in[0] = x; vf_in[1] = y; vf_in[2] = z; vf_in[3] = 1.0f;
@@ -1397,6 +1473,16 @@ static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uin
         cw = x * P->m[0][3] + y * P->m[1][3] + z * P->m[2][3] + P->m[3][3];
     }
     v->cx = cx; v->cy = cy; v->cz = cz; v->cw = cw;
+    /* vtx_codes, from the registers */
+    if (cx < -cw) k |= 1;
+    if (cx > cw) k |= 2;
+    if (cy < -cw) k |= 4;
+    if (cy > cw) k |= 8;
+    if (cz < -cw) k |= 16;
+    if (cz > cw) k |= 32;
+    if (cw < WMIN) k |= 64;
+    clipf = (k & (16 | 32 | 64)) || fabsf(cx) > GUARD * cw || fabsf(cy) > GUARD * cw;
+    }
     uint8_t r = w3 >> 24, g = (w3 >> 16) & 0xFF, b = (w3 >> 8) & 0xFF, al = w3 & 0xFF;
     float s = (float)(int16_t)(w2 >> 16), t = (float)(int16_t)w2;
     uint8_t c0, c1, c2, c3 = al;
@@ -1421,23 +1507,142 @@ static inline __attribute__((always_inline)) void vtx_one(V* v, uint32_t w0, uin
     }
     v->s = s * tsc; v->t = t * ttc;
     if (fog) {
+#ifdef __psp__
+        if (fast) { cz = v->cz; cw = v->cw; }       /* stored by the VFPU */
+#endif
         float w = cw > 0.001f ? cw : 0.001f;
         float f = cz / w * fmul + foff;
         c3 = f < 0 ? 0 : f > 255 ? 255 : (uint8_t)(int)f;
     }
     v->c[0] = c0; v->c[1] = c1; v->c[2] = c2; v->c[3] = c3;
-    uint8_t k = 0;                                   /* vtx_codes, from the registers */
-    if (cx < -cw) k |= 1;
-    if (cx > cw) k |= 2;
-    if (cy < -cw) k |= 4;
-    if (cy > cw) k |= 8;
-    if (cz < -cw) k |= 16;
-    if (cz > cw) k |= 32;
-    if (cw < WMIN) k |= 64;
     v->rej = k;
-    v->clip = (k & (16 | 32 | 64)) || fabsf(cx) > GUARD * cw || fabsf(cy) > GUARD * cw;
+    v->clip = clipf;
     v->ver = 0;
 }
+
+#ifdef __psp__
+/* At the first vertices (once, ~50 ms): the PSP's own costs, which the Mac cannot give (psp-sim
+ * prices no vertex), and the choice between ways of doing the same work. vtx_fast is used only if
+ * every bit of every vertex is the same as the path through memory's (positions and clip bits, on
+ * points chosen to fall exactly on the planes, on w = WMIN, on the guard band, and on a match-like
+ * view) and it is faster; vmmul only if it gives the C product (to 1e-5 of its terms) and is faster. */
+static __attribute__((noinline)) void vb_run(V* out, int mask, const uint32_t (*raw)[4], int n, const Mat* M, const Mat* P, int fast, int lit) {
+    static const float lk[7][3] = { { 0.6f, 0.5f, 0.62f }, { -0.3f, 0.9f, 0.3f } }, lc[7][3] = { { 200, 180, 160 }, { 60, 60, 80 } };
+    static const float amb[3] = { 40, 40, 50 }, la[2][3] = { { 0 } };
+    if (vfpu_mode) vfpu_load(M, P);
+    for (int i = 0; i < n; i++)
+        vtx_one(&out[i & mask], raw[i][0], raw[i][1], raw[i][2], raw[i][3], M, P, lit, 0, 0, 0, lit ? 2 : 0, 1.0f, 1.0f, 0, 0, lk, lc, amb, la, fast);
+}
+static uint32_t vb_seed = 0x9E3779B9u;
+static int vb_rand(int lo, int hi) { vb_seed ^= vb_seed << 13; vb_seed ^= vb_seed >> 17; vb_seed ^= vb_seed << 5; return lo + (int)(vb_seed % (uint32_t)(hi - lo + 1)); }
+static void vb_raw(uint32_t* w, int x, int y, int z) {
+    w[0] = (uint32_t)(uint16_t)x << 16 | (uint16_t)y; w[1] = (uint32_t)(uint16_t)z << 16;
+    w[2] = (uint32_t)vb_rand(0, 0xFFFF) << 16 | (uint32_t)vb_rand(0, 0xFFFF); w[3] = (uint32_t)vb_rand(0, 0x7FFFFFFF) * 2u + 1u;
+}
+static Mat vb_view(int k) {                   /* a match-like camera: turned, moved back, then the perspective */
+    Mat m; mat_ident(&m);
+    float a = 0.3f + 0.7f * (float)k, c = cosf(a), sn = sinf(a);
+    m.m[0][0] = c; m.m[0][2] = -sn; m.m[2][0] = sn; m.m[2][2] = c;
+    m.m[3][0] = 120.0f * (float)k - 60; m.m[3][1] = -300; m.m[3][2] = -2500;
+    return m;
+}
+static Mat vb_persp(void) {
+    float f = 1.0f / tanf(0.39f), n = 30, fr = 8000;
+    Mat p; memset(&p, 0, sizeof(p));
+    p.m[0][0] = f * 0.75f; p.m[1][1] = f; p.m[2][2] = (fr + n) / (n - fr); p.m[2][3] = -1; p.m[3][2] = 2 * fr * n / (n - fr);
+    return p;
+}
+static uint32_t vb_us(void) { return (uint32_t)plat_time_us(); }
+static void vfpu_fast_check(void) {
+    enum { BN = 1024 };
+    uint32_t (*raw)[4] = memalign(16, BN * 16);
+    V* oa = memalign(16, 64 * sizeof(V));
+    V* ob = memalign(16, 64 * sizeof(V));
+    Mat* mm = memalign(16, 4 * sizeof(Mat));
+    if (!raw || !oa || !ob || !mm) { free(raw); free(oa); free(ob); free(mm); LOGW(LOG_GFX, "PSP timing at boot: no memory for it"); return; }
+    Mat *M = &mm[0], *P = &mm[1], *R = &mm[2], *Q = &mm[3];
+    /* 1. the same bits: tests of 64 vertices */
+    int same = vfpu_mode != 0, tested = 0, bad = -1;
+    for (int set = 0; set < 16 && same; set++) {
+        mat_ident(M); mat_ident(P);
+        if (set >= 4 && set < 8) {                /* w = z * WMIN (on it at z = 1), w = WMIN, w just under it */
+            P->m[3][3] = set == 4 ? 0 : set == 5 ? WMIN : set == 6 ? 0.0099f : 0.0101f;
+            P->m[2][3] = set == 4 ? WMIN : 0;
+        } else if (set >= 8) { *M = vb_view(set - 8); *P = vb_persp(); mat_mul(P, M, P); }
+        for (int i = 0; i < 64; i++) {
+            if (set < 8) vb_raw(raw[i], vb_rand(-5, 5), vb_rand(-5, 5), vb_rand(-5, 5));     /* x = +-w, |x| = 4w, ... */
+            else vb_raw(raw[i], vb_rand(-3000, 3000), vb_rand(-600, 900), vb_rand(-3000, 3000));
+        }
+        if (set == 1) for (int i = 0; i < 64; i++) vb_raw(raw[i], (i % 9) - 4, ((i / 9) % 9) - 4, (i % 3) - 1);   /* every edge value */
+        memset(oa, 0, 64 * sizeof(V)); memset(ob, 0, 64 * sizeof(V));
+        vb_run(oa, 63, (const uint32_t (*)[4])raw, 64, M, P, 0, set & 1);
+        vb_run(ob, 63, (const uint32_t (*)[4])raw, 64, M, P, vfpu_mode, set & 1);
+        for (int i = 0; i < 64 && same; i++) {
+            ob[i].s = oa[i].s;                    /* both set s later from the same numbers; compare the rest */
+            if (memcmp(&oa[i], &ob[i], sizeof(V))) { same = 0; bad = set * 64 + i; }
+        }
+        tested += 64;
+    }
+    /* 2. times on the match-like view (best of 5) */
+    for (int i = 0; i < BN; i++) vb_raw(raw[i], vb_rand(-3000, 3000), vb_rand(-600, 900), vb_rand(-3000, 3000));
+    *M = vb_view(1); *P = vb_persp(); mat_mul(P, M, P);
+    uint32_t t_mem = ~0u, t_reg = ~0u, t_lit = ~0u, t_c = ~0u;
+    for (int rep = 0; rep < 5; rep++) {
+        uint32_t t0 = vb_us(); vb_run(oa, 63, (const uint32_t (*)[4])raw, BN, M, P, 0, 0);
+        uint32_t t1 = vb_us(); if (vfpu_mode) vb_run(ob, 63, (const uint32_t (*)[4])raw, BN, M, P, vfpu_mode, 0);
+        uint32_t t2 = vb_us(); vb_run(ob, 63, (const uint32_t (*)[4])raw, BN, M, P, 0, 1);
+        uint32_t t3 = vb_us();
+        int keep = vfpu_mode; vfpu_mode = 0; vb_run(ob, 63, (const uint32_t (*)[4])raw, BN, M, P, 0, 0); vfpu_mode = keep;
+        uint32_t t4 = vb_us();
+        if (t1 - t0 < t_mem) t_mem = t1 - t0;
+        if (t2 - t1 < t_reg) t_reg = t2 - t1;
+        if (t3 - t2 < t_lit) t_lit = t3 - t2;
+        if (t4 - t3 < t_c) t_c = t4 - t3;
+    }
+    if (vfpu_mode) vfpu_fast = same && t_reg < t_mem ? vfpu_mode : 0;
+    /* 3. matrices: vmmul's operand form, then times (200 each, best of 3) */
+    int form = 0;
+    for (int f = 1; f <= 4 && !form; f++) {
+        int ok = 1;
+        for (int t = 0; t < 6 && ok; t++) {
+            for (int i = 0; i < 16; i++) { M->m[i >> 2][i & 3] = (float)vb_rand(-4000, 4000) / 997.0f; P->m[i >> 2][i & 3] = (float)vb_rand(-4000, 4000) / 1009.0f; }
+            if (t == 5) *P = vb_persp();
+            Mat c; Mat t1;
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++) c.m[i][j] = M->m[i][0] * P->m[0][j] + M->m[i][1] * P->m[1][j] + M->m[i][2] * P->m[2][j] + M->m[i][3] * P->m[3][j];
+            vfpu_matmul(R, M, P, f); t1 = *R;
+            for (int i = 0; i < 4 && ok; i++)
+                for (int j = 0; j < 4 && ok; j++) {
+                    float mag = fabsf(M->m[i][0] * P->m[0][j]) + fabsf(M->m[i][1] * P->m[1][j]) + fabsf(M->m[i][2] * P->m[2][j]) + fabsf(M->m[i][3] * P->m[3][j]);
+                    if (fabsf(t1.m[i][j] - c.m[i][j]) > 1e-5f * mag + 1e-30f) ok = 0;
+                }
+        }
+        if (ok) form = f;
+    }
+    uint32_t t_mc = ~0u, t_mv = ~0u, t_rd = ~0u, t_dir = ~0u;
+    for (int rep = 0; rep < 3; rep++) {
+        uint32_t t0 = vb_us(); vmm_mode = 0; for (int i = 0; i < 200; i++) mat_mul(R, M, (i & 1) ? Q : P);
+        uint32_t t1 = vb_us(); if (form) { vmm_mode = form; for (int i = 0; i < 200; i++) mat_mul(R, M, (i & 1) ? Q : P); vmm_mode = 0; }
+        uint32_t t2 = vb_us(); for (int i = 0; i < 200; i++) mat_read((i & 1) ? Q : R, 0x1000u + 64u * (uint32_t)(i & 31));
+        uint32_t t3 = vb_us(); { static const int8_t d[3] = { 40, -70, 90 }; float o[3]; for (int i = 0; i < 200; i++) { dir_coef(d, o); R->m[0][i & 3] = o[0]; } }
+        uint32_t t4 = vb_us();
+        if (t1 - t0 < t_mc) t_mc = t1 - t0;
+        if (t2 - t1 < t_mv) t_mv = t2 - t1;
+        if (t3 - t2 < t_rd) t_rd = t3 - t2;
+        if (t4 - t3 < t_dir) t_dir = t4 - t3;
+    }
+    vmm_mode = form && t_mv < t_mc ? form : 0;
+    char why[64];
+    if (!vfpu_mode) snprintf(why, sizeof(why), "no VFPU transform");
+    else if (!same) snprintf(why, sizeof(why), "differs at test vertex %d: not used", bad);
+    else snprintf(why, sizeof(why), "same bits on %d vertices: %s", tested, vfpu_fast ? "used" : "slower, not used");
+    LOGI(LOG_GFX, "PSP timing at boot (ns each; best of several runs, data in the cache): vertex %u in C, %u through memory, %u in the VFPU's registers (%s); "
+         "lighting by 2 lights +%u; matrix multiply %u in C, %u on the VFPU (%s); matrix read %u; light direction %u",
+         (unsigned)(t_c * 1000u / BN), (unsigned)(t_mem * 1000u / BN), vfpu_mode ? (unsigned)(t_reg * 1000u / BN) : 0u, why,
+         t_lit > t_mem ? (unsigned)((t_lit - t_mem) * 1000u / BN) : 0u, (unsigned)(t_mc * 5u), form ? (unsigned)(t_mv * 5u) : 0u, !form ? "no operand form gives the C product: not used" : vmm_mode ? "used" : "slower, not used", (unsigned)(t_rd * 5u), (unsigned)(t_dir * 5u));
+    free(raw); free(oa); free(ob); free(mm);
+}
+#endif
 
 /* A load wholly outside one side of the view (on the normal courts, about 30% of a match's vertices:
  * the crowd, the judges and the stands behind the camera, the off-screen side of the court) is not
@@ -1488,7 +1693,7 @@ static void vtx_late(int i) {
     if (vfpu_mode) vfpu_load(&r->M, &r->P);       /* load_vertices loads its own matrices again each time */
 #endif
     vtx_one(&vb[i], vraw[i][0], vraw[i][1], vraw[i][2], vraw[i][3], &r->M, &r->P, r->lit, r->tgen, r->tlin, r->fog, r->nl,
-            r->tsc, r->ttc, r->fmul, r->foff, r->lk, r->lc, r->amb, r->la);
+            r->tsc, r->ttc, r->fmul, r->foff, r->lk, r->lc, r->amb, r->la, VFPU_FAST);
     vlazy_drop(i);
     st.vtx_late++;
 }
@@ -1525,7 +1730,7 @@ static void load_vertices(uint32_t addr, int n, int dest) {
     /* the RAM read directly when the whole load is inside it (P32 checks every word) */
     const uint32_t* src = (addr & 3) == 0 && addr < RDRAM_SIZE && (uint32_t)n * 16 <= RDRAM_SIZE - addr ? (const uint32_t*)(const void*)(g_rdram + addr) : NULL;
 #ifdef __psp__
-    if (vfpu_mode < 0) vfpu_check();               /* before any vertex is transformed, now or later */
+    if (vfpu_mode < 0) { vfpu_check(); vfpu_fast_check(); }   /* before any vertex is transformed, now or later */
 #endif
     if (n >= 4) {                                    /* wholly outside one side: left for later */
         /* the box in integers (the PSP's min/max instructions; no float compare and branch a vertex) */
@@ -1572,12 +1777,13 @@ static void load_vertices(uint32_t addr, int n, int dest) {
 #ifdef __psp__
     if (vfpu_mode) vfpu_load(M, &mp);
 #endif
+    const int fast = VFPU_FAST;                      /* read once: the asm's memory clobber would read it every vertex */
     V* v = &vb[dest];
     for (int i = 0; i < n; i++, addr += 16, v++) {
         uint32_t w0, w1, w2, w3;
         if (src) { w0 = src[0]; w1 = src[1]; w2 = src[2]; w3 = src[3]; src += 4; }
         else { w0 = P32(addr); w1 = P32(addr + 4); w2 = P32(addr + 8); w3 = P32(addr + 12); }
-        vtx_one(v, w0, w1, w2, w3, M, &mp, lit, tgen, tlin, fog, nl, tsc, ttc, fmul, foff, lk, lc, amb, la);
+        vtx_one(v, w0, w1, w2, w3, M, &mp, lit, tgen, tlin, fog, nl, tsc, ttc, fmul, foff, lk, lc, amb, la, fast);
     }
     st.vtx += (uint32_t)n;
     PHASE_END();

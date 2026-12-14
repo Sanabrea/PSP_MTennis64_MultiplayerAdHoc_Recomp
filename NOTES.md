@@ -819,6 +819,29 @@ as fields, the box is in integers (16 instructions a vertex: the PSP's min/max) 
 of 4 or more (box_outside costs about one vertex). **Rule: a change to a PSP hot loop is compared
 with the build before it with tools/psp-codegen/loopstat.py before any EBOOT.**
 
+## c4bc1d6 on the PSP; costs measured at boot (2026-12-14)
+
+Log 5d7971f1 (c4bc1d6, 218 s, 0 errors, 4368 KB free, stacks at most 5 KB), frames shown per 5 s
+against d8321ce's log: Bowser Stage 77-87 -> 121-126 (the renderer no longer waits with the game
+held for the frame before); the singles scene of ~2900 vertices a frame 68-75 -> 77-85; the other
+singles scenes as before (76; 69-71); doubles ~59 as in every build. The vertex phase in doubles is
+back to ~10 ms a drawn frame (d8321ce 13, c71bcea 11). Doubles still runs ~10% under the game's
+speed (5.2-6.1 s of real time for 5 s of game) in every build: the renderer takes ~55 ms a drawn
+frame, spread over a dozen phases (triangles 20%, vertices 18%, display list 16%, TMEM loads 9%,
+GE calls 7%, ...), no single one to cut. Counted on the Mac (doubles, a frame): ~507 vertex loads
+of ~13 vertices, 410 G_MTX, ~5700 triangle commands (2536 drawn, 72% of them into the shadow
+images, 1890 culled, 1275 outside); 65% of the screen's vertices lit (1.6 lights on average).
+
+The Mac cannot price PSP code, so the PSP now prices it at its first vertices (vfpu_fast_check,
+~50 ms once) and logs "PSP timing at boot": a vertex in C, through memory (the VFPU transform with
+its values stored and read back, vfpu_xform_*), and wholly in the VFPU's registers (vtx_fast: the
+RAM's integers in, both positions stored straight into the vertex, the clip bits from vcmp/mfvc
+after a vsync), lighting by 2 lights, a matrix multiply in C and with vmmul, a matrix read, a light
+direction. vtx_fast is used only if every bit of 1024 test vertices (on the planes, at w = WMIN, on
+the guard band, match-like views) equals the path through memory's and it is faster; vmmul only if
+an operand form gives the C product to 1e-5 of its terms and it is faster (and the matrices are
+16-byte aligned; the others take the C code). V now starts with cx cy cz cw (16-byte aligned).
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

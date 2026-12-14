@@ -465,6 +465,22 @@ void plat_audio_report(void) {
 static volatile int halted;             /* the fatal error screen or the exit: nothing to watch */
 static volatile uint64_t io_since;      /* a ROM read in progress started then (0: none) */
 static volatile uint32_t io_off, io_len;
+/* The freeze on the screen too, over the game's last picture: with the Memory Stick stuck nothing
+ * reaches log.txt, and twice (c71bcea in a cup doubles match, c311852 at a Bowser doubles start)
+ * the PSP stopped with nothing in it and switched itself off. This text means its threads still ran
+ * 4 s after the game stopped; a frozen picture without it, that the whole PSP had stopped. */
+static void freeze_screen(const char* l1, const char* l2, const char* l3) {
+    void* top = NULL;
+    int bw = 0, fmt = 0;
+    if (sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE) < 0 || !top || bw != 512) return;
+    pspDebugScreenInitEx(top, fmt, 0);
+    pspDebugScreenSetBackColor(0xFF000000);
+    pspDebugScreenSetTextColor(0xFF60FFFF);
+    pspDebugScreenSetXY(0, 1);
+    pspDebugScreenPrintf("%.200s\n%.200s\n%.200s\n", l1, l2, l3);
+    pspDebugScreenSetTextColor(0xFFFFFFFF);
+    pspDebugScreenPrintf("log.txt may not get this: a photo of this screen tells where it stopped.");
+}
 static void watchdog(void* arg) {
     (void)arg;
     uint32_t vi = g_vi_count;
@@ -514,11 +530,17 @@ static void watchdog(void* arg) {
             static char where[200];
             gfx_where(where, sizeof(where));
             uint64_t is = io_since, ws = gb_sync_since;
-            LOGE(LOG_THR, "the game has not moved for %u s (VI %u): game thread T%d; renderer: %s; %s%u ms; ROM read: %s%u ms (offset 0x%X, %u bytes)",
-                 (unsigned)((t - vi_t) / 1000000), (unsigned)vi, sched_current_id(), where,
-                 ws ? "waiting for the GE for " : "not waiting for the GE ", (unsigned)(ws && t > ws ? (t - ws) / 1000 : 0),
-                 is ? "in progress for " : "none, ", (unsigned)(is && t > is ? (t - is) / 1000 : 0), (unsigned)io_off, (unsigned)io_len);
+            static char l1[120], l3[200];
+            snprintf(l1, sizeof(l1), "The game has not moved for %u s (VI %u), game thread T%d.", (unsigned)((t - vi_t) / 1000000), (unsigned)vi, sched_current_id());
+            snprintf(l3, sizeof(l3), "%s%u ms; ROM read: %s%u ms (offset 0x%X, %u bytes); Media Engine: %u of %u jobs done%s",
+                     ws ? "Waiting for the GE for " : "Not waiting for the GE ", (unsigned)(ws && t > ws ? (t - ws) / 1000 : 0),
+                     is ? "in progress for " : "none, ", (unsigned)(is && t > is ? (t - is) / 1000 : 0), (unsigned)io_off, (unsigned)io_len,
+                     me ? (unsigned)me->done : 0u, me ? (unsigned)me->req : 0u, me_ok ? "" : " (not in use)");
+            LOGE(LOG_THR, "%s Renderer: %s. %s", l1, where, l3);
             plat_writer_kick();
+            static char l2[220];
+            snprintf(l2, sizeof(l2), "Renderer: %s", where);
+            freeze_screen(l1, l2, l3);
         }
     }
 }

@@ -842,6 +842,27 @@ the guard band, match-like views) equals the path through memory's and it is fas
 an operand form gives the C product to 1e-5 of its terms and it is faster (and the matrices are
 16-byte aligned; the others take the C code). V now starts with cx cy cz cw (16-byte aligned).
 
+## c311852 on the PSP: costs at boot; the PSP stopped again with nothing logged (2026-12-14)
+
+"PSP timing at boot" (two runs, ns each): a vertex 897 in C, 668-680 through memory, 517 in the
+VFPU's registers (same bits on 1024 vertices: used); lighting by 2 lights +415-426; a matrix
+multiply 2145-2150 in C (vmmul: no operand form matched the C product within 1e-5, not used; to
+look at again: 2.1 us x ~700 products a doubles frame is ~1.5 ms); a matrix read ~2240; a light
+direction ~905. In exhibition doubles the vertex phase went from ~10 to ~8-9.5 ms a drawn frame;
+the frames shown stayed ~55-62.
+
+Log 98a7ac03 (= log_prev 2e13bb7d): the PSP stopped and switched itself off a few seconds into a
+Bowser doubles match (the log ends at 126.7 s, its last PERF window; no CRASH line, no watchdog
+line), as c71bcea did in a cup doubles match. The same build then played Bowser doubles ~25 s,
+doubles and singles and quit from HOME (log 0db76b0b, 170 s, 0 errors); c4bc1d6 had played Bowser
+doubles 20 s (the scene of ~2900 vertices and no shadow images is Bowser doubles, not singles).
+On the Mac, Bowser doubles (ASan build, all frames and forced frame skip) played its three matches
+to the end without a report. Intermittent, PSP-only, and nothing is left to read: the watchdog
+(prio 0x11; only the flipper, which blocks on every vblank, is above it) logs a game stopped for
+4 s, so either the whole PSP stopped or the Memory Stick did (then nothing reaches log.txt).
+Now the watchdog also writes its line on the screen over the last picture (freeze_screen), with
+the Media Engine's jobs done of started: text on the screen = the PSP still ran; none = it stopped.
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

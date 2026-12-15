@@ -39,6 +39,8 @@ void sched_sync_normalize(void);       /* on both machines at that VI, before sa
  * from it (0, or -1 with the reason in why). The RAM itself travels apart (block by block). */
 uint32_t snap_save_runtime(uint8_t* buf, uint32_t cap);
 int snap_load_runtime(const uint8_t* buf, uint32_t n, char* why, int why_n);
+/* Would the state load here, now? (0, or -1 and why.) A joiner runs its game until it does. */
+int snap_check_runtime(const uint8_t* buf, uint32_t n, char* why, int why_n);
 
 /* Mac test (MT_SNAP_SAVE / MT_SNAP_LOAD): from session_vi (net.c) at every VI. */
 void snap_file_test_vi(void);

@@ -76,6 +76,18 @@ static int menu_art_here(void) {
         && rd16(BOX_TLUT) != 0xFFFF;
 }
 
+/* A copy of the menu's font and box, for the notices during a match (lobby_notice). */
+static uint8_t a_font[192 * 96], a_adv[256], a_box[224 * 48];
+static uint16_t a_tlut[256];
+static int a_have;
+static void keep_art(void) {
+    for (uint32_t i = 0; i < sizeof a_font; i++) a_font[i] = rd8(FONT_IMG + i);
+    for (uint32_t i = 0; i < sizeof a_adv; i++) a_adv[i] = rd8(FONT_ADV + i);
+    for (uint32_t i = 0; i < sizeof a_box; i++) a_box[i] = rd8(BOX_IMG + i);
+    for (uint32_t i = 0; i < 256; i++) a_tlut[i] = rd16(BOX_TLUT + 2 * i);
+    a_have = 1;
+}
+
 static void game_sound(uint8_t* rdram, recomp_context* ctx, uint32_t sp, int id) {
     recomp_context saved = *ctx;
     uint32_t nsp = (sp - 0x28u) & ~7u;              /* a frame of its own below the menu's */
@@ -108,7 +120,7 @@ static void frame(uint8_t* rdram, recomp_context* ctx, uint32_t sp) {
     if (press & BTN_B) {
         game_sound(rdram, ctx, sp, SND_BACK);
         if (state == L_CHOOSE) close_window();
-        else { net_cancel(); state = L_CHOOSE; sel = 0; }
+        else { net_back(); state = L_CHOOSE; sel = 0; }
         return;
     }
     if (press & (BTN_A | BTN_START)) {
@@ -121,7 +133,7 @@ static void frame(uint8_t* rdram, recomp_context* ctx, uint32_t sp) {
             return;
         }
         game_sound(rdram, ctx, sp, SND_BACK);       /* "Cancel", the only line of the waiting screens */
-        net_cancel();
+        net_back();
         state = L_CHOOSE; sel = 0;
     }
 }
@@ -133,6 +145,8 @@ uint32_t mt_lobby_menu(uint8_t* rdram, recomp_context* ctx, uint32_t buttons, ui
     if (state == L_CLOSED) {
         if (!(buttons & BTN_A) || cursor < 1 || cursor > 3 || !menu_art_here()) return buttons;
         players = (int)cursor + 1;
+        keep_art();
+        net_prepare();                              /* joining the PSP's ad hoc group takes seconds: while the player chooses */
         state = L_CHOOSE; sel = 0; frames = 0;
         raw_prev = raw_now; stick_dir_prev = 0;     /* the A that opened it is not the window's */
         game_sound(rdram, ctx, sp, SND_OK);
@@ -251,4 +265,61 @@ uint32_t lobby_dl(void) {
     }
     *(uint32_t*)(g_rdram + dl_at) = 0xDF000000u; *(uint32_t*)(g_rdram + dl_at + 4) = 0;   /* G_ENDDL */
     return LOBBY_PHYS;
+}
+
+/* ---- notices over the stopped game (net.c) ----
+ * The same picture as the window's, made by the CPU from the copy: the box (palette RGBA5551, its
+ * texels at the window's alpha 0xC0 where their alpha bit is set; the middle rows repeated to the
+ * height, as box_strip does) and the text (color = the primitive color, alpha = the I4 texel). */
+static void put_over(uint32_t* p, uint32_t rgb, uint32_t a) {   /* rgb at alpha a over what p holds */
+    uint32_t d = *p, da = d >> 24;
+    uint32_t oa = a + da * (255 - a) / 255;
+    if (!oa) return;
+    uint32_t c[3];
+    for (int k = 0; k < 3; k++) {
+        uint32_t sc = rgb >> (16 - 8 * k) & 255, dc = d >> (16 - 8 * k) & 255;
+        c[k] = (sc * a + dc * da * (255 - a) / 255) / oa;
+    }
+    *p = oa << 24 | c[0] << 16 | c[1] << 8 | c[2];
+}
+static int note_width(const char* s) { int w = 0; for (; *s; s++) w += a_adv[cell_of((unsigned char)*s)]; return w; }
+static void note_text(uint32_t* img, int h, const char* s, const char* as, int y, uint32_t rgb) {
+    int x = (LOBBY_NOTICE_W - note_width(as)) / 2;
+    if (note_width(as) > 186) LOGW(LOG_NET, "notice text wider than the window's lines: %s (%d)", as, note_width(as));   /* 185: "Waiting for another PSP..." */
+    for (; *s; s++) {
+        int cl = cell_of((unsigned char)*s);
+        int cs = (cl & 15) * 12, ct = (cl >> 4) * 12;
+        for (int v = 0; v < 12 && *s != ' '; v++)
+            for (int u = 0; u < 12; u++) {
+                int px = x + u, py = y + v;
+                if (px < 0 || px >= LOBBY_NOTICE_W || py < 0 || py >= h) continue;
+                uint8_t b = a_font[(ct + v) * 96 + (cs + u) / 2];
+                uint32_t i = (u & 1) ? b & 15 : b >> 4;
+                if (i) put_over(&img[py * LOBBY_NOTICE_W + px], rgb, i * 17);
+            }
+        x += a_adv[cl];
+    }
+}
+int lobby_notice(uint32_t* img, const char* title, const char* l1, const char* l2, const char* ok, int dots) {
+    if (!a_have) return 0;
+    int h = ok ? 88 : l2 ? 72 : 56;
+    for (int y = 0; y < h; y++) {
+        int ty = y < 16 ? y : y >= h - 16 ? 32 + y - (h - 16) : 16 + (y - 16) % 16;
+        for (int x = 0; x < LOBBY_NOTICE_W; x++) {
+            uint16_t c = a_tlut[a_box[ty * 224 + x]];
+            uint32_t r = c >> 11 & 31, g = c >> 6 & 31, b = c >> 1 & 31;
+            img[y * LOBBY_NOTICE_W + x] = (c & 1) ? 0xC0000000u | (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) : 0;
+        }
+    }
+    note_text(img, h, title, title, 10, WHITE >> 8);
+    if (l1) {
+        char shown[48], as[48];
+        snprintf(as, sizeof as, "%s%s", l1, dots >= 0 ? "..." : "");
+        snprintf(shown, sizeof shown, "%s", as);
+        if (dots >= 0) shown[strlen(l1) + (size_t)(dots > 3 ? 3 : dots)] = 0;
+        note_text(img, h, shown, as, 32, DIM >> 8);
+    }
+    if (l2) note_text(img, h, l2, l2, 46, DIM >> 8);
+    if (ok) note_text(img, h, ok, ok, 66, YELLOW >> 8);
+    return h;
 }

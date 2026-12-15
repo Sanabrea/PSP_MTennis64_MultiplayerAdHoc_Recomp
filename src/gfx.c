@@ -4440,6 +4440,16 @@ static void motion_drain(void) {
     }
 }
 
+/* ---------- a notice over the stopped game (net.c) ---------- */
+void gfx_notice(const uint32_t* img, int w, int h) {
+    if (!inited || init_failed) return;
+    int dw = (int)((float)w * kx + 0.5f), dh = (int)((float)h * ky + 0.5f);
+    if (dw > GB_W) dw = GB_W;
+    if (dh > GB_H) dh = GB_H;
+    gb_notice(img, w, h, (GB_W - dw) / 2, (GB_H - dh) / 2, dw, dh);
+}
+void gfx_notice_off(void) { gb_notice_off(); }
+
 /* ---------- tasks ---------- */
 
 static void reset_rsp(void) {

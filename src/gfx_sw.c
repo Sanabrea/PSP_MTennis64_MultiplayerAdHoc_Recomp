@@ -164,12 +164,12 @@ static void chunk(FILE* f, const char* type, const uint8_t* data, uint32_t n) {
     if (n) crc = (uint32_t)crc32(crc, data, n);
     uint8_t c[4]; put32(c, crc); fwrite(c, 1, 4, f);
 }
-static void write_png(const char* path) {
+static void write_png_of(const char* path, const uint32_t* px) {
     static uint8_t raw[GB_H * (1 + GB_W * 3)];
     uint8_t* p = raw;
     for (int y = 0; y < GB_H; y++) {
         *p++ = 0;
-        for (int x = 0; x < GB_W; x++) { uint32_t c = fb[y * GB_W + x]; *p++ = c; *p++ = c >> 8; *p++ = c >> 16; }
+        for (int x = 0; x < GB_W; x++) { uint32_t c = px[y * GB_W + x]; *p++ = c; *p++ = c >> 8; *p++ = c >> 16; }
     }
     uLongf zn = compressBound(sizeof(raw));
     uint8_t* z = malloc(zn);
@@ -185,6 +185,38 @@ static void write_png(const char* path) {
     fclose(f);
     free(z);
 }
+
+static void write_png(const char* path) { write_png_of(path, fb); }
+
+/* A notice over the stopped game (net.c): blended into a copy of the picture on screen; with
+ * MT_NOTICE_SHOTS each one shown is also a PNG (notice-<VI>-<n>.png), for the Mac's checks. */
+static uint32_t nt_pic[GB_W * GB_H];
+static int nt_count;
+void gb_notice(const uint32_t* img, int w, int h, int x0, int y0, int dw, int dh) {
+    if (!frames || dw <= 0 || dh <= 0) return;
+    memcpy(nt_pic, shown, sizeof nt_pic);
+    for (int y = 0; y < dh; y++) {
+        int py = y0 + y;
+        if (py < 0 || py >= GB_H) continue;
+        const uint32_t* row = img + (y * h / dh) * w;
+        for (int x = 0; x < dw; x++) {
+            int px = x0 + x;
+            if (px < 0 || px >= GB_W) continue;
+            uint32_t s = row[x * w / dw], a = s >> 24, d = nt_pic[py * GB_W + px];
+            if (!a) continue;
+            uint32_t r = ((s >> 16 & 255) * a + (d & 255) * (255 - a)) / 255, g = ((s >> 8 & 255) * a + (d >> 8 & 255) * (255 - a)) / 255,
+                     b = ((s & 255) * a + (d >> 16 & 255) * (255 - a)) / 255;
+            nt_pic[py * GB_W + px] = 0xFF000000u | b << 16 | g << 8 | r;
+        }
+    }
+    if (getenv("MT_NOTICE_SHOTS") && nt_count < 40) {
+        char path[400];
+        snprintf(path, sizeof(path), "%s/notice-%05u-%02d.png", plat_dir(), (unsigned)g_vi_count, nt_count++);
+        write_png_of(path, nt_pic);
+        LOGI(LOG_GFX, "notice picture %s", path);
+    }
+}
+void gb_notice_off(void) {}
 
 const void* gb_drawn(int* stride) { *stride = GB_W; return fb; }
 int gb_picture_psm(void) { return GB_PSM_8888; }

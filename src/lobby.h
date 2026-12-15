@@ -18,4 +18,12 @@ uint32_t lobby_dl(void);
 int lobby_is_open(void);
 void lobby_session_started(void);       /* net.c: the session runs, the window goes away */
 
+/* A notice in the window's style (its box and font, kept from when the window opened: the menu's
+ * art is not in RAM during a match) for net.c to put over the stopped game: title, one or two lines,
+ * and "OK" (or NULL). dots >= 0: l1 ends with that many of "..." (it stays centered as with three).
+ * Returns the height used (LOBBY_NOTICE_W wide, 0xAARRGGBB), 0 if the art was never seen. */
+#define LOBBY_NOTICE_W 224
+#define LOBBY_NOTICE_H 88
+int lobby_notice(uint32_t* img, const char* title, const char* l1, const char* l2, const char* ok, int dots);
+
 #endif

@@ -778,7 +778,9 @@ static volatile int net_want, net_st;   /* net_st: 0 down, 1 going up, 2 up, 3 g
 static int pdp = -1, ok_common, ok_adhoc, ok_net, ok_adhocinit, ok_ctl;
 static uint8_t self_mac[6];
 static SceUID net_sema = -1;
-static uint32_t net_tx_err, net_rx_err, net_last_err;
+static uint32_t net_tx_err, net_rx_err, net_last_err, net_rejoins;
+static volatile int ctl_state = -1;      /* sceNetAdhocctlGetState, as the net thread last read it (1: in the group) */
+static uint64_t link_bad_since;
 
 static void net_mem(const char* when) {
     LOGI(LOG_NET, "PSP: %s: free memory %u KB, largest block %u KB", when, (unsigned)(sceKernelTotalFreeMemSize() / 1024),
@@ -796,6 +798,35 @@ static int adhoc_fail(const char* what, int rc) {
     LOGE(LOG_NET, "PSP: %s failed (%08X)", what, (unsigned)rc);
     adhoc_down();
     return -1;
+}
+static int ctl_join(int ms) {            /* 1 once in the group */
+    for (int i = 0; i < ms / 50 && net_want; i++) {
+        int st = 0;
+        if (sceNetAdhocctlGetState(&st) < 0) st = -1;
+        ctl_state = st;
+        if (st == 1) return 1;
+        sceKernelDelayThread(50000);
+    }
+    return 0;
+}
+/* While up, every 200 ms: still in the group? Out of it for 1 s: join again with a new socket
+ * (net.c shows "waiting" meanwhile, and ends the session after 10 s without a word). */
+static void link_check(void) {
+    int st = 0;
+    if (sceNetAdhocctlGetState(&st) < 0) st = -1;
+    ctl_state = st;
+    if (st == 1) { link_bad_since = 0; return; }
+    uint64_t t = plat_time_us();
+    if (!link_bad_since) { link_bad_since = t; LOGW(LOG_NET, "PSP: out of the ad hoc group (state %d)", st); return; }
+    if (t - link_bad_since < 1000000) return;
+    net_rejoins++;
+    if (pdp >= 0) { sceNetAdhocPdpDelete(pdp, 0); pdp = -1; }
+    sceNetAdhocctlDisconnect();
+    sceKernelDelayThread(200000);
+    int ok = sceNetAdhocctlConnect(ADHOC_GROUP) >= 0 && ctl_join(6000);
+    if (ok) pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
+    LOGW(LOG_NET, "PSP: joining the ad hoc group again (%u): %s", (unsigned)net_rejoins, ok && pdp >= 0 ? "in it" : "failed");
+    link_bad_since = ok && pdp >= 0 ? 0 : plat_time_us();
 }
 static int adhoc_up(void) {
     uint64_t t0 = plat_time_us();
@@ -819,15 +850,20 @@ static int adhoc_up(void) {
     rc = sceNetAdhocctlInit(0x2000, NET_PRIO, &product);
     if (rc < 0) return adhoc_fail("sceNetAdhocctlInit", rc);
     ok_ctl = 1;
-    rc = sceNetAdhocctlConnect(ADHOC_GROUP);
-    if (rc < 0) return adhoc_fail("sceNetAdhocctlConnect", rc);
-    int state = 0;
-    for (int i = 0; i < 300 && net_want; i++) {          /* 15 s */
-        sceNetAdhocctlGetState(&state);
-        if (state == 1) break;
-        sceKernelDelayThread(50000);
+    /* The first PSP test: one try stayed out of the group for 15 s, the next joined in 4 s. */
+    int joined = 0;
+    for (int attempt = 1; attempt <= 3 && net_want && !joined; attempt++) {
+        if (attempt > 1) {
+            LOGW(LOG_NET, "PSP: not in the ad hoc group after 10 s: trying again (%d of 3)", attempt);
+            sceNetAdhocctlDisconnect();
+            sceKernelDelayThread(300000);
+        }
+        rc = sceNetAdhocctlConnect(ADHOC_GROUP);
+        if (rc < 0) return adhoc_fail("sceNetAdhocctlConnect", rc);
+        joined = ctl_join(10000);
     }
-    if (state != 1) return adhoc_fail(net_want ? "joining the ad hoc group (15 s)" : "joining the ad hoc group (cancelled)", state);
+    if (!joined) return adhoc_fail(net_want ? "joining the ad hoc group (3 tries of 10 s)" : "joining the ad hoc group (cancelled)", ctl_state);
+    link_bad_since = 0;
     sceWlanGetEtherAddr(self_mac);
     pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
     if (pdp < 0) return adhoc_fail("sceNetAdhocPdpCreate", pdp);
@@ -850,6 +886,12 @@ static void net_thread(void* arg) {
             net_mem("network down");
             continue;
         }
+        if (net_st == 2) {
+            SceUInt to = 200000;
+            sceKernelWaitSema(net_sema, 1, &to);
+            if (net_want && net_st == 2) link_check();
+            continue;
+        }
         sceKernelWaitSema(net_sema, 1, NULL);
     }
 }
@@ -858,7 +900,7 @@ int plat_net_start(void) {
         net_sema = sceKernelCreateSema("mt_net", 0, 0, 100, NULL);
         if (net_sema < 0 || start_thread("mt_net", net_thread, NULL, 16, NET_PRIO) < 0) return -1;
     }
-    net_tx_err = net_rx_err = 0;
+    net_tx_err = net_rx_err = net_rejoins = 0; net_last_err = 0; ctl_state = -1;
     net_want = 1;
     sceKernelSignalSema(net_sema, 1);
     return 0;
@@ -886,6 +928,14 @@ int plat_net_recv(uint8_t from[6], void* p, int cap) {
         return 0;
     }
     return len;
+}
+const char* plat_net_status(void) {
+    static char b[120];
+    char st[16];
+    if (ctl_state == 1) snprintf(st, sizeof st, "joined"); else snprintf(st, sizeof st, "state %d", ctl_state);
+    snprintf(b, sizeof b, "group %s, radio send errors %u (last %08X), receive errors %u, joined again %u",
+             st, (unsigned)net_tx_err, (unsigned)net_last_err, (unsigned)net_rx_err, (unsigned)net_rejoins);
+    return b;
 }
 void plat_net_stop(void) {
     net_want = 0;

@@ -107,7 +107,7 @@ $(PSP_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) $(RT_FLAGS) $(INCS) -c $< -o $@
 
-$(PSP_OUT)/rt/game.o $(PSP_OUT)/rt/prof.o: $(BUILD_ID_FILE)
+$(PSP_OUT)/rt/game.o $(PSP_OUT)/rt/prof.o $(PSP_OUT)/rt/net.o: $(BUILD_ID_FILE)
 $(PSP_OUT)/rt/xlat_psp.o: src/xlat_psp.S
 	@mkdir -p $(dir $@)
 	$(PSP_CC) -c $< -o $@
@@ -166,7 +166,7 @@ $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
 
-$(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o: $(BUILD_ID_FILE)
+$(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o $(HOST_OUT)/rt/net.o: $(BUILD_ID_FILE)
 # Native float routines: no fused multiply-add (the N64 rounds after every operation).
 $(HOST_OUT)/rt/native_math.o $(PSP_OUT)/rt/native_math.o: RT_FLAGS += -ffp-contract=off -DMT_NATIVE=$(NATIVE)
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h

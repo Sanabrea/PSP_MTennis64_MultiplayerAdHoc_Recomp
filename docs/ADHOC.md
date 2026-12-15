@@ -20,8 +20,12 @@ has run on a PSP yet.
    PSP and controller 2 on the joiner's; from there it is the normal game.
 5. Errors stay in the window with an OK line: "The PSPs have different versions", "Turn on the
    wireless switch", "Wireless play is not available", "Could not connect", "The other PSP left".
-6. If the other PSP leaves or goes silent for 5 s during play, each PSP plays on alone with its own
-   controller (the other side's player idles) until the main menu, where it is controller 1 again.
+6. During play, if one PSP has to wait more than 1 s for the other's input, its picture stays still
+   under the window's box: "Connection interrupted / Waiting for player 2..." (the dots come and
+   go), and goes away when the input comes. After 10 s without a word (or at once if the other PSP
+   says goodbye) both PSPs show "Connection lost / Player 2 left the game." (or "is not answering.")
+   / "Back to the main menu." / OK; after OK each goes back to the game's main menu (as MK64
+   Portable's "host gone"), from a match or from any menu screen, and is controller 1 again there.
 
 The window's text is in English, like the game (USA ROM).
 
@@ -84,34 +88,71 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   a joiner with the same build answers JOIN every 12 VIs, the host gives it a controller (WELCOME)
   and, when every place is taken, the start flag. 4 s of silence before the start: a joiner looks
   again, a host frees the place. A different build: "The PSPs have different versions" (3 s).
-- The start: each side stops its game at its next VI where every game thread waits (snap.h), at
-  least 8 VIs after "Connecting..." so the window shows it. The joiner sends its 1 KB block hashes
-  (4112 blocks: the RAM, the TLB trash page, the cartridge handle); the host sends the blocks that
-  differ, its runtime state (about 7 KB) and the roster. The joiner keeps them apart (blocks from
-  the PSP's free memory, not the 1 MB heap), checks the runtime state before changing anything,
-  copies, checks the whole RAM hash and says READY. A reliable channel carries this: sequence
-  numbers, a window of 32, ACK with a mask of what came out of order, resent after 40 ms; 6 s
-  without an answer fails the start and both PSPs go on as before ("Could not connect").
-- Lockstep: at every poll (even VIs) each PSP reads its own pad for 2 polls later (4 VIs, 67 ms) and
-  sends, every 2-4 VIs, all its inputs some other PSP has not confirmed (up to 64), the round-trip
-  stamps and its last two RAM hashes. A poll is played when every controller's input for it is
-  here, otherwise that VI waits (resending every 4 ms; 5 s of silence ends the session). The host
-  presses A for the first 3 polls so both games enter the mode the host chose.
+- The network comes up when the window opens (joining the PSP's group took 4-8 s in the first PSP
+  test), so it is usually ready by the time Host or Join is chosen; leaving Hosting/Joining keeps it
+  up, closing the window takes it down.
+- The start: the host stops its game at its next VI where every game thread waits (snap.h), at
+  least 8 VIs after "Connecting...", and sends its runtime state (about 7 KB). The joiner keeps
+  playing its own game and, at each VI where its threads all wait, checks that state against its
+  own (snap_check_runtime: the same threads waiting on the same queues at the same native stack
+  depth); at the first VI where it fits (the first PSP test's Mac rerun: a thread on another queue
+  at the host's VI, then 2 VIs later it fit) it stops, sends its 1 KB block hashes (4112 blocks: the
+  RAM, the TLB trash page, the cartridge handle), gets the blocks that differ (about 200 KB from the
+  main menu), copies, checks the whole RAM hash and says READY. Both go on from the host's VI. 600
+  VIs without a fit, or 8 s without a word, fail the start and both PSPs go on as before ("Could
+  not connect"). A reliable channel carries this: sequence numbers, a window of 24 (inside the PSP's
+  32 KB socket buffer), ACK with a mask of what came out of order (an older ACK that arrives late is
+  ignored: read as "everything", it once ended the Mac's jittered start), resent after 1.5 measured
+  round trips + 10 ms (40-400 ms; 10 ms when the radio refused it).
+- Lockstep: at every poll (even VIs) each PSP reads its own pad for some polls later (its input
+  delay) and sends once per poll all its inputs some other PSP has not confirmed (up to 64), how long
+  it has waited for each controller in all, the round-trip stamps and its last two RAM hashes. A
+  poll is played when every controller's input for it is here; otherwise that VI waits, sending its
+  inputs again every 33 ms (once a poll, never faster than in play; MK64 Portable: 50 ms). The first PSP test (round trips 100-160 ms, spikes to 500) waited 1-5 s
+  of every 5 s with 2 polls of delay, and resent every 4 ms, which grew with the waits (1373 packets
+  a window, 2189 refused by the radio before the link died). The input delay now starts at 4 polls
+  (133 ms) and adapts once a second: up one poll (to 6, 200 ms) when the other PSP waited 20 ms or
+  more for this one's input in that second, down one (to 2, 67 ms) after 10 s with almost no wait;
+  a change fills or merges slots so no press is lost. The host presses A for the first 3 polls so
+  both games enter the mode the host chose. A wait over 200 ms starts the real-time pacing again
+  from there (no rush to catch up).
 - Desync check: the RAM hash of every PERF window (300 VIs, the same VIs on both after the start)
   is compared; a difference is one `!E NET DESYNC at VI ...` line.
 - The joiner plays the host's save (the EEPROM is part of the state) and never writes its own
   eeprom.bin for the rest of that run.
+- Every packet is broadcast to the group, as MK64 Portable does on real PSPs; its header names the
+  PSP it is for (FF:FF:FF:FF:FF:FF for everyone), and the others drop it.
 - PSP: group "MTENNIS", PDP port 0x4D54, a thread brings the network up and down (seconds) while
-  the window animates; network stack threads at 0x18 (above the game: FrogGBA); every step logs the
-  free memory. The watchdog does not count a wait for the other PSP as a frozen game.
+  the window animates; joining the group is tried 3 times for 10 s (one try in the first test stayed
+  out for 15 s, the next joined in 4 s). While up, the thread reads the group's state every 200 ms;
+  out of the group for 1 s, it joins again with a new socket (the game shows "waiting" meanwhile).
+  Network stack threads at 0x18 (above the game: FrogGBA); every step logs the free memory; every
+  NET line ends with the group's state and the radio's send/receive errors. The watchdog does not
+  count a wait for the other PSP as a frozen game.
+- The notices are drawn by the CPU: the window's box and font are copied when the window opens (they
+  are not in RAM during a match), composed into an image (lobby_notice), and blended into a copy of
+  the picture on screen, which is shown instead while the game is stopped (gfx_notice; on the Mac,
+  `MT_NOTICE_SHOTS=1` writes each one as notice-<VI>-<n>.png).
+- Back to the main menu (net.c, to_menu_vi), with the game's own ways out found in the recompiled
+  code. The scene loop (0x800C8620, thread 4) runs one scene at a time: the menus (file 0x47 at
+  0x800E8000) or a match of any mode (file 0x56 at 0x800E2000; exhibition, doubles, Ring Shot,
+  Bowser Stage, Piranha Challenge and cup all play in it). In a match, the pause menu's Quit stores 1
+  at 0x80153434 and 1 at the byte 0x80065257 (the screen the menu opens at: the main menu); the
+  match loop sees it at its next frame and returns 0, and the scene loop loads the menu. The menu
+  scene loops until 0x8012C4FC is not 0; 2 makes it return 1, and the scene loop loads it again. The
+  scene in memory is told by its first instruction (j 0x800E805C / j 0x800E2494). Each value is
+  written only while it is 0 and again if a scene's start clears it; nobody's buttons reach the game
+  until the main menu's input code runs (240 VIs later it tries again, 4 times; 30 s at most).
 - Mac: `MT_NET=0..3` (UDP on 127.0.0.1, port `MT_NET_PORT` 47100 + id), `MT_NET_LOSS=%`,
-  `MT_NET_DELAY=ms`, `MT_NET_VANISH=vi`, `MT_NET_BUILD=x` (another version).
+  `MT_NET_DELAY=ms`, `MT_NET_JITTER=ms` (0 to that much more per packet), `MT_NET_VANISH=vi`,
+  `MT_NET_BUILD=x` (another version).
 
 Checked on the Mac (two `mt_host`, different histories up to the window): a whole session into a 2P
 match with every RAM hash and picture identical after the start; the same with 20 % loss and 20 ms
 delay (start 0.7 s, inputs never lost) and paced at real time with 10 % loss and 15 ms delay (round
-trip 50-60 ms, no waits); both silent at VI 6500 (each ends the session after 5 s and plays on); a
-different build (the joiner says so after 3 s, OK goes back).
+trip 50-60 ms, no waits); a different build (the joiner says so after 3 s, OK goes back). One PSP
+silent (`MT_NET_VANISH`) in a match (VI 6000), in Player Select (4400) and 6 VIs after the match's
+code loaded (5182): both say "Connection lost" and are in the main menu 7-11 VIs after OK.
 
 ## Next
 
@@ -119,4 +160,3 @@ different build (the joiner says so after 3 s, OK goes back).
    by side (round trip, waits, no DESYNC), free memory with the network modules loaded.
 2. 3P/4P: the window already opens for them ("Play with 2/3 other PSPs"); the host waits for 2 or
    3 joiners and joiners talk to each other directly for inputs. Not tested yet.
-3. A notice in the match when the other PSP leaves (today only the log says so).

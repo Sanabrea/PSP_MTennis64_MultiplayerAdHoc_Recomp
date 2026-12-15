@@ -210,7 +210,8 @@ void plat_free_tmp(void* p) { free(p); }
 /* ---- ad hoc on the Mac: up to four test instances on one machine, UDP on 127.0.0.1 ----
  * MT_NET=0..3 is this instance (port MT_NET_PORT (47100) + it, address 02:00:00:00:00:id); "everyone"
  * is the other three ports. MT_NET_LOSS=percent drops that share of the packets sent (from a fixed
- * seed), MT_NET_DELAY=ms holds each one that long (WiFi's latency), MT_NET_VANISH=vi: from that VI
+ * seed), MT_NET_DELAY=ms holds each one that long (WiFi's latency), MT_NET_JITTER=ms adds 0 to that
+ * many more to each (the PSPs' round trips spread 10-500 ms), MT_NET_VANISH=vi: from that VI
  * nothing goes out or comes in (a PSP switched off, no goodbye). */
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -218,7 +219,7 @@ void plat_free_tmp(void* p) { free(p); }
 #include <sys/socket.h>
 static int NET_PORT = 47100;
 static uint32_t net_vanish;
-static int net_fd = -1, net_id, net_loss, net_delay;
+static int net_fd = -1, net_id, net_loss, net_delay, net_jitter;
 static uint32_t net_rng = 12345;
 typedef struct { uint64_t at; int port, n; uint8_t d[1500]; } Held;
 static Held held[256];
@@ -241,8 +242,10 @@ static void held_flush(void) {
 }
 static void net_out(int port, const void* p, int n) {
     if (net_loss) { net_rng = net_rng * 1103515245u + 12345u; if ((int)((net_rng >> 16) % 100) < net_loss) return; }
-    if (!net_delay || held_n >= 256 || n > 1500) { udp_out(port, p, n); return; }
-    held[held_n].at = plat_time_us() + (uint64_t)net_delay * 1000u;
+    if ((!net_delay && !net_jitter) || held_n >= 256 || n > 1500) { udp_out(port, p, n); return; }
+    uint32_t extra = 0;
+    if (net_jitter) { net_rng = net_rng * 1103515245u + 12345u; extra = (net_rng >> 8) % (uint32_t)(net_jitter + 1); }
+    held[held_n].at = plat_time_us() + (uint64_t)(net_delay + extra) * 1000u;
     held[held_n].port = port; held[held_n].n = n;
     memcpy(held[held_n].d, p, (size_t)n);
     held_n++;
@@ -253,6 +256,7 @@ int plat_net_start(void) {
     net_id = atoi(e) & 3;
     net_loss = getenv("MT_NET_LOSS") ? atoi(getenv("MT_NET_LOSS")) : 0;
     net_delay = getenv("MT_NET_DELAY") ? atoi(getenv("MT_NET_DELAY")) : 0;
+    net_jitter = getenv("MT_NET_JITTER") ? atoi(getenv("MT_NET_JITTER")) : 0;
     net_rng = 12345u + (uint32_t)net_id;
     if (getenv("MT_NET_PORT")) NET_PORT = atoi(getenv("MT_NET_PORT"));
     net_vanish = getenv("MT_NET_VANISH") ? (uint32_t)atol(getenv("MT_NET_VANISH")) : 0;
@@ -296,6 +300,11 @@ int plat_net_recv(uint8_t from[6], void* p, int cap) {
     uint8_t m[6] = { 2, 0, 0, 0, 0, (uint8_t)id };
     memcpy(from, m, 6);
     return (int)n;
+}
+const char* plat_net_status(void) {
+    static char b[80];
+    snprintf(b, sizeof b, "UDP test, loss %d%%, delay %d ms + up to %d ms", net_loss, net_delay, net_jitter);
+    return b;
 }
 void plat_net_stop(void) {
     if (net_fd >= 0) { held_flush(); close(net_fd); }

@@ -10,6 +10,10 @@ void gfx_note_dma(uint32_t addr, uint32_t bytes);   /* the game thread DMA'd fro
 int  gfx_active(void);                /* the screen belongs to the renderer (no debug text) */
 void gfx_where(char* buf, int n);     /* what the renderer is doing now (the watchdog: another thread) */
 float gfx_cull_x_scale(void);         /* the game's horizontal visibility factor times this: its 4:3 test widened to what is shown */
+/* A notice over the picture on screen while the game is stopped (net.c): img is w x h pixels of
+ * 0xAARRGGBB in the N64 picture's scale, drawn centered as the game's own picture is scaled. */
+void gfx_notice(const uint32_t* img, int w, int h);
+void gfx_notice_off(void);            /* the picture as the game left it */
 
 /* What the renderer is doing (one store per change), sampled every millisecond by the profiling
  * build's sampler (prof.c) to split the renderer's time in the log. */

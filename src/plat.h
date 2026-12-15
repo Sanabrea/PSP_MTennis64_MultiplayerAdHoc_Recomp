@@ -60,6 +60,7 @@ int  plat_net_ready(uint8_t self[6]);        /* 1 ready (self: this PSP's addres
 int  plat_net_send(const uint8_t* to, const void* p, int n);   /* to NULL: everyone in the group */
 int  plat_net_recv(uint8_t from[6], void* p, int cap);         /* one datagram, never waits: its size, 0 if none */
 void plat_net_stop(void);                    /* leave the group */
+const char* plat_net_status(void);          /* the link, for the log: group state, radio errors */
 /* A block for a while (the start of a session), apart from the small C heap; freed after. */
 void* plat_alloc_tmp(uint32_t size, const char* name);
 void plat_free_tmp(void* p);

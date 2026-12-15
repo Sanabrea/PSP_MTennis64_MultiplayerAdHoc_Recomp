@@ -552,6 +552,7 @@ typedef struct {
     recomp_context ctx;
 } ThrRec;
 
+static int sync_state(int st) { return st == ST_RUNNING ? ST_RUNNABLE : st; }
 static uint32_t thr_depth(const Thr* t) { return t->nbase && t->nsp && t->nbase >= t->nsp ? (uint32_t)(t->nbase - t->nsp) : 0; }
 static const char* const kind_names[] = { "", "receive", "send" };
 
@@ -589,7 +590,9 @@ void sched_ser(Ser* s) {
                 if (r->state != ST_DEAD) { ser_fail(s, "thread id %d (0x%08X) does not exist here", (int)r->id, (unsigned)r->addr); return; }
                 continue;
             }
-            if (m->state != r->state || m->wait_mq != r->wait_mq || m->wait_kind != r->wait_kind || m->entry != r->entry ||
+            /* the thread running the scheduler at this VI counts as runnable (sched_sync_normalize):
+             * a joiner checks the host's state at VIs it may not use, without normalizing */
+            if (sync_state(m->state) != sync_state(r->state) || m->wait_mq != r->wait_mq || m->wait_kind != r->wait_kind || m->entry != r->entry ||
                 m->in_spin != r->in_spin || thr_depth(m) != r->depth) {
                 ser_fail(s, "thread id %d is elsewhere here: %s%s %s 0x%08X, %u bytes of stack (there: %s%s %s 0x%08X, %u bytes)", (int)r->id,
                          state_name(m->state), m->in_spin ? " busy-waiting" : "", kind_names[m->wait_kind % 3], (unsigned)m->wait_mq, (unsigned)thr_depth(m),

@@ -64,6 +64,15 @@ uint32_t snap_save_runtime(uint8_t* buf, uint32_t cap) {
     return s.n;
 }
 
+int snap_check_runtime(const uint8_t* buf, uint32_t n, char* why, int why_n) {
+    Ser s = { 0 };
+    s.p = (uint8_t*)buf; s.cap = n; s.load = 2;          /* the checks only: nothing changes */
+    ser_all(&s);
+    if (!s.bad && s.n != n) ser_fail(&s, "%u bytes left over", (unsigned)(n - s.n));
+    if (s.bad) { snprintf(why, (size_t)why_n, "%s", s.why); return -1; }
+    return 0;
+}
+
 int snap_load_runtime(const uint8_t* buf, uint32_t n, char* why, int why_n) {
     Ser s = { 0 };
     s.p = (uint8_t*)buf; s.cap = n; s.load = 2;          /* every check first: nothing changes */

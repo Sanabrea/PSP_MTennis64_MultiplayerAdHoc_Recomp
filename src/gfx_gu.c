@@ -327,6 +327,54 @@ const void* gb_shown(int* stride) {
     return (const void*)(0x44000000u + fb_rel[last_done]);   /* uncached: what the GE wrote */
 }
 
+/* ---------- a notice over the stopped game (net.c) ----------
+ * The picture on screen stays as the game left it: it is copied into one of the two pictures not on
+ * screen (no frame waits and none is being drawn: the game is stopped), the notice is blended into
+ * that copy, and the copy is shown. gb_notice_off shows the game's picture again, before the game
+ * draws its next frame (maybe into the copy). */
+static int nt_on, nt_src, nt_buf;
+static inline uint32_t nt_blend(uint32_t d, uint32_t s) {
+    uint32_t a = s >> 24;
+    if (!a) return d;
+    uint32_t dr = d & 31, dg = d >> 5 & 63, db = d >> 11 & 31;
+    dr = dr << 3 | dr >> 2; dg = dg << 2 | dg >> 4; db = db << 3 | db >> 2;
+    uint32_t r = ((s >> 16 & 255) * a + dr * (255 - a)) / 255, g = ((s >> 8 & 255) * a + dg * (255 - a)) / 255, b = ((s & 255) * a + db * (255 - a)) / 255;
+    return r >> 3 | (g >> 2) << 5 | (b >> 3) << 11;
+}
+void gb_notice(const uint32_t* img, int w, int h, int x0, int y0, int dw, int dh) {
+    if (!frames || dw <= 0 || dh <= 0) return;
+    if (!nt_on) {
+        for (int i = 0; i < 12 && fq_n; i++) sceDisplayWaitVblankStart();   /* the frames waiting go on first */
+        if (fq_n) return;
+        nt_src = fl_on ? fl_shown : last_done;
+        nt_buf = (nt_src + 1) % 3;
+    }
+    uint32_t* src = (uint32_t*)(0x44000000u + fb_rel[nt_src]);
+    uint32_t* dst = (uint32_t*)(0x44000000u + fb_rel[nt_buf]);
+    int ya = nt_on ? y0 : 0, yb = nt_on ? y0 + dh : GB_H;     /* the whole picture once, then the notice's rows */
+    for (int y = ya; y < yb; y++) memcpy(dst + y * (BUF_W / 2), src + y * (BUF_W / 2), GB_W * 2);
+    uint16_t* d16 = (uint16_t*)dst;
+    for (int y = 0; y < dh; y++) {
+        int py = y0 + y;
+        if (py < 0 || py >= GB_H) continue;
+        const uint32_t* row = img + (y * h / dh) * w;
+        uint16_t* out = d16 + py * BUF_W;
+        for (int x = 0; x < dw; x++) {
+            int px = x0 + x;
+            if (px < 0 || px >= GB_W) continue;
+            out[px] = (uint16_t)nt_blend(out[px], row[x * w / dw]);
+        }
+    }
+    sceDisplaySetFrameBuf((void*)dst, BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+    nt_on = 1;
+}
+void gb_notice_off(void) {
+    if (!nt_on) return;
+    nt_on = 0;
+    sceDisplaySetFrameBuf((void*)(0x44000000u + fb_rel[nt_src]), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplayWaitVblankStart();         /* on screen before the game may draw into the copy */
+}
+
 /* ---------- images the GE draws into ---------- */
 
 int gb_target_new(GbTarget* t, int stride, int h, int psm) {

@@ -65,6 +65,10 @@ void gb_fill_depth(int x0, int y0, int x1, int y1, float z);   /* depth z (0 far
 void gb_texture_ready(const void* p, int bytes);  /* the CPU wrote a texture: make it visible to the GPU */
 uint32_t gb_frame(void);                    /* frames presented so far */
 const void* gb_shown(int* stride);      /* the last frame presented (RGBA8888, stride in pixels); NULL before the first */
+/* The picture on screen with img (w x h, 0xAARRGGBB) blended over it, scaled to dw x dh at x0, y0;
+ * the game is stopped (no frame being drawn). gb_notice_off: the picture as it was. */
+void gb_notice(const uint32_t* img, int w, int h, int x0, int y0, int dw, int dh);
+void gb_notice_off(void);
 const void* gb_drawn(int* stride);
 const void* gb_row(const void* p, int n);   /* n pixels from p (of gb_shown/gb_drawn), read at CPU speed */
 int  gb_target_new(GbTarget* t, int stride, int h, int psm);   /* 0: done; the pixels are undefined */

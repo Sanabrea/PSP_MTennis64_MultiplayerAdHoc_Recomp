@@ -11,7 +11,9 @@ enum { NP_OFF, NP_WAIT, NP_CONNECT, NP_ACTIVE, NP_FAIL };
 /* The ad hoc window (lobby.c, game thread) */
 void net_host(int players);              /* wait for players-1 others */
 void net_join(void);                     /* look for a host */
-void net_cancel(void);                   /* back to nothing (before the session's start) */
+void net_prepare(void);                  /* the window opened: the network starts coming up */
+void net_back(void);                     /* from hosting or joining back to the choice (the network stays up) */
+void net_cancel(void);                   /* the window closed: no session, the network goes down */
 int  net_phase(void);                    /* NP_*: what the window shows */
 const char* net_fail_text(void);         /* NP_FAIL: why, one line in the window's font */
 void net_fail_seen(void);                /* the window showed it: NP_OFF */

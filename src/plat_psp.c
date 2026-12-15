@@ -799,6 +799,29 @@ static int adhoc_fail(const char* what, int rc) {
     adhoc_down();
     return -1;
 }
+/* The network stack's threads, once in the group: every thread's name and priority goes to the log,
+ * and those of the stack ("SceNet...") that run at or below the game's priority are put at
+ * NET_PRIO. In the first PSP test the stack's packets waited 300-500 ms in matches while the game
+ * kept the CPU 99% busy: some of its helpers are below the game (FrogGBA Multiplayer WiFi found the
+ * same with its stack threads at 0x18). net.c also sleeps 100 us at every VI of a session for the
+ * ones this cannot see or move (kernel threads). */
+static void net_threads(void) {
+    static SceUID ids[96];
+    int n = 0, moved = 0;
+    if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, 96, &n) < 0) { LOGW(LOG_NET, "PSP: the thread list is not readable"); return; }
+    if (n > 96) n = 96;
+    for (int i = 0; i < n; i++) {
+        SceKernelThreadInfo ti;
+        memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        if (sceKernelReferThreadStatus(ids[i], &ti) < 0) continue;
+        int pr = ti.currentPriority, to = pr;
+        if (!strncmp(ti.name, "SceNet", 6) && pr >= GAME_PRIO && sceKernelChangeThreadPriority(ids[i], NET_PRIO) >= 0) { to = NET_PRIO; moved++; }
+        if (to != pr) LOGI(LOG_NET, "PSP: thread %s: priority 0x%02X -> 0x%02X (above the game's 0x%02X)", ti.name, pr, to, GAME_PRIO);
+        else LOGI(LOG_NET, "PSP: thread %s: priority 0x%02X", ti.name, pr);
+    }
+    LOGI(LOG_NET, "PSP: %d threads seen, %d of the network stack's moved above the game", n, moved);
+}
 static int ctl_join(int ms) {            /* 1 once in the group */
     for (int i = 0; i < ms / 50 && net_want; i++) {
         int st = 0;
@@ -826,6 +849,7 @@ static void link_check(void) {
     int ok = sceNetAdhocctlConnect(ADHOC_GROUP) >= 0 && ctl_join(6000);
     if (ok) pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
     LOGW(LOG_NET, "PSP: joining the ad hoc group again (%u): %s", (unsigned)net_rejoins, ok && pdp >= 0 ? "in it" : "failed");
+    if (ok && pdp >= 0) net_threads();
     link_bad_since = ok && pdp >= 0 ? 0 : plat_time_us();
 }
 static int adhoc_up(void) {
@@ -869,6 +893,7 @@ static int adhoc_up(void) {
     if (pdp < 0) return adhoc_fail("sceNetAdhocPdpCreate", pdp);
     net_mem("network up");
     LOGI(LOG_NET, "PSP: ad hoc group %s joined in %u ms", ADHOC_GROUP, (unsigned)((plat_time_us() - t0) / 1000));
+    net_threads();
     return 0;
 }
 static void net_thread(void* arg) {

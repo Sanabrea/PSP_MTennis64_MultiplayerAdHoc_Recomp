@@ -44,7 +44,14 @@ uint64_t plat_thread_instr(void) { uint64_t c[2] = { 0, 0 }; return thread_selfc
 #else
 uint64_t plat_thread_instr(void) { return plat_thread_cpu_us() * 3000u; }
 #endif
-void plat_sleep_us(uint32_t us) { usleep(us); }
+static __thread int game_thread;          /* a game thread (or the boot one): MT_NET_STARVE's sleeps */
+static void net_stack_run(void);
+void plat_sleep_us(uint32_t us) {
+    if (!game_thread) { usleep(us); return; }
+    net_stack_run();                         /* MT_NET_STARVE: the PSP's network helpers run while the game sleeps */
+    usleep(us);
+    net_stack_run();
+}
 
 struct plat_baton { pthread_mutex_t m; pthread_cond_t c; int v; };
 plat_baton* plat_baton_new(const char* name) {
@@ -68,7 +75,7 @@ void plat_baton_post(plat_baton* b) {
 }
 
 typedef struct { void (*fn)(void*); void* arg; } Start;
-static void* tramp(void* p) { Start s = *(Start*)p; free(p); s.fn(s.arg); return NULL; }
+static void* tramp(void* p) { Start s = *(Start*)p; free(p); game_thread = 1; s.fn(s.arg); return NULL; }
 /* MT_STACKS=1: each thread's stack is filled with a pattern, and at the exit stderr says how much of
  * each was ever used (the PSP's stacks are the game's memory for ad hoc: their real use, measured over
  * whole matches here; the PSP log says it for the PSP). */
@@ -212,7 +219,12 @@ void plat_free_tmp(void* p) { free(p); }
  * is the other three ports. MT_NET_LOSS=percent drops that share of the packets sent (from a fixed
  * seed), MT_NET_DELAY=ms holds each one that long (WiFi's latency), MT_NET_JITTER=ms adds 0 to that
  * many more to each (the PSPs' round trips spread 10-500 ms), MT_NET_VANISH=vi: from that VI
- * nothing goes out or comes in (a PSP switched off, no goodbye). */
+ * nothing goes out or comes in (a PSP switched off, no goodbye).
+ * MT_NET_STARVE=1: the PSP's network stack has helper threads below the game's priority. They run
+ * only while a game thread sleeps, so with the CPU busy (MT_GFX_SLOW=psp) packets wait in the stack
+ * both ways (first PSP test of c6fa368: round trips of 300-500 ms in matches, 99% CPU; FrogGBA saw
+ * the same, 220 ms against 53). Here what is sent waits in `tx_q` and what arrives stays in the
+ * socket until a game thread's plat_sleep_us; plat_net_recv reads only `rx_q`. */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -250,6 +262,39 @@ static void net_out(int port, const void* p, int n) {
     memcpy(held[held_n].d, p, (size_t)n);
     held_n++;
 }
+typedef struct { int port, n; uint8_t d[1500]; } Pkt;
+#define STQ 256
+static Pkt tx_q[STQ], rx_q[STQ];
+static int tx_n, rx_head, rx_n, net_starve;
+static uint8_t rx_from[STQ];
+static int udp_in(uint8_t* id, void* p, int cap) {
+    struct sockaddr_in a;
+    socklen_t al = sizeof a;
+    ssize_t n = recvfrom(net_fd, p, (size_t)cap, 0, (struct sockaddr*)&a, &al);
+    if (n <= 0 || (net_vanish && g_vi_count >= net_vanish)) return 0;
+    int i = ntohs(a.sin_port) - NET_PORT;
+    if (i < 0 || i > 3) return -1;
+    *id = (uint8_t)i;
+    return (int)n;
+}
+static void net_stack_run(void) {
+    if (!net_starve || net_fd < 0) return;
+    for (int i = 0; i < tx_n; i++) net_out(tx_q[i].port, tx_q[i].d, tx_q[i].n);
+    tx_n = 0;
+    held_flush();
+    while (rx_n < STQ) {
+        Pkt* k = &rx_q[(rx_head + rx_n) % STQ];
+        int n = udp_in(&rx_from[(rx_head + rx_n) % STQ], k->d, (int)sizeof k->d);
+        if (n == 0) break;
+        if (n < 0) continue;
+        k->n = n; rx_n++;
+    }
+}
+static void stack_out(int port, const void* p, int n) {
+    if (!net_starve) { net_out(port, p, n); return; }
+    if (tx_n >= STQ || n > 1500) return;     /* the stack's queue is full: the PSP refuses it too */
+    tx_q[tx_n].port = port; tx_q[tx_n].n = n; memcpy(tx_q[tx_n].d, p, (size_t)n); tx_n++;
+}
 int plat_net_start(void) {
     const char* e = getenv("MT_NET");
     if (!e) return -1;
@@ -260,6 +305,8 @@ int plat_net_start(void) {
     net_rng = 12345u + (uint32_t)net_id;
     if (getenv("MT_NET_PORT")) NET_PORT = atoi(getenv("MT_NET_PORT"));
     net_vanish = getenv("MT_NET_VANISH") ? (uint32_t)atol(getenv("MT_NET_VANISH")) : 0;
+    net_starve = getenv("MT_NET_STARVE") ? atoi(getenv("MT_NET_STARVE")) : 0;
+    tx_n = rx_head = rx_n = 0;
     net_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (net_fd < 0) return -1;
     int one = 1;
@@ -284,31 +331,39 @@ int plat_net_send(const uint8_t* to, const void* p, int n) {
     if (net_fd < 0) return -1;
     if (net_vanish && g_vi_count >= net_vanish) return n;
     held_flush();
-    if (to) net_out(NET_PORT + (to[5] & 3), p, n);
-    else for (int i = 0; i < 4; i++) if (i != net_id) net_out(NET_PORT + i, p, n);
+    if (to) stack_out(NET_PORT + (to[5] & 3), p, n);
+    else for (int i = 0; i < 4; i++) if (i != net_id) stack_out(NET_PORT + i, p, n);
     return n;
 }
 int plat_net_recv(uint8_t from[6], void* p, int cap) {
     if (net_fd < 0) return 0;
     held_flush();
-    struct sockaddr_in a;
-    socklen_t al = sizeof a;
-    ssize_t n = recvfrom(net_fd, p, (size_t)cap, 0, (struct sockaddr*)&a, &al);
-    if (n <= 0 || (net_vanish && g_vi_count >= net_vanish)) return 0;
-    int id = ntohs(a.sin_port) - NET_PORT;
-    if (id < 0 || id > 3) return 0;
-    uint8_t m[6] = { 2, 0, 0, 0, 0, (uint8_t)id };
+    uint8_t id = 0;
+    int n;
+    if (net_starve) {
+        if (!rx_n) return 0;
+        Pkt* k = &rx_q[rx_head];
+        id = rx_from[rx_head];
+        n = k->n < cap ? k->n : cap;
+        memcpy(p, k->d, (size_t)n);
+        rx_head = (rx_head + 1) % STQ; rx_n--;
+        if (net_vanish && g_vi_count >= net_vanish) return 0;
+    } else {
+        n = udp_in(&id, p, cap);
+        if (n <= 0) return 0;
+    }
+    uint8_t m[6] = { 2, 0, 0, 0, 0, id };
     memcpy(from, m, 6);
-    return (int)n;
+    return n;
 }
 const char* plat_net_status(void) {
     static char b[80];
-    snprintf(b, sizeof b, "UDP test, loss %d%%, delay %d ms + up to %d ms", net_loss, net_delay, net_jitter);
+    snprintf(b, sizeof b, "UDP test, loss %d%%, delay %d ms + up to %d ms%s", net_loss, net_delay, net_jitter, net_starve ? ", stack runs only while the game sleeps" : "");
     return b;
 }
 void plat_net_stop(void) {
-    if (net_fd >= 0) { held_flush(); close(net_fd); }
-    net_fd = -1; held_n = 0;
+    if (net_fd >= 0) { net_stack_run(); held_flush(); close(net_fd); }
+    net_fd = -1; held_n = 0; tx_n = rx_n = 0;
 }
 
 void plat_sysinfo(void) { LOGI(LOG_BOOT, "host test build, folder %s", dir); }

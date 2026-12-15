@@ -111,8 +111,10 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   inputs again every 33 ms (once a poll, never faster than in play; MK64 Portable: 50 ms). The first PSP test (round trips 100-160 ms, spikes to 500) waited 1-5 s
   of every 5 s with 2 polls of delay, and resent every 4 ms, which grew with the waits (1373 packets
   a window, 2189 refused by the radio before the link died). The input delay now starts at 4 polls
-  (133 ms) and adapts once a second: up one poll (to 6, 200 ms) when the other PSP waited 20 ms or
-  more for this one's input in that second, down one (to 2, 67 ms) after 10 s with almost no wait;
+  (133 ms) and adapts once a second: up one poll (to 6, 200 ms) when the other PSP waited 50 ms or
+  more for this one's input in that second, down one (to 2, 67 ms) after 10 s with less than 20 ms
+  a second (the faster PSP always waits a little for the slower one, and a longer delay does not
+  change that: with 20 ms the Mac's host went to 5 polls while the joiner waited as much as before);
   a change fills or merges slots so no press is lost. The host presses A for the first 3 polls so
   both games enter the mode the host chose. A wait over 200 ms starts the real-time pacing again
   from there (no rush to catch up).
@@ -129,6 +131,19 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   Network stack threads at 0x18 (above the game: FrogGBA); every step logs the free memory; every
   NET line ends with the group's state and the radio's send/receive errors. The watchdog does not
   count a wait for the other PSP as a frozen game.
+- The network stack's CPU. The second PSP test (c6fa368) was still slow: round trips of 300-500 ms
+  in matches (up to 1 s; about 100 in menus), waits of 2.5-3.4 s in every 8 s on both PSPs, input
+  delay stuck at 6 polls, while the game itself took 33.4 ms a frame (99% CPU, no idle time). Some
+  of the stack's helper threads are below the game's priority, so packets moved only while the
+  game slept, mostly while it waited for the other PSP (FrogGBA Multiplayer WiFi: 220 ms against 53,
+  fixed with a 100 us sleep every frame). Now net_yield sleeps 100 us at every VI of a session: at a
+  poll right after the input goes out (then the packets are read again), at the VI between before
+  they are read. The PSP log lists every thread and its priority once in the group, and moves the
+  stack's ("SceNet...") at or below the game's to 0x18; NET lines say the sleeps' total ("network
+  stack's time"). Mac: `MT_NET_STARVE=1` runs the UDP stack only while a game thread sleeps; paced
+  like the PSP (MT_GFX_SLOW=psp) with a clean 10-20 ms radio, c6fa368 gave round trips of 200-275
+  ms, delay 6, waits of 140-1160 ms every 5 s; with the sleeps 100-120 ms, delay 2-4, waits 0-130 ms
+  (0 at most windows), RAM hashes identical.
 - The notices are drawn by the CPU: the window's box and font are copied when the window opens (they
   are not in RAM during a match), composed into an image (lobby_notice), and blended into a copy of
   the picture on screen, which is shown instead while the game is stopped (gfx_notice; on the Mac,
@@ -145,7 +160,7 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   until the main menu's input code runs (240 VIs later it tries again, 4 times; 30 s at most).
 - Mac: `MT_NET=0..3` (UDP on 127.0.0.1, port `MT_NET_PORT` 47100 + id), `MT_NET_LOSS=%`,
   `MT_NET_DELAY=ms`, `MT_NET_JITTER=ms` (0 to that much more per packet), `MT_NET_VANISH=vi`,
-  `MT_NET_BUILD=x` (another version).
+  `MT_NET_BUILD=x` (another version), `MT_NET_STARVE=1` (the stack runs only while the game sleeps).
 
 Checked on the Mac (two `mt_host`, different histories up to the window): a whole session into a 2P
 match with every RAM hash and picture identical after the start; the same with 20 % loss and 20 ms

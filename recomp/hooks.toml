@@ -9,3 +9,14 @@
 func = "func_seg71_800EAC94"
 before_vram = 0x800EAF04
 text = "    { uint32_t mt_lobby_menu(uint8_t* rdram, recomp_context* ctx, uint32_t buttons, uint32_t cursor, uint32_t sp); ctx->r3 = mt_lobby_menu(rdram, ctx, (uint32_t)ctx->r3, (uint32_t)ctx->r19, (uint32_t)ctx->r29); }"
+
+# A game bug the N64 forgives: in a match whose setting at 0x80153424 is 4 (seen in 2P doubles over
+# ad hoc, 2026-12-15), this function only knows 0-3 and indexes its table at 0x80138CB4 with the
+# caller's $s2 (0x80157008 there): the address lands 35 MB away, outside the 4 MB of RDRAM. The N64
+# reads 0 there; the Mac crashed and a PSP reads whatever its memory holds (a crash, or a desync
+# when the two PSPs read different bytes). So: when the four bytes are outside RDRAM, they are 0, as
+# on the N64, and the function goes on where both of its table paths go (L_80115960).
+[[patches.hook]]
+func = "func_seg86_80115740"
+before_vram = 0x8011586C
+text = "    { uint32_t mt_c = MEM_BU(0X5258, 0X80060000) ? (uint32_t)MEM_BU(0X1DD, ctx->r16) : (uint32_t)ctx->r5; uint32_t mt_a = 0X80138CB4u + (uint32_t)ctx->r18 * 24u + mt_c * 4u; if (mt_a - 0X80000000u > 0X400000u - 4u) { MEM_W(0X0, ctx->r17) = 0; MEM_W(0X4, ctx->r17) = 0; MEM_W(0X8, ctx->r17) = 0; MEM_W(0XC, ctx->r17) = 0; goto L_80115960; } }"

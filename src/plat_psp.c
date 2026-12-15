@@ -58,8 +58,22 @@ static int tramp(SceSize args, void* argp) { (void)args; Start* s = (Start*)argp
  * THREAD_STACK_KB in sched.c is kept to what the PSP needs). */
 static struct { SceUID th; int kb; char name[12]; } stk[24];
 static int n_stk;
+/* The game threads' priority: GAME_PRIO, and GAME_PRIO_NET while the network modules are loaded.
+ * The second PSP test's thread list: the WLAN driver's threads (SceWlanMac, SceWlanHal) run at
+ * 0x27 and the ad hoc authentication's (SceNetAdhocAuth) at 0x30, kernel threads a game cannot
+ * move. Below a game that keeps the CPU 99% busy in a match they ran only while it slept: round
+ * trips of 300-500 ms, waits of 1-4 s in every 6-9 s, and a HOME exit that took until the PSP
+ * almost switched itself off (the modules' stop waits for them). With the game under them they run
+ * as soon as a packet comes or goes; nothing else of the system's is between 0x20 and 0x31 (the
+ * battery's thread is at 0x40), and every other thread of this port is above the game anyway. */
+#define GAME_PRIO_NET 0x31
+static SceUID game_th[32];
+static int n_game_th;
+static volatile int game_prio = GAME_PRIO;
+static SceUID last_th;
 static int start_thread(const char* name, void (*fn)(void*), void* arg, int stack_kb, int prio) {
     SceUID th = sceKernelCreateThread(name, tramp, prio, stack_kb * 1024, PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, NULL);
+    last_th = th;
     if (th < 0) { LOGE(LOG_THR, "sceKernelCreateThread(%s, %d KB) failed: %08X (free %u KB)", name, stack_kb, (unsigned)th, (unsigned)(sceKernelMaxFreeMemSize() / 1024)); return -1; }
     if (n_stk < (int)(sizeof(stk) / sizeof(stk[0]))) {
         stk[n_stk].th = th; stk[n_stk].kb = stack_kb;
@@ -70,7 +84,22 @@ static int start_thread(const char* name, void (*fn)(void*), void* arg, int stac
     sceKernelStartThread(th, sizeof(s), &s);   /* the kernel copies s onto the new thread's stack */
     return 0;
 }
-int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_kb) { return start_thread(name, fn, arg, stack_kb, GAME_PRIO); }
+int plat_thread_start(const char* name, void (*fn)(void*), void* arg, int stack_kb) {
+    int p = game_prio;
+    int r = start_thread(name, fn, arg, stack_kb, p);
+    if (r == 0 && n_game_th < (int)(sizeof(game_th) / sizeof(game_th[0]))) {
+        game_th[n_game_th++] = last_th;
+        if (p != game_prio) sceKernelChangeThreadPriority(last_th, game_prio);   /* the net thread changed it meanwhile */
+    }
+    return r;
+}
+static int game_prio_set(int p, SceUID except) {
+    int ok = 0;
+    if (except < 0) game_prio = p;
+    for (int i = 0; i < n_game_th; i++)
+        if (game_th[i] != except && sceKernelChangeThreadPriority(game_th[i], p) >= 0) ok++;
+    return ok;
+}
 void plat_sampler_start(void (*fn)(void*)) { start_thread("mt_prof", fn, NULL, 16, 0x12); }
 
 /* ---- background writer ---- */
@@ -586,15 +615,20 @@ void plat_file_close(plat_file* f) { sceIoClose(f->fd); free(f); }
  * (a ROM read, a log or save write) and keeps the others out, then writes the save and the log
  * and closes the ROM: a thread killed in the middle of Memory Stick I/O can leave the driver
  * stuck until the PSP is restarted. */
+static void net_down_for_exit(int moved);
 static void __attribute__((noreturn)) safe_exit(const char* perf_why, const char* log_why) {
     static volatile int once;
     if (once++) { for (;;) sceKernelSleepThread(); }
     mt_crash_blk.state = 2;             /* exiting: the PSP's own handling again */
     halted = 1;
     me_park();
+    /* The game threads under everything (they still run if nothing else wants the CPU), so the
+     * system's threads the network's and the PSP's stop need are not held up by a busy game. */
+    int moved = game_prio_set(0x70, sceKernelGetThreadId());
     SceUInt timeout = 5000000;
     int locked = io_sema < 0 || sceKernelWaitSema(io_sema, 1, &timeout) >= 0;
     exit_holds_io = 1;
+    net_down_for_exit(moved);
     if (perf_why) perf_final(perf_why);
     if (log_why) log_close(log_why);
     if (locked) {
@@ -805,9 +839,24 @@ static int adhoc_fail(const char* what, int rc) {
  * kept the CPU 99% busy: some of its helpers are below the game (FrogGBA Multiplayer WiFi found the
  * same with its stack threads at 0x18). net.c also sleeps 100 us at every VI of a session for the
  * ones this cannot see or move (kernel threads). */
+static SceUID stack_th[16];
+static int n_stack_th;
+/* The CPU time of the network's threads (WLAN driver, sceNet, ad hoc), in microseconds since they
+ * started: net.c logs it per window. */
+uint32_t plat_net_stack_us(void) {
+    uint32_t us = 0;
+    for (int i = 0; i < n_stack_th; i++) {
+        SceKernelThreadInfo ti;
+        memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        if (sceKernelReferThreadStatus(stack_th[i], &ti) >= 0) us += ti.runClocks.low;
+    }
+    return us;
+}
 static void net_threads(void) {
     static SceUID ids[96];
     int n = 0, moved = 0;
+    n_stack_th = 0;
     if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, 96, &n) < 0) { LOGW(LOG_NET, "PSP: the thread list is not readable"); return; }
     if (n > 96) n = 96;
     for (int i = 0; i < n; i++) {
@@ -816,11 +865,12 @@ static void net_threads(void) {
         ti.size = sizeof ti;
         if (sceKernelReferThreadStatus(ids[i], &ti) < 0) continue;
         int pr = ti.currentPriority, to = pr;
+        if ((!strncmp(ti.name, "SceNet", 6) || !strncmp(ti.name, "SceWlan", 7)) && n_stack_th < 16) stack_th[n_stack_th++] = ids[i];
         if (!strncmp(ti.name, "SceNet", 6) && pr >= GAME_PRIO && sceKernelChangeThreadPriority(ids[i], NET_PRIO) >= 0) { to = NET_PRIO; moved++; }
         if (to != pr) LOGI(LOG_NET, "PSP: thread %s: priority 0x%02X -> 0x%02X (above the game's 0x%02X)", ti.name, pr, to, GAME_PRIO);
         else LOGI(LOG_NET, "PSP: thread %s: priority 0x%02X", ti.name, pr);
     }
-    LOGI(LOG_NET, "PSP: %d threads seen, %d of the network stack's moved above the game", n, moved);
+    LOGI(LOG_NET, "PSP: %d threads seen, %d of the network stack's moved above the game; the game's threads at 0x%02X", n, moved, game_prio);
 }
 static int ctl_join(int ms) {            /* 1 once in the group */
     for (int i = 0; i < ms / 50 && net_want; i++) {
@@ -900,11 +950,20 @@ static void net_thread(void* arg) {
     (void)arg;
     for (;;) {
         int want = net_want;
-        if (want && net_st == 0) { net_st = 1; int r = adhoc_up(); net_st = r < 0 ? r : 2; continue; }
+        if (want && net_st == 0) {
+            int k = game_prio_set(GAME_PRIO_NET, -1);
+            LOGI(LOG_NET, "PSP: the game's %d threads at 0x%02X while the network is up (WLAN driver 0x27, ad hoc auth 0x30)", k, GAME_PRIO_NET);
+            net_st = 1;
+            int r = adhoc_up();
+            if (r < 0) game_prio_set(GAME_PRIO, -1);
+            net_st = r < 0 ? r : 2;
+            continue;
+        }
         if (!want && net_st != 0) {
             uint64_t t0 = plat_time_us();
             net_st = 3;                  /* before the game thread runs again (this thread is above it) */
             adhoc_down();
+            if (!exit_holds_io) game_prio_set(GAME_PRIO, -1);
             net_st = 0;
             LOGI(LOG_NET, "PSP: network down in %u ms (send errors %u, receive errors %u, last %08X)", (unsigned)((plat_time_us() - t0) / 1000),
                  (unsigned)net_tx_err, (unsigned)net_rx_err, (unsigned)net_last_err);
@@ -929,6 +988,17 @@ int plat_net_start(void) {
     net_want = 1;
     sceKernelSignalSema(net_sema, 1);
     return 0;
+}
+/* safe_exit: the network down before the PSP's own stop (it waits for the same threads); the game
+ * threads are already under everything. 3 s at most. */
+static void net_down_for_exit(int moved) {
+    if (net_sema < 0 || net_st == 0) { LOGI(LOG_BOOT, "exit: %d game threads put under the system's", moved); return; }
+    uint64_t t0 = plat_time_us();
+    net_want = 0;
+    sceKernelSignalSema(net_sema, 1);
+    while (net_st != 0 && plat_time_us() - t0 < 3000000) sceKernelDelayThread(10000);
+    LOGI(LOG_BOOT, "exit: %d game threads put under the system's; network %s in %u ms", moved, net_st == 0 ? "down" : "NOT down",
+         (unsigned)((plat_time_us() - t0) / 1000));
 }
 int plat_net_ready(uint8_t self[6]) {
     int st = net_st;

@@ -159,6 +159,7 @@ static void ram_hooks(void) {
         while (w && *w && nwatch < 16) {
             watch[nwatch] = (uint32_t)strtoul(w, NULL, 16) & 0x3FFFFF;
             last[nwatch] = g_rdram[watch[nwatch] ^ 3];
+            LOGI(LOG_EVT, "RAM %08X watched from VI %u: %02X", (unsigned)(watch[nwatch] | 0x80000000u), (unsigned)g_vi_count, (unsigned)last[nwatch]);
             nwatch++;
             w = strchr(w, ',');
             if (w) w++;
@@ -224,7 +225,9 @@ void plat_free_tmp(void* p) { free(p); }
  * only while a game thread sleeps, so with the CPU busy (MT_GFX_SLOW=psp) packets wait in the stack
  * both ways (first PSP test of c6fa368: round trips of 300-500 ms in matches, 99% CPU; FrogGBA saw
  * the same, 220 ms against 53). Here what is sent waits in `tx_q` and what arrives stays in the
- * socket until a game thread's plat_sleep_us; plat_net_recv reads only `rx_q`. */
+ * socket until a game thread's plat_sleep_us; plat_net_recv reads only `rx_q`.
+ * MT_NET_CPU_US=us: the CPU the PSP's network threads take for each packet sent or received (they
+ * run above the game since the game sits at 0x31 with the network up), spent here as busy time. */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -265,7 +268,8 @@ static void net_out(int port, const void* p, int n) {
 typedef struct { int port, n; uint8_t d[1500]; } Pkt;
 #define STQ 256
 static Pkt tx_q[STQ], rx_q[STQ];
-static int tx_n, rx_head, rx_n, net_starve;
+static int tx_n, rx_head, rx_n, net_starve, net_cpu_us;
+static void net_cpu(void) { if (net_cpu_us) { uint64_t t = plat_time_us() + (uint64_t)net_cpu_us; while (plat_time_us() < t) { } } }
 static uint8_t rx_from[STQ];
 static int udp_in(uint8_t* id, void* p, int cap) {
     struct sockaddr_in a;
@@ -306,6 +310,7 @@ int plat_net_start(void) {
     if (getenv("MT_NET_PORT")) NET_PORT = atoi(getenv("MT_NET_PORT"));
     net_vanish = getenv("MT_NET_VANISH") ? (uint32_t)atol(getenv("MT_NET_VANISH")) : 0;
     net_starve = getenv("MT_NET_STARVE") ? atoi(getenv("MT_NET_STARVE")) : 0;
+    net_cpu_us = getenv("MT_NET_CPU_US") ? atoi(getenv("MT_NET_CPU_US")) : 0;
     tx_n = rx_head = rx_n = 0;
     net_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (net_fd < 0) return -1;
@@ -331,6 +336,7 @@ int plat_net_send(const uint8_t* to, const void* p, int n) {
     if (net_fd < 0) return -1;
     if (net_vanish && g_vi_count >= net_vanish) return n;
     held_flush();
+    net_cpu();
     if (to) stack_out(NET_PORT + (to[5] & 3), p, n);
     else for (int i = 0; i < 4; i++) if (i != net_id) stack_out(NET_PORT + i, p, n);
     return n;
@@ -352,13 +358,16 @@ int plat_net_recv(uint8_t from[6], void* p, int cap) {
         n = udp_in(&id, p, cap);
         if (n <= 0) return 0;
     }
+    net_cpu();
     uint8_t m[6] = { 2, 0, 0, 0, 0, id };
     memcpy(from, m, 6);
     return n;
 }
+uint32_t plat_net_stack_us(void) { return 0; }
 const char* plat_net_status(void) {
-    static char b[80];
-    snprintf(b, sizeof b, "UDP test, loss %d%%, delay %d ms + up to %d ms%s", net_loss, net_delay, net_jitter, net_starve ? ", stack runs only while the game sleeps" : "");
+    static char b[140];
+    snprintf(b, sizeof b, "UDP test, loss %d%%, delay %d ms + up to %d ms, %d us CPU a packet%s", net_loss, net_delay, net_jitter, net_cpu_us,
+             net_starve ? ", stack runs only while the game sleeps" : "");
     return b;
 }
 void plat_net_stop(void) {
@@ -391,9 +400,33 @@ void plat_wait_exit(const char* msg) { fprintf(stderr, "FATAL: %s\n", msg); exit
 
 void rt_main(const char* dir);
 
+/* A crash in the game's code (a load outside RDRAM the bounds check let through): the MIPS
+ * registers (recompiled code keeps its context in x19) and the VI, to stderr. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <signal.h>
+#include <sys/ucontext.h>
+static void on_segv(int sig, siginfo_t* si, void* uc_) {
+    ucontext_t* uc = (ucontext_t*)uc_;
+    uint64_t x19 = uc->uc_mcontext->__ss.__x[19];
+    fprintf(stderr, "CRASH signal %d at VI %u: address %p, pc %llx, x19 %llx\n", sig, (unsigned)g_vi_count, si->si_addr,
+            (unsigned long long)uc->uc_mcontext->__ss.__pc, (unsigned long long)x19);
+    const uint32_t* r = (const uint32_t*)(uintptr_t)x19;
+    if (x19 > 0x100000000ull)
+        for (int i = 0; i < 32; i++) fprintf(stderr, "r%d=%08X%s", i, (unsigned)r[i], i % 8 == 7 ? "\n" : " ");
+    const uint32_t* w = (const uint32_t*)g_rdram;
+    fprintf(stderr, "RAM 80153418=%08X 80153424=%08X 800650F8=%08X\n", (unsigned)w[0x153418 / 4], (unsigned)w[0x153424 / 4], (unsigned)w[0x0650F8 / 4]);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
+
 int main(void) {
     dir = getenv("MT_DIR") ? getenv("MT_DIR") : "run-host";
     mkdir(dir, 0755);
+#if defined(__APPLE__) && defined(__aarch64__)
+    { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_segv; sa.sa_flags = SA_SIGINFO;
+      sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); }
+#endif
     unsigned seconds = getenv("MT_SECONDS") ? (unsigned)atoi(getenv("MT_SECONDS")) : 30;
     g_stop_vi = seconds * 60;            /* sched.c ends the run from inside the game loop */
     rt_main(dir);

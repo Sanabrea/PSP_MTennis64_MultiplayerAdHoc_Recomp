@@ -61,6 +61,7 @@ int  plat_net_send(const uint8_t* to, const void* p, int n);   /* to NULL: every
 int  plat_net_recv(uint8_t from[6], void* p, int cap);         /* one datagram, never waits: its size, 0 if none */
 void plat_net_stop(void);                    /* leave the group */
 const char* plat_net_status(void);          /* the link, for the log: group state, radio errors */
+uint32_t plat_net_stack_us(void);           /* CPU time of the system's network threads so far (PSP; 0 on the Mac) */
 /* A block for a while (the start of a session), apart from the small C heap; freed after. */
 void* plat_alloc_tmp(uint32_t size, const char* name);
 void plat_free_tmp(void* p);

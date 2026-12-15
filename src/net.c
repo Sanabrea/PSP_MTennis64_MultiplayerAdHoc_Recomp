@@ -42,9 +42,9 @@
 #define BLK      1024u
 #define SYNC_BYTES (RDRAM_SIZE + 0x4000u) /* the game's RAM, the TLB trash page and the cartridge handle */
 #define NBLK     (SYNC_BYTES / BLK)
-#define D_MIN    2                       /* input delay, in polls (33 ms each) */
+#define D_MIN    3                       /* input delay, in polls (33 ms each): 2 waited ~0.9 s every 5 s on the Mac */
 #define D_MAX    6                       /* 200 ms: more only adds latency (a slower PSP is not made faster by it) */
-#define D_START  4
+#define D_START  3                       /* (PSP-paced, 15-40 ms radio: the renderer's 40-55 ms bursts need the 3rd) */
 #define RING     256                     /* polls of input kept per controller */
 #define WIN      24                      /* reliable messages in flight per PSP (24 x 1.1 KB: inside the PSP's 32 KB buffer) */
 #define MSG_MAX  1100
@@ -53,7 +53,6 @@
 #define RESEND_US    33000u              /* while waiting for an input: ours again once a poll, never more than in play
                                           * (MK64 Portable: 50 ms, "a flood only slows the peer down") */
 #define NOTICE_US    1000000u            /* a wait this long shows "Waiting for the other PSP" */
-#define YIELD_US     100u                /* the network stack's CPU at every VI of a session (net_yield) */
 #define LOST_US      10000000u           /* this long without a word: the session is over */
 #define START_SILENT_US 8000000u         /* the same while the game is copied */
 #define MATCH_VIS    600u                /* the joiner looks this many VIs for a point matching the host's */
@@ -120,7 +119,7 @@ static char start_why[300], match_why[200];
 /* joining */
 static int host_known, other_version; static uint32_t join_vi, wait_vi0;
 /* stats (NET line every PERF window) */
-static struct { uint32_t sent, recv, resent, send_err, waits, inputs, yields; uint64_t wait_us, wait_max, yield_us; uint32_t rtt_sum, rtt_n, rtt_min, rtt_max; } st;
+static struct { uint32_t sent, recv, resent, send_err, waits, inputs, stack0; uint64_t wait_us, wait_max; uint32_t rtt_sum, rtt_n, rtt_min, rtt_max; } st;
 volatile int g_net_waiting;              /* the PSP's watchdog: a wait for the network, not a frozen game */
 /* the picture over a frozen game */
 static uint32_t notice_img[LOBBY_NOTICE_W * LOBBY_NOTICE_H];
@@ -533,20 +532,12 @@ static void handle(const uint8_t* from, const uint8_t* pk, int n) {
         break;
     }
 }
-/* The PSP's network stack has helper threads below the game's priority (the ones sceNetInit and
- * sceNetAdhocctlInit start run above it, at NET_PRIO, but packets still go through others). A match
- * keeps the CPU 99% busy, so they ran only while the game slept, mostly while it waited for the
- * other PSP: the first PSP test of c6fa368 measured round trips of 300-500 ms in matches (up to
- * 1 s; about 100 in menus), waits of 3 s every 8 s on both PSPs, input delay at its 6-poll top.
- * FrogGBA Multiplayer WiFi saw the same on these PSPs (220 ms against 53 with idle time) and fixed
- * it with a 100 us sleep every frame. Here: one sleep at every VI of a session, right after this
- * PSP's input goes out at a poll and before the packets are read at the VI between (host:
- * MT_NET_STARVE=1 runs the UDP stack only while a game thread sleeps, to see it on the Mac). */
-static void net_yield(void) {
-    uint64_t t = now_us();
-    plat_sleep_us(YIELD_US);
-    st.yields++; st.yield_us += now_us() - t;
-}
+/* The PSP's network stack needs its own threads to run: the WLAN driver's (0x27) and the ad hoc
+ * authentication's (0x30) are kernel threads below the game's usual priority, so plat_psp.c puts the
+ * game's threads at 0x31 while the network is up. Before that (c6fa368, 193444c) a match kept the
+ * CPU 99% busy and packets moved only while the game slept: round trips of 300-500 ms, waits of 1-4
+ * s in every 6-9 s; 100 us sleeps at every VI (193444c) cost ~130 ms a window and did not help
+ * enough. Host: MT_NET_STARVE=1 runs the UDP stack only while a game thread sleeps (that old state). */
 
 static void pump(void) {
     if (!net_up) return;
@@ -715,6 +706,7 @@ static void activate(void) {
     for (int s = 0; s < NET_MAX; s++) { for (int k = 0; k < NET_MAX; k++) peers[s].need[k] = p_first + D_START; peers[s].delay = D_START; }
     memset(&st, 0, sizeof st);
     st.rtt_min = ~0u;
+    st.stack0 = plat_net_stack_us();
     stats_vi = s_vi;
     phase = NP_ACTIVE; ended = 0; bye_from = 0;
     lobby_session_started();
@@ -918,34 +910,39 @@ void net_ram_hash(uint32_t vi, uint32_t h) {
 static void stats_line(void) {
     int od = 0;
     for (int s = 0; s < players; s++) if (s != me && peers[s].used) od = peers[s].delay;
-    LOGI(LOG_NET, "VI %u: round trip %u ms (min %u, max %u), input delay %d polls (the other PSP's %d), packets sent %u (refused by the radio %u), received %u, inputs in %u, waits %u (%u ms, longest %u ms), network stack's time %u.%u ms (%u); %s",
+    LOGI(LOG_NET, "VI %u: round trip %u ms (min %u, max %u), input delay %d polls (the other PSP's %d), packets sent %u (refused by the radio %u), received %u, inputs in %u, waits %u (%u ms, longest %u ms), network threads' CPU %u ms; %s",
          (unsigned)g_vi_count, st.rtt_n ? (unsigned)(st.rtt_sum / st.rtt_n / 1000) : 0, st.rtt_n ? (unsigned)(st.rtt_min / 1000) : 0,
          (unsigned)(st.rtt_max / 1000), dly, od, (unsigned)st.sent, (unsigned)st.send_err, (unsigned)st.recv, (unsigned)st.inputs,
-         (unsigned)st.waits, (unsigned)(st.wait_us / 1000), (unsigned)(st.wait_max / 1000), (unsigned)(st.yield_us / 1000),
-         (unsigned)(st.yield_us / 100 % 10), (unsigned)st.yields, plat_net_status());
+         (unsigned)st.waits, (unsigned)(st.wait_us / 1000), (unsigned)(st.wait_max / 1000), (unsigned)((plat_net_stack_us() - st.stack0) / 1000),
+         plat_net_status());
     memset(&st, 0, sizeof st);
     st.rtt_min = ~0u;
+    st.stack0 = plat_net_stack_us();
 }
 
-/* Once a second: the other PSPs' waits for this one's input set its input delay. Up only on 50 ms or
- * more in a second: the faster PSP always waits a little for the slower one (2-3%, both run as fast
- * as they can in a match), and a longer delay does not change that, it only adds lag to the
- * controls (Mac, MT_NET_STARVE run: the host went to 5 polls for waits of ~30 ms a second, the
- * joiner went on waiting as much). Down after 10 s without more than that. */
+/* Once a second: the other PSPs' waits for this one's input set its input delay: up one poll on 20 ms
+ * or more in a second, down one after 10 s with less than 5 ms a second (never under D_MIN). Since a
+ * PSP that waited no longer catches up the lost time (lockstep), the waits left are the radio's and
+ * the renderer's bursts, which a longer delay does cover. */
 static void adapt_delay(void) {
+#ifdef MT_HOST
+    static int fixed = -1;               /* host MT_NET_FIXED_DELAY=n: the delay goes to n polls and stays (experiments) */
+    if (fixed < 0) { const char* e = getenv("MT_NET_FIXED_DELAY"); fixed = e ? atoi(e) : 0; }
+    if (fixed) { if (dly > fixed) dly--; else if (dly < fixed) dly++; return; }
+#endif
     uint32_t w = 0;
     for (int s = 0; s < players; s++) {
         if (s == me || !peers[s].used) continue;
         w += peers[s].waited_for_me - peers[s].waited_seen;
         peers[s].waited_seen = peers[s].waited_for_me;
     }
-    if (w >= 50 && dly < D_MAX) {
+    if (w >= 20 && dly < D_MAX) {
         dly++; quiet = 0;
         LOGI(LOG_NET, "input delay up to %d polls (%d ms): the other PSP waited %u ms for this one's input in the last second", dly, dly * 100 / 3, (unsigned)w);
-    } else if (w < 20) {
+    } else if (w < 5) {
         if (++quiet >= 10 && dly > D_MIN) {
             dly--; quiet = 0;
-            LOGI(LOG_NET, "input delay down to %d polls (%d ms): 10 s with the other PSP waiting less than 20 ms a second", dly, dly * 100 / 3);
+            LOGI(LOG_NET, "input delay down to %d polls (%d ms): 10 s with the other PSP waiting less than 5 ms a second", dly, dly * 100 / 3);
         }
     } else quiet = 0;
 }
@@ -973,8 +970,6 @@ static void lockstep(void) {
         }
     }
     send_input();
-    net_yield();                         /* out now, and what came since the VI before is in */
-    pump();
     uint64_t t0 = 0, last = 0, tprev = 0;
     int dots = -1;
     for (;;) {
@@ -1013,7 +1008,12 @@ static void lockstep(void) {
         st.wait_us += w; if (w > st.wait_max) st.wait_max = w;
         if (notice_on) { notice_off(); LOGI(LOG_NET, "the other PSP answered again after %u ms", (unsigned)(w / 1000)); }
         g_net_waiting = 0;
-        if (w > 200000) sched_repace();  /* a long wait: real time starts again here, no rush to catch up */
+        /* Real time starts again here after any wait, as MK64 Portable does: the PSP that waited does
+         * not catch up the time it lost (it would leave frames undrawn to rush ahead, then wait
+         * again: Mac, PSP-paced with a 15-40 ms radio, the joiner waited 659 ms and showed 65 frames
+         * of 83 every 5 s with this only for waits over 200 ms). The session runs at the slower
+         * PSP's speed; that one hardly waits, so it keeps its own pacing. */
+        if (w >= 1000) sched_repace();
     }
     poll_ready = 1;
     if ((P - p_first) % 30 == 29) adapt_delay();
@@ -1064,7 +1064,6 @@ void session_vi(void) {
         LOGI(LOG_NET, "network up: this PSP is %02X:%02X:%02X:%02X:%02X:%02X", self_mac[0], self_mac[1], self_mac[2], self_mac[3], self_mac[4], self_mac[5]);
     }
     if (phase == NP_ACTIVE) {
-        if (g_vi_count & 1) net_yield();     /* the VI between polls (a poll's own comes after its send) */
         pump();
         if (bye_from) {
             char w[60], l1[32]; snprintf(w, sizeof w, "controller %d's PSP left", bye_from);
@@ -1075,7 +1074,6 @@ void session_vi(void) {
         lockstep();
         return;
     }
-    net_yield();
     pump();
     if (phase != NP_WAIT && phase != NP_CONNECT) return;
     uint32_t vi = g_vi_count;

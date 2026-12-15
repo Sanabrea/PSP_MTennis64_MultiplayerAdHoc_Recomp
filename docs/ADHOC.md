@@ -110,14 +110,15 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   poll is played when every controller's input for it is here; otherwise that VI waits, sending its
   inputs again every 33 ms (once a poll, never faster than in play; MK64 Portable: 50 ms). The first PSP test (round trips 100-160 ms, spikes to 500) waited 1-5 s
   of every 5 s with 2 polls of delay, and resent every 4 ms, which grew with the waits (1373 packets
-  a window, 2189 refused by the radio before the link died). The input delay now starts at 4 polls
-  (133 ms) and adapts once a second: up one poll (to 6, 200 ms) when the other PSP waited 50 ms or
-  more for this one's input in that second, down one (to 2, 67 ms) after 10 s with less than 20 ms
-  a second (the faster PSP always waits a little for the slower one, and a longer delay does not
-  change that: with 20 ms the Mac's host went to 5 polls while the joiner waited as much as before);
-  a change fills or merges slots so no press is lost. The host presses A for the first 3 polls so
-  both games enter the mode the host chose. A wait over 200 ms starts the real-time pacing again
-  from there (no rush to catch up).
+  a window, 2189 refused by the radio before the link died). The input delay starts at 3 polls
+  (100 ms) and adapts once a second: up one poll (to 6, 200 ms) when the other PSP waited 20 ms or
+  more for this one's input in that second, down one (never under 3) after 10 s with less than 5 ms
+  a second; a change fills or merges slots so no press is lost. 2 polls waited ~0.9 s every 5 s on
+  the Mac paced like the PSP with a 15-40 ms radio: the renderer's 40-55 ms bursts need the third.
+  The host presses A for the first 3 polls so both games enter the mode the host chose. After any
+  wait the real-time pacing starts again from there (MK64 Portable does the same): a PSP that
+  catches up the lost time leaves frames undrawn and then waits again (with this only for waits
+  over 200 ms the Mac's joiner waited 659 ms and showed 65 frames of 83 every 5 s).
 - Desync check: the RAM hash of every PERF window (300 VIs, the same VIs on both after the start)
   is compared; a difference is one `!E NET DESYNC at VI ...` line.
 - The joiner plays the host's save (the EEPROM is part of the state) and never writes its own
@@ -132,18 +133,36 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   NET line ends with the group's state and the radio's send/receive errors. The watchdog does not
   count a wait for the other PSP as a frozen game.
 - The network stack's CPU. The second PSP test (c6fa368) was still slow: round trips of 300-500 ms
-  in matches (up to 1 s; about 100 in menus), waits of 2.5-3.4 s in every 8 s on both PSPs, input
-  delay stuck at 6 polls, while the game itself took 33.4 ms a frame (99% CPU, no idle time). Some
-  of the stack's helper threads are below the game's priority, so packets moved only while the
-  game slept, mostly while it waited for the other PSP (FrogGBA Multiplayer WiFi: 220 ms against 53,
-  fixed with a 100 us sleep every frame). Now net_yield sleeps 100 us at every VI of a session: at a
-  poll right after the input goes out (then the packets are read again), at the VI between before
-  they are read. The PSP log lists every thread and its priority once in the group, and moves the
-  stack's ("SceNet...") at or below the game's to 0x18; NET lines say the sleeps' total ("network
-  stack's time"). Mac: `MT_NET_STARVE=1` runs the UDP stack only while a game thread sleeps; paced
-  like the PSP (MT_GFX_SLOW=psp) with a clean 10-20 ms radio, c6fa368 gave round trips of 200-275
-  ms, delay 6, waits of 140-1160 ms every 5 s; with the sleeps 100-120 ms, delay 2-4, waits 0-130 ms
-  (0 at most windows), RAM hashes identical.
+  in matches, waits of 2.5-3.4 s in every 8 s, input delay stuck at 6 polls, the game at 99% CPU.
+  The third (193444c) slept 100 us at every VI of a session (FrogGBA's fix): about the same (round
+  trips 250-500 ms, waits up to 4 s every 6-9 s, 91-142 ms a window in those sleeps), and HOME took
+  until the PSP almost switched itself off. Its thread list says why: the WLAN driver's threads
+  (SceWlanMac, SceWlanHal) run at 0x27 and the ad hoc authentication's (SceNetAdhocAuth) at 0x30,
+  kernel threads a game cannot move, below the game's 0x20. Since then the game's threads go to
+  0x31 while the network modules are loaded (plat_psp.c game_prio_set, from the network thread
+  before the modules load and after they unload) and back to 0x20 after; nothing else of the
+  system's is between 0x20 and 0x31 (the battery's thread is at 0x40) and every other thread of the
+  port is above the game. No sleeps. NET lines give the network threads' CPU in the window
+  (runClocks of every SceNet*/SceWlan* thread). The stack threads at or below the game's priority
+  ("SceNet...") still go to 0x18 when the PSP allows it (it did not for SceNetAdhocAuth).
+- HOME (safe_exit): the game's threads go to 0x70 first (they still run when nothing else wants
+  the CPU), then the network comes down (3 s at most, logged as "exit: ... network down in N ms"),
+  then the log, the save and sceKernelExitGame.
+- Fluidity gate, before any ad hoc EBOOT: `tools/adhoc-sim/run.sh OUT [radio env]` (MODE=doubles
+  for 2 humans + 2 CPUs): two Mac instances paced like the PSP into a 2P match, once with a perfect
+  network ("ref") and once with the PSP's radio as measured (one way 15-40 ms, 3% loss, 250 us of
+  the network threads' CPU a packet, `MT_NET_CPU_US`); the match windows must keep the ref's speed
+  (within 2% and of the mode's single-player standard), 95% of its frames, its share moved at the
+  game's speed (2 points), waits under 1% of the time, no DESYNC. `tools/adhoc-sim/session.py LOG`
+  prints the windows. 2026-12-15: exhibition 5013-5027 ms per 300 VIs, 79-81 frames shown, 97-99%
+  moved, waits 10-15 ms (ref 4993, 82.3); doubles 5022, 65.7, 96-98.5% (single-player doubles
+  standard 5670, 59.4, 95.2%); with a bad radio (25-95 ms, 5% loss, 400 us a packet) 5013, 79.5.
+  `MT_NET_STARVE=1` still models the old state (the stack only while the game sleeps).
+- A game bug the N64 forgives (recomp/hooks.toml): in 2P doubles the match setting at 0x80153424
+  is 4, which func_seg86_80115740 does not know; it then indexes its table with the caller's $s2
+  and reads 35 MB away, outside RDRAM. The N64 reads 0 there; the Mac crashed (both instances, at the
+  same VI) and a PSP would read its own memory (a crash, or a desync). The hook gives 0 as the N64
+  does. Found by the doubles gate.
 - The notices are drawn by the CPU: the window's box and font are copied when the window opens (they
   are not in RAM during a match), composed into an image (lobby_notice), and blended into a copy of
   the picture on screen, which is shown instead while the game is stopped (gfx_notice; on the Mac,
@@ -160,14 +179,19 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
   until the main menu's input code runs (240 VIs later it tries again, 4 times; 30 s at most).
 - Mac: `MT_NET=0..3` (UDP on 127.0.0.1, port `MT_NET_PORT` 47100 + id), `MT_NET_LOSS=%`,
   `MT_NET_DELAY=ms`, `MT_NET_JITTER=ms` (0 to that much more per packet), `MT_NET_VANISH=vi`,
-  `MT_NET_BUILD=x` (another version), `MT_NET_STARVE=1` (the stack runs only while the game sleeps).
+  `MT_NET_BUILD=x` (another version), `MT_NET_STARVE=1` (the stack runs only while the game sleeps),
+  `MT_NET_CPU_US=us` (the PSP's network threads' CPU for each packet, as busy time),
+  `MT_NET_FIXED_DELAY=n` (the input delay held at n polls, for experiments). A crash in the game's
+  code prints its MIPS registers (CRASH ... to stderr).
 
 Checked on the Mac (two `mt_host`, different histories up to the window): a whole session into a 2P
 match with every RAM hash and picture identical after the start; the same with 20 % loss and 20 ms
 delay (start 0.7 s, inputs never lost) and paced at real time with 10 % loss and 15 ms delay (round
 trip 50-60 ms, no waits); a different build (the joiner says so after 3 s, OK goes back). One PSP
 silent (`MT_NET_VANISH`) in a match (VI 6000), in Player Select (4400) and 6 VIs after the match's
-code loaded (5182): both say "Connection lost" and are in the main menu 7-11 VIs after OK.
+code loaded (5182): both say "Connection lost" and are in the main menu 7-11 VIs after OK. Again
+on 2026-12-15 with the game at 0x31 (the host or the joiner silent at 4400, 5182, 6000, 6600): both
+in the main menu 0.1-0.2 s after OK.
 
 ## Next
 

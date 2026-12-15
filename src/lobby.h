@@ -16,5 +16,6 @@ uint16_t lobby_pad(uint16_t raw, int8_t* x, int8_t* y);
 /* The window's display list for this graphics task (gfx.c runs it after the game's), 0 if closed. */
 uint32_t lobby_dl(void);
 int lobby_is_open(void);
+void lobby_session_started(void);       /* net.c: the session runs, the window goes away */
 
 #endif

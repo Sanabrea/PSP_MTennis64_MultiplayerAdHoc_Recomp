@@ -1,7 +1,7 @@
 # Ad hoc play (2 PSPs, one player on each)
 
-Status (2026-12-14): the window and the session's start are done and checked on the Mac; the
-connection between two instances (lockstep) and the PSP's ad hoc network are next. Nothing of this
+Status (2026-12-15): window, session start, lockstep and the PSP's ad hoc transport are written;
+two instances on the Mac play a whole session (into a 2P match) with identical RAM. Nothing of this
 has run on a PSP yet.
 
 ## What the players see
@@ -14,9 +14,14 @@ has run on a PSP yet.
    over 2P-4P alone opens nothing.
 3. Host: "Hosting a 2-player game / Waiting for another PSP..." (the dots come one by one) / Cancel.
    Join: "Joining a game / Looking for a host PSP..." / Cancel.
-4. When the two find each other (next step), the host's game is copied to the joiner (below) and both
-   go on together into the game's own player select, controller 1 on the host's PSP and controller 2
-   on the joiner's; from there it is the normal game.
+4. When the two find each other the window says "Connecting...", the host's game is copied to the
+   joiner (below; about 200 KB from the main menu, under a second) and both go on together into the
+   mode the host chose (Play Mode, then the game's own player select), controller 1 on the host's
+   PSP and controller 2 on the joiner's; from there it is the normal game.
+5. Errors stay in the window with an OK line: "The PSPs have different versions", "Turn on the
+   wireless switch", "Wireless play is not available", "Could not connect", "The other PSP left".
+6. If the other PSP leaves or goes silent for 5 s during play, each PSP plays on alone with its own
+   controller (the other side's player idles) until the main menu, where it is controller 1 again.
 
 The window's text is in English, like the game (USA ROM).
 
@@ -73,17 +78,45 @@ different histories (one slower through the menus, with extra cursor moves), the
 first's state at its own VI, then the same presses on both controllers on both runs into a 2P match:
 every RDRAM hash afterwards identical (17 of 17), pictures identical.
 
+### The connection (src/net.c, plat_net_* in plat_psp.c / plat_host.c)
+
+- Finding each other: the host broadcasts HELLO (session id, build hash, places taken) every 12 VIs;
+  a joiner with the same build answers JOIN every 12 VIs, the host gives it a controller (WELCOME)
+  and, when every place is taken, the start flag. 4 s of silence before the start: a joiner looks
+  again, a host frees the place. A different build: "The PSPs have different versions" (3 s).
+- The start: each side stops its game at its next VI where every game thread waits (snap.h), at
+  least 8 VIs after "Connecting..." so the window shows it. The joiner sends its 1 KB block hashes
+  (4112 blocks: the RAM, the TLB trash page, the cartridge handle); the host sends the blocks that
+  differ, its runtime state (about 7 KB) and the roster. The joiner keeps them apart (blocks from
+  the PSP's free memory, not the 1 MB heap), checks the runtime state before changing anything,
+  copies, checks the whole RAM hash and says READY. A reliable channel carries this: sequence
+  numbers, a window of 32, ACK with a mask of what came out of order, resent after 40 ms; 6 s
+  without an answer fails the start and both PSPs go on as before ("Could not connect").
+- Lockstep: at every poll (even VIs) each PSP reads its own pad for 2 polls later (4 VIs, 67 ms) and
+  sends, every 2-4 VIs, all its inputs some other PSP has not confirmed (up to 64), the round-trip
+  stamps and its last two RAM hashes. A poll is played when every controller's input for it is
+  here, otherwise that VI waits (resending every 4 ms; 5 s of silence ends the session). The host
+  presses A for the first 3 polls so both games enter the mode the host chose.
+- Desync check: the RAM hash of every PERF window (300 VIs, the same VIs on both after the start)
+  is compared; a difference is one `!E NET DESYNC at VI ...` line.
+- The joiner plays the host's save (the EEPROM is part of the state) and never writes its own
+  eeprom.bin for the rest of that run.
+- PSP: group "MTENNIS", PDP port 0x4D54, a thread brings the network up and down (seconds) while
+  the window animates; network stack threads at 0x18 (above the game: FrogGBA); every step logs the
+  free memory. The watchdog does not count a wait for the other PSP as a frozen game.
+- Mac: `MT_NET=0..3` (UDP on 127.0.0.1, port `MT_NET_PORT` 47100 + id), `MT_NET_LOSS=%`,
+  `MT_NET_DELAY=ms`, `MT_NET_VANISH=vi`, `MT_NET_BUILD=x` (another version).
+
+Checked on the Mac (two `mt_host`, different histories up to the window): a whole session into a 2P
+match with every RAM hash and picture identical after the start; the same with 20 % loss and 20 ms
+delay (start 0.7 s, inputs never lost) and paced at real time with 10 % loss and 15 ms delay (round
+trip 50-60 ms, no waits); both silent at VI 6500 (each ends the session after 5 s and plays on); a
+different build (the joiner says so after 3 s, OK goes back).
+
 ## Next
 
-1. Lockstep on the Mac: two `mt_host` processes over UDP on localhost standing in for the PSPs' ad hoc
-   (PDP). Inputs keyed by VI with a delay of about 4 VIs, each packet carrying the oldest
-   unacknowledged inputs as well as the newest (FrogGBA: WiFi loses bursts of 25-30 % for about 2 s),
-   the host's state sent as block hashes plus the blocks that differ, a RAM hash compared every 30
-   frames (DESYNC lines with the differing state), the joiner's EEPROM for the session only (never
-   written to its eeprom.bin), A for controller 1 at the session's first frame so both enter the mode
-   the host chose, NET log lines as planned in LOG.md.
-2. The PSP: pspnet_adhoc PDP, network threads at priority 0x18 (above the game), the build id must
-   match, bounded waits (the other PSP is gone after 4-6 s of silence), the Memory Stick written only
-   from a low-priority thread, about 350 KB more for the network modules (psp-mem).
-3. 3P/4P: the window already opens for them ("Play with 2/3 other PSPs"); the host would wait for 2 or
-   3 joiners. Tested with 2 PSPs first.
+1. Two PSPs: the network up, the start, a few points of a 2P match, the NET lines of both logs side
+   by side (round trip, waits, no DESYNC), free memory with the network modules loaded.
+2. 3P/4P: the window already opens for them ("Play with 2/3 other PSPs"); the host waits for 2 or
+   3 joiners and joiners talk to each other directly for inputs. Not tested yet.
+3. A notice in the match when the other PSP leaves (today only the log says so).

@@ -53,6 +53,17 @@ void plat_audio_report(void);                /* the sound-out line of the PERF r
 void plat_audio_rate(uint32_t hz);
 void plat_audio_push(const uint32_t* frames, uint32_t n);    /* PSP: the thread that puts finished frames on screen (0: started) */
 
+/* Datagrams between PSPs (net.c). PSP: ad hoc PDP in one group (joining it takes a few seconds, on a
+ * thread of its own); Mac: UDP on 127.0.0.1, MT_NET=0..3 says which of four test instances this is. */
+int  plat_net_start(void);                   /* begin: 0, or -1 if there is no network */
+int  plat_net_ready(uint8_t self[6]);        /* 1 ready (self: this PSP's address), 0 not yet, -1 failed, -2 the wireless switch is off */
+int  plat_net_send(const uint8_t* to, const void* p, int n);   /* to NULL: everyone in the group */
+int  plat_net_recv(uint8_t from[6], void* p, int cap);         /* one datagram, never waits: its size, 0 if none */
+void plat_net_stop(void);                    /* leave the group */
+/* A block for a while (the start of a session), apart from the small C heap; freed after. */
+void* plat_alloc_tmp(uint32_t size, const char* name);
+void plat_free_tmp(void* p);
+
 /* Read-only file with positional reads (the ROM). Callers hold plat_io_lock. */
 typedef struct plat_file plat_file;
 plat_file* plat_file_open(const char* path);

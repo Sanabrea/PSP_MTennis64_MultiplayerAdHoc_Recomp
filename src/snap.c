@@ -99,7 +99,7 @@ static void after_sync(const char* what) {
     LOGI(LOG_BOOT, "%s at VI %u", what, (unsigned)g_vi_count);
 }
 
-void session_vi(void) {
+void snap_file_test_vi(void) {
     static int init, save_on, load_on, done;
     static uint32_t save_vi, load_vi;
     static char save_path[512], load_path[512];
@@ -142,6 +142,4 @@ void session_vi(void) {
     LOGI(LOG_BOOT, "state loaded at this run's VI %u", (unsigned)vi0);
     after_sync("now the other run's");
 }
-#else
-void session_vi(void) {}
 #endif

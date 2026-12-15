@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "rt.h"
+#include "net.h"
 #include "lobby.h"
 #include "snap.h"
 #include "gfx.h"
@@ -83,7 +84,8 @@ int vi_is_screen(uint32_t addr, uint32_t bytes) {
 uint32_t vi_shown_fb(void) { return fb_next & 0x1FFFFFFFu; }
 int vi_screens(void) { int n = 0; for (int i = 0; i < 4; i++) n += fb_seen[i] != 0; return n; }
 
-static int eep_pending;
+static int eep_pending, eep_hold;
+void os_eeprom_hold(void) { eep_hold = 1; LOGI(LOG_SAVE, "ad hoc: this PSP plays the host's save; eeprom.bin is not written until the game is restarted"); }
 static uint32_t eep_last_write_vi;
 extern volatile int g_eep_dirty;
 
@@ -93,8 +95,10 @@ void vi_on_retrace(void) {
      * per burst, 0.5 s after the last block, done by the writer thread. */
     if (eep_pending && g_vi_count - eep_last_write_vi >= 30) {
         eep_pending = 0;
-        g_eep_dirty = 1;
-        plat_writer_kick();
+        if (!eep_hold) {
+            g_eep_dirty = 1;
+            plat_writer_kick();
+        }
     }
     if (vi_mq && g_vi_count % (vi_retrace ? vi_retrace : 1) == 0) irq_send(vi_mq, vi_msg);
     event_raise(OS_EVENT_VI);
@@ -256,6 +260,7 @@ static uint16_t pad_buttons[MAXCONT];
 static int8_t pad_x[MAXCONT], pad_y[MAXCONT];
 
 void input_poll(void) {
+    if (net_pads(pad_buttons, pad_x, pad_y)) return;   /* ad hoc: every PSP's controller for this poll */
     uint16_t old = pad_buttons[0];
     pad_buttons[0] = (uint16_t)plat_pad(&pad_x[0], &pad_y[0]);
     pad_buttons[0] = lobby_pad(pad_buttons[0], &pad_x[0], &pad_y[0]);   /* nothing while the ad hoc window is open */

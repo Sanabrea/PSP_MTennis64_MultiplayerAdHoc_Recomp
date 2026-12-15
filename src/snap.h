@@ -40,7 +40,8 @@ void sched_sync_normalize(void);       /* on both machines at that VI, before sa
 uint32_t snap_save_runtime(uint8_t* buf, uint32_t cap);
 int snap_load_runtime(const uint8_t* buf, uint32_t n, char* why, int why_n);
 
-/* Called at every VI, right after the count went up and before the game hears of it. */
-void session_vi(void);
+/* Mac test (MT_SNAP_SAVE / MT_SNAP_LOAD): from session_vi (net.c) at every VI. */
+void snap_file_test_vi(void);
+void os_eeprom_hold(void);             /* a joiner: the session's EEPROM is the host's, never written here */
 
 #endif

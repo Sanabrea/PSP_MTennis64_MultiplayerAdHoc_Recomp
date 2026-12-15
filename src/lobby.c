@@ -21,6 +21,7 @@
 #include <string.h>
 #include "lobby.h"
 #include "log.h"
+#include "net.h"
 
 void func_seg19_802EC008(uint8_t* rdram, recomp_context* ctx);
 
@@ -50,6 +51,8 @@ static int polls_away;                  /* controller polls since the menu last 
 int lobby_is_open(void) { return state != L_CLOSED; }
 
 static void close_window(void);
+static void ui_off(void) { state = L_CLOSED; swallow = 1; }
+void lobby_session_started(void) { ui_off(); }
 
 uint16_t lobby_pad(uint16_t raw, int8_t* x, int8_t* y) {
     raw_now = raw; stick_y = *y;
@@ -83,7 +86,7 @@ static void game_sound(uint8_t* rdram, recomp_context* ctx, uint32_t sp, int id)
     *ctx = saved;
 }
 
-static void close_window(void) { state = L_CLOSED; swallow = 1; }
+static void close_window(void) { net_cancel(); ui_off(); }
 
 static void frame(uint8_t* rdram, recomp_context* ctx, uint32_t sp) {
     uint16_t press = (uint16_t)(raw_now & ~raw_prev);
@@ -93,13 +96,19 @@ static void frame(uint8_t* rdram, recomp_context* ctx, uint32_t sp) {
     if (dir == -1 && stick_dir_prev != -1) press |= BTN_DOWN;
     stick_dir_prev = dir;
     frames++;
+    int np = net_phase();
+    if (state != L_CHOOSE && np == NP_FAIL) {        /* the reason, and OK */
+        if (press & (BTN_A | BTN_B | BTN_START)) { game_sound(rdram, ctx, sp, SND_BACK); net_fail_seen(); state = L_CHOOSE; sel = 0; }
+        return;
+    }
+    if (state != L_CHOOSE && np == NP_CONNECT) return;   /* "Connecting...": the game stops in a moment */
     int last = state == L_CHOOSE ? 2 : 0;           /* lines that can be chosen, from 0 */
     if ((press & BTN_UP) && sel > 0) { sel--; game_sound(rdram, ctx, sp, SND_MOVE); }
     if ((press & BTN_DOWN) && sel < last) { sel++; game_sound(rdram, ctx, sp, SND_MOVE); }
     if (press & BTN_B) {
         game_sound(rdram, ctx, sp, SND_BACK);
         if (state == L_CHOOSE) close_window();
-        else { state = L_CHOOSE; sel = 0; }
+        else { net_cancel(); state = L_CHOOSE; sel = 0; }
         return;
     }
     if (press & (BTN_A | BTN_START)) {
@@ -108,15 +117,19 @@ static void frame(uint8_t* rdram, recomp_context* ctx, uint32_t sp) {
             game_sound(rdram, ctx, sp, SND_OK);
             state = sel == 0 ? L_HOST : L_JOIN; sel = 0; frames = 0;
             LOGI(LOG_BOOT, "ad hoc window: %s a %d-player game", state == L_HOST ? "hosting" : "joining", players);
+            if (state == L_HOST) net_host(players); else net_join();
             return;
         }
         game_sound(rdram, ctx, sp, SND_BACK);       /* "Cancel", the only line of the waiting screens */
+        net_cancel();
         state = L_CHOOSE; sel = 0;
     }
 }
 
 uint32_t mt_lobby_menu(uint8_t* rdram, recomp_context* ctx, uint32_t buttons, uint32_t cursor, uint32_t sp) {
     polls_away = 0;
+    net_menu_seen();
+    if (net_in_session()) return buttons;            /* every PSP's controllers: the game's own menu */
     if (state == L_CLOSED) {
         if (!(buttons & BTN_A) || cursor < 1 || cursor > 3 || !menu_art_here()) return buttons;
         players = (int)cursor + 1;
@@ -213,6 +226,13 @@ uint32_t lobby_dl(void) {
         text(title, y, WHITE);
         static const char* const line[3] = { "Host a game", "Join a game", "Cancel" };
         for (int i = 0; i < 3; i++) text(line[i], y + 22 + 14 * i, i == sel ? YELLOW : DIM);
+    } else if (net_phase() == NP_FAIL) {
+        text(state == L_HOST ? "Hosting a game" : "Joining a game", y, WHITE);
+        text(net_fail_text(), y + 22, DIM);
+        text("OK", y + 50, YELLOW);
+    } else if (net_phase() == NP_CONNECT) {
+        text(state == L_HOST ? "Hosting a game" : "Joining a game", y, WHITE);
+        text("Connecting...", y + 22, DIM);
     } else {
         const char* wait;
         if (state == L_HOST) {

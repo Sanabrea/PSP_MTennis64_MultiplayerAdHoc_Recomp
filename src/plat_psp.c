@@ -8,6 +8,12 @@
 #include <pspsysmem.h>
 #include <pspiofilemgr.h>
 #include <pspaudio.h>
+#include <psputility.h>
+#include <psputility_netmodules.h>
+#include <pspnet.h>
+#include <pspnet_adhoc.h>
+#include <pspnet_adhocctl.h>
+#include <pspwlan.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -481,6 +487,7 @@ static void freeze_screen(const char* l1, const char* l2, const char* l3) {
     pspDebugScreenSetTextColor(0xFFFFFFFF);
     pspDebugScreenPrintf("log.txt may not get this: a photo of this screen tells where it stopped.");
 }
+extern volatile int g_net_waiting;   /* net.c */
 static void watchdog(void* arg) {
     (void)arg;
     uint32_t vi = g_vi_count;
@@ -524,7 +531,7 @@ static void watchdog(void* arg) {
             LOG_N(10, LV_ERROR, LOG_GFX, "the GE did not finish in %u ms: its queue cancelled so the game goes on (%s; renderer: %s)",
                  (unsigned)((t - gs) / 1000), ge, where);
         }
-        if (g_vi_count != vi) { vi = g_vi_count; vi_t = t; told = 0; continue; }
+        if (g_vi_count != vi || g_net_waiting) { vi = g_vi_count; vi_t = t; told = 0; continue; }   /* a wait for the other PSP: net.c's own limits */
         if (!told && t - vi_t > 4000000) {
             told = 1;
             static char where[200];
@@ -733,4 +740,154 @@ int main(int argc, char** argv) {
     rt_main(dir);
     sceKernelSleepThreadCB();
     return 0;
+}
+
+/* ---- blocks for a while (the session's start: net.c), from the memory the heap leaves ---- */
+static struct { void* p; SceUID id; } tmp_blk[16];
+void* plat_alloc_tmp(uint32_t size, const char* name) {
+    for (int i = 0; i < 16; i++) {
+        if (tmp_blk[i].p) continue;
+        SceUID id = sceKernelAllocPartitionMemory(2, name, PSP_SMEM_Low, size + 64, NULL);
+        if (id < 0) {
+            LOGW(LOG_MEM, "%s: %u KB not available (error %08X, largest free block %u KB)", name, (unsigned)(size / 1024),
+                 (unsigned)id, (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+            return NULL;
+        }
+        uint8_t* p = (uint8_t*)(((uintptr_t)sceKernelGetBlockHeadAddr(id) + 63) & ~(uintptr_t)63);
+        memset(p, 0, size);
+        tmp_blk[i].p = p; tmp_blk[i].id = id;
+        return p;
+    }
+    LOGW(LOG_MEM, "%s: no room in the table of blocks", name);
+    return NULL;
+}
+void plat_free_tmp(void* p) {
+    if (!p) return;
+    for (int i = 0; i < 16; i++)
+        if (tmp_blk[i].p == p) { sceKernelFreePartitionMemory(tmp_blk[i].id); tmp_blk[i].p = NULL; return; }
+}
+
+/* ---- ad hoc: one PDP socket in the group "MTENNIS" ----
+ * Joining the group takes seconds, so a thread of its own brings the network up and down while
+ * the game (and the window) go on. Its stack threads run above the game (0x18: FrogGBA, packets
+ * in bursts otherwise). Every step logs the free memory (MK64 Portable did the same). */
+#define ADHOC_PORT  0x4D54           /* "MT" */
+#define ADHOC_GROUP "MTENNIS"
+#define NET_PRIO    0x18
+static volatile int net_want, net_st;   /* net_st: 0 down, 1 going up, 2 up, 3 going down, -1 failed, -2 the switch is off */
+static int pdp = -1, ok_common, ok_adhoc, ok_net, ok_adhocinit, ok_ctl;
+static uint8_t self_mac[6];
+static SceUID net_sema = -1;
+static uint32_t net_tx_err, net_rx_err, net_last_err;
+
+static void net_mem(const char* when) {
+    LOGI(LOG_NET, "PSP: %s: free memory %u KB, largest block %u KB", when, (unsigned)(sceKernelTotalFreeMemSize() / 1024),
+         (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+}
+static void adhoc_down(void) {
+    if (pdp >= 0) { sceNetAdhocPdpDelete(pdp, 0); pdp = -1; }
+    if (ok_ctl) { sceNetAdhocctlDisconnect(); sceNetAdhocctlTerm(); ok_ctl = 0; }
+    if (ok_adhocinit) { sceNetAdhocTerm(); ok_adhocinit = 0; }
+    if (ok_net) { sceNetTerm(); ok_net = 0; }
+    if (ok_adhoc) { sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC); ok_adhoc = 0; }
+    if (ok_common) { sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON); ok_common = 0; }
+}
+static int adhoc_fail(const char* what, int rc) {
+    LOGE(LOG_NET, "PSP: %s failed (%08X)", what, (unsigned)rc);
+    adhoc_down();
+    return -1;
+}
+static int adhoc_up(void) {
+    uint64_t t0 = plat_time_us();
+    net_mem("before the network");
+    if (sceWlanGetSwitchState() != 1) { LOGW(LOG_NET, "PSP: the wireless switch is off"); return -2; }
+    int rc = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
+    if (rc < 0) return adhoc_fail("loading NET_COMMON", rc);
+    ok_common = 1;
+    rc = sceUtilityLoadNetModule(PSP_NET_MODULE_ADHOC);
+    if (rc < 0) return adhoc_fail("loading NET_ADHOC", rc);
+    ok_adhoc = 1;
+    rc = sceNetInit(0x20000, NET_PRIO, 0x1000, NET_PRIO, 0x1000);
+    if (rc < 0) return adhoc_fail("sceNetInit", rc);
+    ok_net = 1;
+    rc = sceNetAdhocInit();
+    if (rc < 0) return adhoc_fail("sceNetAdhocInit", rc);
+    ok_adhocinit = 1;
+    struct productStruct product;
+    memset(&product, 0, sizeof product);
+    memcpy(product.product, "MTENNIS64", 9);
+    rc = sceNetAdhocctlInit(0x2000, NET_PRIO, &product);
+    if (rc < 0) return adhoc_fail("sceNetAdhocctlInit", rc);
+    ok_ctl = 1;
+    rc = sceNetAdhocctlConnect(ADHOC_GROUP);
+    if (rc < 0) return adhoc_fail("sceNetAdhocctlConnect", rc);
+    int state = 0;
+    for (int i = 0; i < 300 && net_want; i++) {          /* 15 s */
+        sceNetAdhocctlGetState(&state);
+        if (state == 1) break;
+        sceKernelDelayThread(50000);
+    }
+    if (state != 1) return adhoc_fail(net_want ? "joining the ad hoc group (15 s)" : "joining the ad hoc group (cancelled)", state);
+    sceWlanGetEtherAddr(self_mac);
+    pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
+    if (pdp < 0) return adhoc_fail("sceNetAdhocPdpCreate", pdp);
+    net_mem("network up");
+    LOGI(LOG_NET, "PSP: ad hoc group %s joined in %u ms", ADHOC_GROUP, (unsigned)((plat_time_us() - t0) / 1000));
+    return 0;
+}
+static void net_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        int want = net_want;
+        if (want && net_st == 0) { net_st = 1; int r = adhoc_up(); net_st = r < 0 ? r : 2; continue; }
+        if (!want && net_st != 0) {
+            uint64_t t0 = plat_time_us();
+            net_st = 3;                  /* before the game thread runs again (this thread is above it) */
+            adhoc_down();
+            net_st = 0;
+            LOGI(LOG_NET, "PSP: network down in %u ms (send errors %u, receive errors %u, last %08X)", (unsigned)((plat_time_us() - t0) / 1000),
+                 (unsigned)net_tx_err, (unsigned)net_rx_err, (unsigned)net_last_err);
+            net_mem("network down");
+            continue;
+        }
+        sceKernelWaitSema(net_sema, 1, NULL);
+    }
+}
+int plat_net_start(void) {
+    if (net_sema < 0) {
+        net_sema = sceKernelCreateSema("mt_net", 0, 0, 100, NULL);
+        if (net_sema < 0 || start_thread("mt_net", net_thread, NULL, 16, NET_PRIO) < 0) return -1;
+    }
+    net_tx_err = net_rx_err = 0;
+    net_want = 1;
+    sceKernelSignalSema(net_sema, 1);
+    return 0;
+}
+int plat_net_ready(uint8_t self[6]) {
+    int st = net_st;
+    if (!net_want) return -1;
+    if (st == 2) { memcpy(self, self_mac, 6); return 1; }
+    return st < 0 ? st : 0;              /* 3: going down, then up again (the thread does both in turn) */
+}
+int plat_net_send(const uint8_t* to, const void* p, int n) {
+    static uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    if (net_st != 2 || pdp < 0) return -1;
+    int rc = sceNetAdhocPdpSend(pdp, to ? (unsigned char*)to : bcast, ADHOC_PORT, (void*)p, (unsigned)n, 0, 1);
+    if (rc < 0) { net_tx_err++; net_last_err = (uint32_t)rc; return -1; }
+    return n;
+}
+int plat_net_recv(uint8_t from[6], void* p, int cap) {
+    if (net_st != 2 || pdp < 0) return 0;
+    unsigned short port = 0;
+    int len = cap;
+    int rc = sceNetAdhocPdpRecv(pdp, from, &port, p, &len, 0, 1);
+    if (rc < 0) {
+        if ((uint32_t)rc != 0x80410709u) { net_rx_err++; net_last_err = (uint32_t)rc; }   /* anything but "nothing yet" */
+        return 0;
+    }
+    return len;
+}
+void plat_net_stop(void) {
+    net_want = 0;
+    if (net_sema >= 0) sceKernelSignalSema(net_sema, 1);
 }

@@ -11,6 +11,7 @@
 #include "rt.h"
 #include "audio.h"
 #include "snap.h"
+#include "net.h"
 
 enum { ST_STOPPED = 1, ST_RUNNABLE = 2, ST_RUNNING = 4, ST_WAITING = 8, ST_DEAD = 0x10 };
 enum { WAIT_NONE, WAIT_RECV, WAIT_SEND };
@@ -214,6 +215,7 @@ static void advance_time(void) {
         slice_start += perf_vi();  /* the PERF report and RDRAM hash are not game CPU time */
         if (cur) TCPU_MARK(cur);
         if (g_stop_vi && g_vi_count >= g_stop_vi) {
+            net_bye();
             perf_final("test length reached");
             log_close("test finished");
             plat_exit(log_errors() ? 2 : 0);

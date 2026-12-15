@@ -37,7 +37,7 @@ else
 GEN_IN   := $(GEN)
 endif
 GEN_C    := $(patsubst $(GEN)/%.c,$(GEN_IN)/%.c,$(GEN_SRCS))
-RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c src/snap.c src/lobby.c
+RT_SRCS  := src/log.c src/rom.c src/overlays.c src/tlb.c src/sched.c src/os.c src/perf.c src/game.c src/trace.c src/prof.c src/gfx.c src/native_math.c src/audio.c src/audio_hle.c src/aout.c src/snap.c src/lobby.c src/net.c
 # The audio microcode, recompiled (rsp/aspMain.cpp, from the ROM: not in git) on src/rsp/librecomp/rsp.hpp.
 ASP_SRC  := $(RECOMP)/rsp/aspMain.cpp
 CXX_FLAGS := -fno-exceptions -fno-rtti -fno-strict-aliasing -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Isrc/rsp -Isrc
@@ -75,7 +75,7 @@ PSP_GEN_OBJS := $(patsubst $(GEN_IN)/%.c,$(PSP_OUT)/gen/%.o,$(GEN_C))
 PSP_RT_OBJS  := $(patsubst src/%.c,$(PSP_OUT)/rt/%.o,$(RT_SRCS) src/plat_psp.c src/gfx_gu.c) $(PSP_OUT)/rt/xlat_psp.o
 PSP_LDFLAGS := -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 \
                $(PSPSDK)/lib/prxexports.o -L$(PSPSDK)/lib -L$(PSPDEV)/psp/lib
-PSP_LIBS := -lpspgu -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lpspaudio -lm
+PSP_LIBS := -lpspnet_adhocctl -lpspnet_adhoc -lpspnet -lpspwlan -lpspgu -lpspdebug -lpspctrl -lpspdisplay -lpspge -lpsppower -lpsputility -lpspaudio -lm
 
 .PHONY: all psp host run-host gen size clean eboot-rom
 all: psp

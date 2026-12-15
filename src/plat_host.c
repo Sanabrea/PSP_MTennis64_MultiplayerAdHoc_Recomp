@@ -204,6 +204,104 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
 /* Controller 2 in a test of a session's start (snap.c): MT_PRESS2, same form. */
 uint32_t plat_pad2(int8_t* sx, int8_t* sy) { return press_at(getenv("MT_PRESS2"), sx, sy); }
 
+void* plat_alloc_tmp(uint32_t size, const char* name) { (void)name; return calloc(1, size); }
+void plat_free_tmp(void* p) { free(p); }
+
+/* ---- ad hoc on the Mac: up to four test instances on one machine, UDP on 127.0.0.1 ----
+ * MT_NET=0..3 is this instance (port MT_NET_PORT (47100) + it, address 02:00:00:00:00:id); "everyone"
+ * is the other three ports. MT_NET_LOSS=percent drops that share of the packets sent (from a fixed
+ * seed), MT_NET_DELAY=ms holds each one that long (WiFi's latency), MT_NET_VANISH=vi: from that VI
+ * nothing goes out or comes in (a PSP switched off, no goodbye). */
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+static int NET_PORT = 47100;
+static uint32_t net_vanish;
+static int net_fd = -1, net_id, net_loss, net_delay;
+static uint32_t net_rng = 12345;
+typedef struct { uint64_t at; int port, n; uint8_t d[1500]; } Held;
+static Held held[256];
+static int held_n;
+
+static void udp_out(int port, const void* p, int n) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(net_fd, p, (size_t)n, 0, (struct sockaddr*)&a, sizeof a);
+}
+static void held_flush(void) {
+    uint64_t t = plat_time_us();
+    int k = 0;
+    for (int i = 0; i < held_n; i++) {
+        if (held[i].at <= t) udp_out(held[i].port, held[i].d, held[i].n);
+        else held[k++] = held[i];
+    }
+    held_n = k;
+}
+static void net_out(int port, const void* p, int n) {
+    if (net_loss) { net_rng = net_rng * 1103515245u + 12345u; if ((int)((net_rng >> 16) % 100) < net_loss) return; }
+    if (!net_delay || held_n >= 256 || n > 1500) { udp_out(port, p, n); return; }
+    held[held_n].at = plat_time_us() + (uint64_t)net_delay * 1000u;
+    held[held_n].port = port; held[held_n].n = n;
+    memcpy(held[held_n].d, p, (size_t)n);
+    held_n++;
+}
+int plat_net_start(void) {
+    const char* e = getenv("MT_NET");
+    if (!e) return -1;
+    net_id = atoi(e) & 3;
+    net_loss = getenv("MT_NET_LOSS") ? atoi(getenv("MT_NET_LOSS")) : 0;
+    net_delay = getenv("MT_NET_DELAY") ? atoi(getenv("MT_NET_DELAY")) : 0;
+    net_rng = 12345u + (uint32_t)net_id;
+    if (getenv("MT_NET_PORT")) NET_PORT = atoi(getenv("MT_NET_PORT"));
+    net_vanish = getenv("MT_NET_VANISH") ? (uint32_t)atol(getenv("MT_NET_VANISH")) : 0;
+    net_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (net_fd < 0) return -1;
+    int one = 1;
+    setsockopt(net_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int big = 1 << 20;
+    setsockopt(net_fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)(NET_PORT + net_id)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(net_fd, (struct sockaddr*)&a, sizeof a) < 0) { close(net_fd); net_fd = -1; return -1; }
+    fcntl(net_fd, F_SETFL, O_NONBLOCK);
+    held_n = 0;
+    return 0;
+}
+int plat_net_ready(uint8_t self[6]) {
+    if (net_fd < 0) return -1;
+    uint8_t m[6] = { 2, 0, 0, 0, 0, (uint8_t)net_id };
+    memcpy(self, m, 6);
+    return 1;
+}
+int plat_net_send(const uint8_t* to, const void* p, int n) {
+    if (net_fd < 0) return -1;
+    if (net_vanish && g_vi_count >= net_vanish) return n;
+    held_flush();
+    if (to) net_out(NET_PORT + (to[5] & 3), p, n);
+    else for (int i = 0; i < 4; i++) if (i != net_id) net_out(NET_PORT + i, p, n);
+    return n;
+}
+int plat_net_recv(uint8_t from[6], void* p, int cap) {
+    if (net_fd < 0) return 0;
+    held_flush();
+    struct sockaddr_in a;
+    socklen_t al = sizeof a;
+    ssize_t n = recvfrom(net_fd, p, (size_t)cap, 0, (struct sockaddr*)&a, &al);
+    if (n <= 0 || (net_vanish && g_vi_count >= net_vanish)) return 0;
+    int id = ntohs(a.sin_port) - NET_PORT;
+    if (id < 0 || id > 3) return 0;
+    uint8_t m[6] = { 2, 0, 0, 0, 0, (uint8_t)id };
+    memcpy(from, m, 6);
+    return (int)n;
+}
+void plat_net_stop(void) {
+    if (net_fd >= 0) { held_flush(); close(net_fd); }
+    net_fd = -1; held_n = 0;
+}
+
 void plat_sysinfo(void) { LOGI(LOG_BOOT, "host test build, folder %s", dir); }
 struct plat_file { FILE* f; };
 plat_file* plat_file_open(const char* path) {

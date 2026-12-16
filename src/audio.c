@@ -458,6 +458,9 @@ static void apply_one(uint32_t seq) {
     uint64_t t0 = plat_time_us();
     if (sim > 0) spin_until(jinfo[seq % NJOB].sim_done);
     uint32_t waited = plat_me_wait(j, sizeof(*j));
+    /* The EBOOT is ending (HOME): the Media Engine has left its jobs, this one may be half done;
+     * nothing of it is used any more (the PSP test of f3e0df0 logged an error per PSP at the exit). */
+    if (plat_me_leaving()) return;
     uint64_t t1 = plat_time_us();
     if (sim > 0) waited = (uint32_t)(t1 - t0);
     if (waited) { win.wait_us += waited; win.waits++; }

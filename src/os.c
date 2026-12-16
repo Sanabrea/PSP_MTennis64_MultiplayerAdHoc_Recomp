@@ -426,3 +426,22 @@ void os_ser(Ser* s) {
 /* How many controllers the game sees (a session: one per PSP). */
 /* Mac tests: MT_PADS=n controllers at boot (1: as before 2026-12-14). */
 void os_session_pads(int n) { n_connected = n < 1 ? 1 : n > MAXCONT ? MAXCONT : n; }
+
+/* include/recomp.h DDIV / DDIVU: a 64-bit division by zero in the game (the N64's results are used). */
+void mt_div0(uint32_t kind) {
+    static uint32_t n;
+    n++;
+    LOG_N(20, LV_INFO, LOG_OS, "the game divided by zero (64-bit %s, call %u) at VI %u: the N64's result (on the PSP this stopped the game before)",
+          kind == 1 ? "signed" : "unsigned", (unsigned)n, (unsigned)g_vi_count);
+}
+#ifdef MT_DIVCHK
+void mt_fdiv0(const char* fn, int line, double a) {
+    static struct { const char* fn; int line; unsigned n; } seen[64];
+    static unsigned ns;
+    unsigned i = 0;
+    while (i < ns && !(seen[i].fn == fn && seen[i].line == line)) i++;
+    if (i == ns) { if (ns == 64) return; seen[ns].fn = fn; seen[ns].line = line; ns++; }
+    if (++seen[i].n > 12) return;
+    LOGW(LOG_OS, "FDIV0 %s line %d divides %g by zero at VI %u (thread T%d, %u times here)", fn, line, a, (unsigned)g_vi_count, sched_current_id(), seen[i].n);
+}
+#endif

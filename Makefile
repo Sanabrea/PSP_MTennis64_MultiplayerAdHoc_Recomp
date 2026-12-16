@@ -196,6 +196,13 @@ host-asan:
 host-memck:
 	$(MAKE) host HOST_OUT=build/host-memck HOST_MEMCK=-DMT_MEMCHECK
 .PHONY: host-memck
+# The game's float divisions by zero, each place logged once (FDIV0 lines; include/recomp.h DIV_S):
+# harmless on the N64 and the Mac (inf), they stopped the PSP while its FPU traps were on (src/plat_psp.c
+# fpu_no_traps). Any build also logs, with MT_FPE=1, every switch of a game thread after an operation the
+# PSP's FPU traps on by default (FPE lines, src/sched.c).
+host-divchk:
+	$(MAKE) host HOST_OUT=build/host-divchk HOST_MEMCK=-DMT_DIVCHK
+.PHONY: host-divchk
 
 # Trace builds: every game function logs its first call and feeds a per-thread ring of recent calls
 # (src/trace.c). Needs the traced code: cd ../MarioTennisRecomp && python tools/make_trace_config.py

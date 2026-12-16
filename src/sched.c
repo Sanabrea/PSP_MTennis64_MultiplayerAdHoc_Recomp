@@ -112,9 +112,42 @@ static void account(void) {
     slice_start = now;
 }
 
+#ifdef MT_HOST
+/* MT_FPE=1 (Mac): the floating-point operations the PSP's FPU traps on (its threads start with the
+ * invalid, divide-by-zero and overflow exceptions on; the N64's games run with only invalid on):
+ * logged per game thread at its next switch, from the sticky flags. */
+#include <fenv.h>
+static int fpe_on = -1;
+void mt_fpe_check(const char* where, int tid) {
+    if (fpe_on < 0) fpe_on = getenv("MT_FPE") != NULL;
+    if (!fpe_on) return;
+    int f = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_INVALID);
+    if (!f) return;
+    LOG_N(200, LV_WARN, LOG_THR, "FPE %s T%d at VI %u:%s%s%s", where, tid, (unsigned)g_vi_count, f & FE_DIVBYZERO ? " divide-by-zero" : "",
+          f & FE_OVERFLOW ? " overflow" : "", f & FE_INVALID ? " invalid" : "");
+    feclearexcept(FE_ALL_EXCEPT);
+}
+#else
+/* The PSP: the same from its FPU's sticky flags (bits 4-6: overflow, divide-by-zero, invalid), read
+ * at each switch of a game thread and around each graphics task (a few cycles). The traps are off
+ * since 2026-12-16 (src/plat_psp.c fpu_no_traps): each line is an operation that stopped the PSP
+ * before, with nothing logged. */
+void mt_fpe_check(const char* where, int tid) {
+    uint32_t f;
+    __asm__ volatile ("cfc1 %0, $31" : "=r"(f));
+    if (!(f & 0x70u)) return;
+    static uint32_t n;
+    n++;
+    LOG_N(20, LV_WARN, LOG_THR, "FPE %s T%d at VI %u:%s%s%s (%u times): the N64's result; with the FPU's traps on, as before 2026-12-16, the PSP stopped here",
+          where, tid, (unsigned)g_vi_count, f & 0x20u ? " divide-by-zero" : "", f & 0x10u ? " overflow" : "", f & 0x40u ? " invalid" : "", (unsigned)n);
+    f &= ~0x7Cu;
+    __asm__ volatile ("ctc1 %0, $31" : : "r"(f));
+}
+#endif
 static void switch_to(Thr* n) {
     if (n == cur) { if (n->state != ST_RUNNING) set_state(n, ST_RUNNING); return; }   /* (after sched_sync_normalize) */
     Thr* prev = cur;
+    mt_fpe_check("game", prev ? prev->id : -1);
     account();
     if (prev && prev->state == ST_RUNNING) set_state(prev, ST_RUNNABLE);
     cur = n;

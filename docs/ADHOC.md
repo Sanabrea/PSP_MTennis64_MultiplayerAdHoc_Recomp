@@ -254,6 +254,39 @@ in the main menu 0.1-0.2 s after OK.
   standard; Ring Shot singles and doubles below the one-PSP scene's standard by their content (same
   numbers with a perfect network); one PSP vanishing in a match, either way: lost notice, main menu.
 
+## 2026-12-16: the freezes in doubles were the PSP's FPU traps
+
+- The PSP test of f3e0df0: 2P Ring Shot doubles, both PSPs stopped and switched off in the same
+  second, ~9 s into the fourth match, with the same RAM hash at the last window and nothing logged
+  (no CRASH line, no watchdog line). The same game state on both: a cause in the game, not the radio.
+  The freezes since the first builds were the same (a1fab7b Ring Shot, c71bcea cup doubles, c311852
+  Bowser doubles, 82702ad Ring Shot doubles).
+- The PSP starts every thread with the FPU's overflow, divide-by-zero and invalid-operation traps on
+  (FCR31 0x00000E00, PPSSPP's thread reset has the same value); the N64's games run with the invalid
+  one only (libultra: FS | EV). Mario Tennis divides floats by zero: func_seg86_800F02B4 (the players'
+  update) slows an object down by friction and divides by sqrt(vx^2 + vz^2), which underflows to 0
+  once the speed is ~1e-20 (the Mac: 1/0 at swings in Ring Shot, -7e-26/0 every frame for 2 s in the
+  `quit` scene's second match). The N64 and the Mac go on with inf; the PSP stopped. Four players slow
+  down more often than two: doubles.
+- Now src/plat_psp.c fpu_no_traps() turns the traps off at the start of every thread of the port
+  (mt_me.prx did it on the Media Engine already); boot logs `FPU: threads start with FCR31 ...`, and
+  `THR FPE ... divide-by-zero` each time (20 lines at most) the game does what stopped the PSP before.
+  64-bit divisions by zero (libultra's __ll_div etc.) get the N64's results too: the PSP's libgcc
+  stops at a `break` there (none seen on the Mac). The Mac finds them: `make host-divchk` (FDIV0 lines,
+  each place once) and MT_FPE=1 on any build (FPE lines). Neither misaligned accesses (a host built
+  with -fsanitize=alignment) nor ASan/UBSan in 2P doubles with a lossy network found anything.
+- The HOME exit's `audio task ... did not write ...` error (both PSPs, f3e0df0): the Media Engine had
+  left its jobs; such a job is no longer checked or applied.
+- Gates on this build: mac-check, psp-sim (every scene at the standard), psp-mem with the relocation
+  pairs, the vertex loop as before (122 instructions), ad hoc exhibition, doubles, Bowser, Bowser
+  doubles at the standard (one at a time: two heavy pairs at once on the Mac slowed both), Ring Shot
+  singles and doubles below the one-PSP scene by their content as with f3e0df0 (the radio run as fast
+  as the perfect network or faster); one PSP silent in a match, in Player Select and as the match
+  loads, host or joiner: both show the lost notice and are in the main menu after OK.
+- mt_me.prx: the firmware refuses a user-mode EBOOT both ways from inside the EBOOT
+  (sceKernelLoadModuleByID 80020146, from memory 80020149), so the EBOOT writes it next to itself
+  the first time and loads it from there: still one file to copy.
+
 ## Next
 
 1. Two PSPs: the network up, the start, a few points of a 2P match, the NET lines of both logs side

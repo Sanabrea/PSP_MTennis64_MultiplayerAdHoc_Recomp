@@ -4612,7 +4612,11 @@ static void reset_rsp(void) {
     update_proj();
 }
 
-void gfx_run_task(uint32_t task) {
+/* The floating-point operations the PSP's FPU traps on, by default (src/sched.c mt_fpe_check) */
+void mt_fpe_check(const char* where, int tid);
+static void gfx_run_task_body(uint32_t task);
+void gfx_run_task(uint32_t task) { mt_fpe_check("game", sched_current_id()); gfx_run_task_body(task); mt_fpe_check("renderer", sched_current_id()); }
+static void gfx_run_task_body(uint32_t task) {
     if (init_failed) return;
     g_gfx_phase = GPH_TASK;
     gi_dma_check();

@@ -474,6 +474,7 @@ void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
     me_last = (uint32_t)(plat_time_us() - t0);
 }
 uint32_t plat_me_wait(void* arg, uint32_t size) { (void)arg; (void)size; return 0; }
+int plat_me_leaving(void) { return 0; }
 int plat_me_poll(void* arg, uint32_t size) { (void)arg; (void)size; return 1; }
 uint32_t plat_me_last_us(void) { return me_last; }
 uint32_t plat_me_ticks_per_ms(void) { return 0; }

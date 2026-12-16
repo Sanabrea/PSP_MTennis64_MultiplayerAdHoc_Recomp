@@ -52,8 +52,23 @@ plat_baton* plat_baton_new(const char* name) {
 void plat_baton_wait(plat_baton* b) { sceKernelWaitSema(b->sema, 1, NULL); }
 void plat_baton_post(plat_baton* b) { sceKernelSignalSema(b->sema, 1); }
 
+/* The PSP starts every thread with the FPU's overflow, divide-by-zero and invalid-operation traps
+ * on (FCR31 0x00000E00, as PPSSPP's thread reset has it); the N64's games run with the invalid
+ * one only, and Mario Tennis does divide floats by zero (the Mac logs where: make host-divchk). On
+ * the PSP such a division stopped the console then and there with nothing logged, both PSPs of an
+ * ad hoc game at once (the same game, the same division): the Ring Shot / doubles freezes since
+ * the first builds. Off in every thread of the port, as on the Media Engine (mek.c): the results
+ * are the N64's and the Mac's (inf), so the two PSPs and the Mac stay the same. */
+static uint32_t fcr31_seen = 0xFFFFFFFFu;
+static void fpu_no_traps(void) {
+    uint32_t f;
+    __asm__ volatile ("cfc1 %0, $31" : "=r"(f));
+    if (fcr31_seen == 0xFFFFFFFFu) fcr31_seen = f;
+    f &= ~0x0003FF80u;                       /* enables (bits 7-11) and causes (12-17); rounding, flush kept */
+    __asm__ volatile ("ctc1 %0, $31" : : "r"(f));
+}
 typedef struct { void (*fn)(void*); void* arg; } Start;
-static int tramp(SceSize args, void* argp) { (void)args; Start* s = (Start*)argp; s->fn(s->arg); return 0; }
+static int tramp(SceSize args, void* argp) { (void)args; Start* s = (Start*)argp; fpu_no_traps(); s->fn(s->arg); return 0; }
 
 /* The threads made here and their stacks (the watchdog logs how much of each was ever used, so
  * THREAD_STACK_KB in sched.c is kept to what the PSP needs). */
@@ -270,6 +285,7 @@ void plat_me_start(void (*fn)(void*), void* arg, uint32_t size) {
 }
 /* Also after the Media Engine was given up: a job queued before then is finished here (by the
  * main CPU if the Media Engine did not finish it). */
+int plat_me_leaving(void) { return me_parking; }
 uint32_t plat_me_wait(void* arg, uint32_t size) {
     (void)size;
     for (uint32_t s = me_seq; (int32_t)(s - me_finished) > 0; s--)
@@ -747,6 +763,9 @@ uint32_t plat_pad(int8_t* sx, int8_t* sy) {
 void plat_sysinfo(void) {
     LOGI(LOG_BOOT, "PSP firmware 0x%08X, CPU %d MHz, bus %d MHz, battery %d%%", (unsigned)sceKernelDevkitVersion(),
          scePowerGetCpuClockFrequencyInt(), scePowerGetBusClockFrequencyInt(), scePowerGetBatteryLifePercent());
+    LOGI(LOG_BOOT, "FPU: threads start with FCR31 %08X (exception traps on:%s%s%s%s%s): off in every thread of the port, as on the N64 for these",
+         (unsigned)fcr31_seen, fcr31_seen & 0x800 ? " invalid" : "", fcr31_seen & 0x400 ? " divide-by-zero" : "", fcr31_seen & 0x200 ? " overflow" : "",
+         fcr31_seen & 0x100 ? " underflow" : "", fcr31_seen & 0x80 ? " inexact" : "");
     plat_mem_log("at start");
     LOGI(LOG_BOOT, "folder %s, EBOOT %s", dir, eboot);
 }
@@ -816,6 +835,7 @@ static int cb_thread(SceSize args, void* argp) {
 void rt_main(const char* dir);
 
 int main(int argc, char** argv) {
+    fpu_no_traps();
     if (argc > 0 && argv[0]) {
         snprintf(eboot, sizeof(eboot), "%s", argv[0]);
         snprintf(dir, sizeof(dir), "%s", argv[0]);

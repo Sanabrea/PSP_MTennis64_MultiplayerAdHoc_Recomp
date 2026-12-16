@@ -863,6 +863,21 @@ to the end without a report. Intermittent, PSP-only, and nothing is left to read
 Now the watchdog also writes its line on the screen over the last picture (freeze_screen), with
 the Media Engine's jobs done of started: text on the screen = the PSP still ran; none = it stopped.
 
+## The PSP stops with nothing logged: the FPU's traps (2026-12-16)
+
+The freezes that stopped and switched off the PSP with nothing logged (a1fab7b Ring Shot, c71bcea cup
+doubles, c311852 Bowser doubles, 82702ad and f3e0df0 2P Ring Shot doubles: both PSPs in the same
+second, same RAM hash) were most likely the FPU: the PSP gives each new thread FCR31 0x00000E00
+(overflow, divide-by-zero and invalid traps on), the N64's libultra only invalid. The game divides
+floats by zero in func_seg86_800F02B4 (`make host-divchk` names the line: 1/|v| and dot/|d| once the
+squares of a slowed-down speed underflow; Ring Shot swings, a match's players slowing down), which
+is inf on the N64 and the Mac and stopped the PSP. src/plat_psp.c `fpu_no_traps()` now clears the
+enables in every thread (and main), as mt_me.prx does on the Media Engine; the boot line says what
+the PSP started with, and `THR FPE` lines show each such operation. 64-bit divisions by zero
+(DDIV/DDIVU) give the N64's results instead of libgcc's `break 7`. None of this shows on the Mac
+without `make host-divchk` or MT_FPE=1: ASan, UBSan, alignment, memck and lossy-network 2P runs were
+clean. Details: docs/ADHOC.md.
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

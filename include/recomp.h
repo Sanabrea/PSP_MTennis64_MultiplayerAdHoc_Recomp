@@ -54,13 +54,19 @@ static inline void DMULT(int64_t a, int64_t b, int64_t* lo64, int64_t* hi64) {
     *hi64 = (int64_t)hi;
 }
 
+/* 64-bit division (libultra's __ll_div, __ll_rem, __ull_div, __ull_rem use it) with the N64's
+ * results for a zero divisor, as MT_DIV32: the N64 goes on; the PSP's libgcc division stops the
+ * thread at a break instruction (the game was lost, no log line) and the Mac's gives 0. */
+void mt_div0(uint32_t kind);
 static inline void DDIV(int64_t a, int64_t b, int64_t* quot, int64_t* rem) {
+    if (b == 0) { mt_div0(1); *quot = a >= 0 ? -1 : 1; *rem = a; return; }
     int overflow = ((uint64_t)a == 0x8000000000000000ull) && (b == -1ll);
     *quot = overflow ? a : (a / b);
     *rem = overflow ? 0 : (a % b);
 }
 
 static inline void DDIVU(uint64_t a, uint64_t b, uint64_t* quot, uint64_t* rem) {
+    if (b == 0) { mt_div0(2); *quot = ~0ull; *rem = a; return; }
     *quot = a / b;
     *rem = a % b;
 }
@@ -421,11 +427,18 @@ static inline void set_cop1_cs(uint32_t val) {
 #define MUL_D(val1, val2) \
     ((val1) * (val2))
 
+#ifdef MT_DIVCHK
+/* make host-divchk (Mac): each place in the game that divides a float by zero, logged (FDIV0 lines) */
+void mt_fdiv0(const char* fn, int line, double a);
+#define DIV_S(val1, val2) ((val2) == 0.0f ? (mt_fdiv0(__func__, __LINE__, (val1)), (val1) / (val2)) : (val1) / (val2))
+#define DIV_D(val1, val2) ((val2) == 0.0 ? (mt_fdiv0(__func__, __LINE__, (val1)), (val1) / (val2)) : (val1) / (val2))
+#else
 #define DIV_S(val1, val2) \
     ((val1) / (val2))
 
 #define DIV_D(val1, val2) \
     ((val1) / (val2))
+#endif
 
 #define CVT_S_W(val) \
     ((float)((int32_t)(val)))

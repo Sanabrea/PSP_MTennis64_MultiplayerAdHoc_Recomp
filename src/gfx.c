@@ -218,7 +218,7 @@ static struct {
     uint32_t tasks, cmds, vtx, tris, culled, rejected, clipped, offscreen, rects, tex_decoded, tex_hits,
              past_end, off_tris, tex_bytes_peak, tex_frame_peak, tex_frame_new, ring_bytes, ring_waits, tex_ring, arena_full, dl_depth, bad_cmd, frames, batches, menu_frames, arena_peak, color_full,
              off_rects, off_px, off_reads, under, under_missed, under_memo, rb_px, scr_rows, scr_fills, depth_fills, off_idle_rects, vtx_hidden, vtx_wait, vtx_late, stale_tris, wide_rects, pass2_tris, pass2_skipped,
-             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2, gi_scis_clamped, gi_mirror;
+             gi_tris, gi_rects, gi_loads, gi_tex, gi_spills, gi_alias_fills, gi_zfills, gi_fills_noted, scr_waits, gi_dma_drops, gi_ram_reads, gi_ram_rows, tl_sampled, tl_hashed, tl_stale, tmem_wrap_rects, tmem_rows_skipped, gi_ram_again, gi_spill_rows, skipped, skipped2, skipped_alone, gi_scis_clamped, gi_mirror;
     uint32_t scr_other, scr_other_rows;   /* copies of another screen whose last picture holds a different N64 frame */
     uint32_t mo_n, mo_even, mo_fast, mo_slow, mo_lat_max;
     uint64_t us, skip_us, mo_lat;
@@ -591,7 +591,9 @@ static uint32_t tex_frame_bytes, tex_frame_no;   /* textures used by the frame b
  * 480 KB of textures, so every later texture went missing; and strip-loaded images were decoded
  * at their 1024x256 tile size, see get_texture). Every texture is a power of two of bytes
  * (power-of-two sides, 4 bytes a texel), so a buddy allocator fits them without waste. */
-#define POOL_ORDER 21
+#ifndef POOL_ORDER
+#define POOL_ORDER 21                       /* 2 MiB (smaller only in a test build: the full-cache fallback) */
+#endif
 #define MIN_ORDER 8                               /* 256 bytes: an 8x8 texture */
 static uint8_t* pool;
 static int32_t pool_head[POOL_ORDER + 1];         /* first free block of each size (offset), -1: none */
@@ -967,9 +969,27 @@ static int get_texture(int ti, int white_rgb, int for_rect, TexUse* u) {
         if (!e || !px) {
             if (px) pool_release(px, bytes);
             free(e);
-            LOG_N(5, LV_ERROR, LOG_GFX, "no room for a %dx%d texture (cache %u KB in use by this frame)", pw, ph, (unsigned)(tex_total >> 10));
-            PHASE_END();
-            return 0;
+            /* No free block that big: the cache's small textures that this frame draws are spread over
+             * all of it (PSP test of 82702ad: a 512x128 picture of a 2P screen, 503 KB of the 2 MB in
+             * use, not drawn). This frame's area instead: decoded again each frame it is drawn. */
+            px = ring_alloc(bytes);
+            if (!px) {
+                LOG_N(5, LV_ERROR, LOG_GFX, "no room for a %dx%d texture (cache %u KB in use by this frame)", pw, ph, (unsigned)(tex_total >> 10));
+                PHASE_END();
+                return 0;
+            }
+            LOG_N(5, LV_INFO, LOG_GFX, "no free block for a %dx%d texture in the cache (%u KB in use, spread): drawn from this frame's area",
+                  pw, ph, (unsigned)(tex_total >> 10));
+            e = &ring_ent[ring_n++];
+            memset(e, 0, sizeof(*e));
+            e->px = px; e->w = pw; e->h = ph; e->psm = psm; e->bytes = bytes; e->used = gb_frame();
+            g_gfx_phase = GPH_DECODE;
+            tmem_sync_all();
+            tex_decode(t, px, psm, pw, ph, w, h, dw, dh, clamp_s, clamp_t, mir_s, mir_t, white_rgb);
+            gb_texture_ready(px, (int)bytes);
+            st.tex_ring++;
+            g_gfx_phase = GPH_TEX;
+            goto memo;
         }
         g_gfx_phase = GPH_DECODE;
         tmem_sync_all();
@@ -1868,8 +1888,11 @@ static void scr_other_note(uint32_t src) {
  * strips the game copies every frame into its 32x32 sample of the screen (128 a frame in every
  * match) are only recorded, each covered by the next (the screen's RAM is never written, and what
  * is still recorded is done by the end of the task, as for any load). */
+static int fs_mute, fs_partial;         /* a task drawn for its new images alone: the rest left undrawn (fs_safe) */
+static int fs_isnew(uint32_t key);
+static int fs_issrc(uint32_t key);
 static int draws_dropped(void) {
-    return !on_screen && (!gi_cur || gi_cur_idle()) && (!off_img || off_img->skip || off_img->idle);
+    return fs_mute || (!on_screen && (!gi_cur || gi_cur_idle()) && (!off_img || off_img->skip || off_img->idle));
 }
 static const void* rb_px;               /* the picture read (gb_picture_psm's format); NULL: no readback for this load */
 static int rb_stride;
@@ -1878,7 +1901,7 @@ static int rb_begin(uint32_t src) {
     rb_px = NULL;
     if (!screen_load(src & PMASK) || timg.siz != 2) return 0;
     /* only for a draw that will happen: into an image drawn here, or a copy onto the screen */
-    if (on_screen ? timg.addr == cimg.addr : draws_dropped()) return 0;
+    if (fs_mute || (on_screen ? timg.addr == cimg.addr : draws_dropped())) return 0;
     int i = scr_slot(cur_scr);
     if (i >= 0 && (src & PMASK) >= scr_lo[i] && (src & PMASK) < scr_hi[i]) {
         flush_batch();
@@ -4005,6 +4028,7 @@ static void set_cimg_body(uint32_t w0, uint32_t w1) {
     }
 #endif
     cimg.fmt = (w0 >> 21) & 7; cimg.siz = (w0 >> 19) & 3; cimg.width = (w0 & 0xFFF) + 1; cimg.addr = segaddr(w1);
+    if (fs_partial) { uint32_t k = cimg.addr | (cimg.width & 0x3FF) << 22; fs_mute = !fs_isnew(k) && !fs_issrc(k); }
     on_screen = target_on_screen(cimg.addr, cimg.width, cimg.siz, zimg);
     if (!on_screen && cimg.addr != zimg) fs_note(cimg.addr | (cimg.width & 0x3FF) << 22);
     if (on_screen && cimg.siz == 2) off_note_screen(cimg.addr, cimg.width, cimg.width * 2 * (uint32_t)(n64_h < 240 ? n64_h : 240));
@@ -4064,7 +4088,7 @@ static void run_dl(uint32_t pc) {
         case 0x00: break;                                               /* G_NOOP */
         case 0x01: {                                                    /* G_VTX */
             int n = (w0 >> 12) & 0xFF, end = (w0 >> 1) & 0x7F;
-            load_vertices(segaddr(w1), n, end - n);
+            if (!fs_mute) load_vertices(segaddr(w1), n, end - n);       /* fs_mute: left undrawn (fs_safe) */
             break;
         }
         case 0x02: {                                                    /* G_MODIFYVTX */
@@ -4093,9 +4117,11 @@ static void run_dl(uint32_t pc) {
             pc = segaddr(half1);
             break;
         case 0x05:                                                      /* G_TRI1 */
+            if (fs_mute) break;
             tri(((w0 >> 16) & 0xFF) / 2, ((w0 >> 8) & 0xFF) / 2, (w0 & 0xFF) / 2);
             break;
         case 0x06: case 0x07:                                           /* G_TRI2, G_QUAD */
+            if (fs_mute) break;
             tri(((w0 >> 16) & 0xFF) / 2, ((w0 >> 8) & 0xFF) / 2, (w0 & 0xFF) / 2);
             tri(((w1 >> 16) & 0xFF) / 2, ((w1 >> 8) & 0xFF) / 2, (w1 & 0xFF) / 2);
             break;
@@ -4193,7 +4219,7 @@ static void run_dl(uint32_t pc) {
             float s = (float)(int16_t)(h1 >> 16) / 32.0f, t = (float)(int16_t)h1 / 32.0f;
             float dsdx = (float)(int16_t)(h2 >> 16) / 1024.0f, dtdy = (float)(int16_t)h2 / 1024.0f;
             if (CYCLE_TYPE() == CYC_COPY) { dsdx /= 4.0f; lrx += 1; lry += 1; }
-            rect(ulx, uly, lrx, lry, (w1 >> 24) & 7, s, t, dsdx, dtdy, (w0 >> 24) == 0xE5, 1);
+            if (!fs_mute) rect(ulx, uly, lrx, lry, (w1 >> 24) & 7, s, t, dsdx, dtdy, (w0 >> 24) == 0xE5, 1);
             break;
         }
         case 0xE6: case 0xE7: case 0xE8: case 0xE9: break;              /* syncs */
@@ -4228,7 +4254,8 @@ static void run_dl(uint32_t pc) {
             float ulx = (float)((w1 >> 14) & 0x3FF), uly = (float)((w1 >> 2) & 0x3FF);
             int cyc = CYCLE_TYPE();
             if (cyc >= CYC_COPY) { lrx += 1; lry += 1; }
-            if (cimg.addr == zimg) { depth_fill(ulx, uly, lrx, lry); gi_zfill(ulx, uly, lrx, lry); break; }
+            if (cimg.addr == zimg) { depth_fill(ulx, uly, lrx, lry); gi_zfill(ulx, uly, lrx, lry); break; }   /* (also in a task drawn for its new images) */
+            if (fs_mute) break;
             rect(ulx, uly, lrx, lry, 0, 0, 0, 0, 0, 0, 0);
             break;
         }
@@ -4263,7 +4290,8 @@ static void run_dl(uint32_t pc) {
  * is left undrawn: the TV keeps the frame before. The game's own work is the same (the renderer
  * never writes its RAM: ad hoc lockstep holds), only fewer frames are shown. As few as possible:
  * only once the game is a whole VI late (the lateness of the VI it was given last, so the time a
- * frame normally takes is not counted), at most two in a row (see fs_late2).
+ * frame normally takes is not counted), at most two in a row (see fs_late2), three if still late
+ * after two (fs_late3).
  * Never a task that draws into an image the last drawn task did not draw into (a transition's or
  * the pause's snapshot, drawn once and shown for many frames): such a task is always drawn.
  * Host: MT_FRAMESKIP=force leaves every other task that may go undrawn, force2 two of every three
@@ -4271,14 +4299,32 @@ static void run_dl(uint32_t pc) {
 #define FS_N 16
 static uint32_t fs_prev[FS_N], fs_cur[FS_N];
 static int fs_nprev = -1, fs_ncur, fs_cur_full, fs_prev_full, fs_run, fs_mode = -1;
+#ifdef MT_HOST
+static uint32_t fs_fail, fs_bad_ti, fs_bad_in;   /* host trace: the first load from a screen or image drawn here, and the image drawn into then */
+static char fs_awhy;
+#endif
+static char fs_why;                              /* the last decision's reason (host trace MT_FS_TRACE) */
 static uint64_t fs_last_us;                      /* the last drawn task's time */
 /* The second undrawn one in a row: as soon as the game is a VI late, like the first. At 3 VIs (until
  * 2026-12-14) a drawn task too slow for one in two (the heavier matches) let the game fall behind
  * until the scheduler gave up the time (100 ms late): simulated, doubles went from 90.6% to 95.9%
  * of the game's speed, the delay to the screen from 133 to 105 ms, with as many frames a second. */
 static int64_t fs_late2 = 16667;
+/* A third undrawn one in a row, only while the game is still a VI late after two: content heavier
+ * than one drawn frame in three can carry (Ring Shot doubles, four players with rings: simulated,
+ * 68% of the game's speed and 70% of frames at its pace became 81% and 85%; the other modes the
+ * same or better, doubles 5218 -> 5097 ms per 300 VIs). Never more than three in a row. */
+static int64_t fs_late3 = 16667;
+/* The open frame holds only a task drawn for its new images alone (fs_safe 2): nothing on the screen
+ * yet, so the next task may still go undrawn (it counts as undrawn: at most two in a row). Until
+ * 2026-12-16 the next one was always drawn, and those draws, late already, made the scheduler give
+ * up the time in 2P Ring Shot. */
+static int fs_open_alone;
 static void fs_note(uint32_t key) {
     for (int i = 0; i < fs_ncur; i++) if (fs_cur[i] == key) return;
+#ifdef MT_HOST
+    if (getenv("MT_FS_TRACE")) fprintf(stderr, "FS img %08X\n", key);
+#endif
     if (fs_ncur < FS_N) fs_cur[fs_ncur++] = key; else fs_cur_full = 1;
 }
 static int fs_known(uint32_t key) {
@@ -4287,35 +4333,122 @@ static int fs_known(uint32_t key) {
 }
 /* The images the task's display list draws into, every branch followed (G_CULLDL not: more lists
  * walked, never fewer): 1 when all are the screen, the depth buffer or images the last drawn task
- * drew into too. */
-static int fs_safe(uint32_t pc) {
-    uint32_t sg[16] = { 0 }, stack[18], half1 = 0, z = zimg;
-    int sp = 0;
+ * drew into too. 2 when the others are images drawn only now and then (Ring Shot's and the cups'
+ * scores and the players' faces beside them, every second or so, then shown for many frames): new
+ * ones (at most FS_NEW), drawn with no texture loaded before from a screen, the depth buffer or an
+ * image this task drew into that is not new (left undrawn: TMEM is loaded as usual in such a task,
+ * but nothing is read back from what was not drawn; a new image is drawn, so reading it is fine)
+ * and, for 3D, with vertices loaded after the change of image; they are drawn alone, the
+ * rest of the task left undrawn (fs_mute). Images drawn every frame and read back in the task (the
+ * players' shadows, 64x64, drawn by the GE and then loaded as textures) are drawn too when such a
+ * new image needs them (fs_src, found by a second walk). 0 otherwise (a transition's or the pause's
+ * snapshot). */
+#define FS_NEW 8
+#define FS_SRC 4
+static uint32_t fs_new[FS_NEW], fs_src[FS_SRC], fs_want[FS_SRC];
+static int fs_nnew, fs_nsrc, fs_nwant;
+static int fs_isnew(uint32_t key) {
+    for (int i = 0; i < fs_nnew; i++) if (fs_new[i] == key) return 1;
+    return 0;
+}
+static int fs_issrc(uint32_t key) {
+    for (int i = 0; i < fs_nsrc; i++) if (fs_src[i] == key) return 1;
+    return 0;
+}
+static int fs_walk(uint32_t pc) {
+    uint32_t sg[16] = { 0 }, stack[18], half1 = 0, z = zimg, drawn[32], dkey[32];   /* drawn: the images drawn into so far */
+    uint32_t muted = 0;                          /* bit k: drawn[k] drawn into as an image left undrawn alone */
+    int sp = 0, ndrawn = 0, cur_new = 0, bad_load = 0, alone = 1;
+    uint32_t ti = 0;                             /* the texture image set last */
+    uint64_t vmask = 0;                          /* vertices loaded since the change to a new image */
+    fs_nnew = 0; fs_nwant = 0;
+#ifdef MT_HOST
+    fs_awhy = 0; fs_bad_ti = 0;
+#define FS_NOTALONE(c) do { if (alone && !fs_awhy) fs_awhy = c; alone = 0; } while (0)
+#else
+#define FS_NOTALONE(c) (alone = 0)
+#endif
     #define FS_SEG(a) ((sg[((a) >> 24) & 0xF] + ((a) & 0x00FFFFFFu)) & 0x00FFFFFFu)
     for (uint32_t guard = 0; guard < 400000; guard++) {
         uint32_t w0 = P32(pc), w1 = P32(pc + 4);
         pc += 8;
         switch (w0 >> 24) {
+        case 0x01:                                   /* G_VTX: its vertices, for 3D into a new image */
+            if (cur_new) {
+                int n = (w0 >> 12) & 0xFF, end = (w0 >> 1) & 0x7F;
+                for (int i = end - n; i < end; i++) if (i >= 0 && i < 64) vmask |= 1ull << i;
+            }
+            break;
+        case 0x05: case 0x06: case 0x07:             /* 3D into a new image: its vertices and texture loaded there */
+            if (cur_new) {
+                uint32_t i0 = ((w0 >> 16) & 0xFF) / 2, i1 = ((w0 >> 8) & 0xFF) / 2, i2 = (w0 & 0xFF) / 2;
+                uint64_t need = 1ull << (i0 & 63) | 1ull << (i1 & 63) | 1ull << (i2 & 63);
+                if ((w0 >> 24) != 0x05) need |= 1ull << ((((w1 >> 16) & 0xFF) / 2) & 63) | 1ull << ((((w1 >> 8) & 0xFF) / 2) & 63) | 1ull << (((w1 & 0xFF) / 2) & 63);
+                if ((vmask & need) != need) FS_NOTALONE('v');
+                if (bad_load) FS_NOTALONE('s');
+            }
+            break;
         case 0x04: if (sp == 0 && half1 == 0) break; pc = FS_SEG(half1); break;
         case 0xDB: if (((w0 >> 16) & 0xFF) == 0x06) sg[((w0 & 0xFFFF) / 4) & 15] = w1 & 0x00FFFFFFu; break;
         case 0xDE:
             if (((w0 >> 16) & 0xFF) == 0) { if (sp >= 18) return 0; stack[sp++] = pc; }
             pc = FS_SEG(w1);
             break;
-        case 0xDF: if (sp == 0) return 1; pc = stack[--sp]; break;
+        case 0xDF:
+            if (sp == 0) return !fs_nnew ? 1 : alone ? 2 : 0;
+            pc = stack[--sp];
+            break;
         case 0xE1: half1 = w1; break;
-        case 0xE4: case 0xE5: pc += 16; break;
+        case 0xE4: case 0xE5: if (cur_new && bad_load) FS_NOTALONE('s'); pc += 16; break;
+        case 0xF0: case 0xF3: case 0xF4: {           /* a load: from a screen or an image drawn here? */
+            if (ti == z || scr_slot(ti) >= 0) bad_load = 1;
+            for (int i = 0; i < ndrawn; i++)          /* a new one is drawn: fine; another, drawn too if needed */
+                if (drawn[i] == ti && (muted >> i & 1)) {
+                    bad_load = 1;
+                    int k = 0; while (k < fs_nwant && fs_want[k] != dkey[i]) k++;
+                    if (k == fs_nwant && fs_nwant < FS_SRC) fs_want[fs_nwant++] = dkey[i];
+                }
+#ifdef MT_HOST
+            if (bad_load && !fs_bad_ti) { fs_bad_ti = ti; fs_bad_in = ndrawn ? drawn[ndrawn - 1] : 0; }
+#endif
+            break;
+        }
+        case 0xFD: ti = FS_SEG(w1); break;
         case 0xFE: z = FS_SEG(w1); break;
         case 0xFF: {
-            uint32_t a = FS_SEG(w1), w = (w0 & 0xFFF) + 1;
-            if (a != z && !target_on_screen(a, w, (w0 >> 19) & 3, z) && !fs_known(a | (w & 0x3FF) << 22)) return 0;
+            uint32_t a = FS_SEG(w1), w = (w0 & 0xFFF) + 1, key = a | (w & 0x3FF) << 22;
+            int k = 0;
+            while (k < ndrawn && drawn[k] != a) k++;
+            if (k == ndrawn) { if (ndrawn < 32) { dkey[ndrawn] = key; drawn[ndrawn++] = a; } else { FS_NOTALONE('d'); k = -1; } }
+            cur_new = 0;
+            if (a != z && !target_on_screen(a, w, (w0 >> 19) & 3, z)) {
+                if (!fs_known(key)) {
+#ifdef MT_HOST
+                    fs_fail = key;
+#endif
+                    cur_new = 1; vmask = 0;
+                    if (!fs_isnew(key)) { if (fs_nnew < FS_NEW) fs_new[fs_nnew++] = key; else FS_NOTALONE('m'); }
+                } else if (fs_issrc(key)) { cur_new = 1; vmask = 0; }
+                else if (k >= 0) muted |= 1u << k;
+            } else if (k >= 0) muted |= 1u << k;
             break;
         }
         default: break;
         }
     }
     #undef FS_SEG
+    #undef FS_NOTALONE
     return 0;
+}
+static int fs_safe(uint32_t pc) {
+    fs_nsrc = 0;
+    int ok = fs_walk(pc);
+    if (ok == 0 && fs_nnew && fs_nwant) {             /* new images that read others drawn here: those drawn too */
+        memcpy(fs_src, fs_want, sizeof(fs_src)); fs_nsrc = fs_nwant;
+        ok = fs_walk(pc);
+        if (ok != 2) fs_nsrc = 0;
+    }
+    return ok;
 }
 static int fs_skip(uint32_t dl) {
     if (fs_mode < 0) {
@@ -4324,25 +4457,43 @@ static int fs_skip(uint32_t dl) {
         fs_mode = e && !strcmp(e, "force") ? 2 : e && !strcmp(e, "force2") ? 3 : e && !strcmp(e, "auto") ? 1 : 0;
         const char* l2 = getenv("MT_FS_LATE2");     /* test: another lateness for the second in a row (us; 50000 before) */
         if (l2) fs_late2 = atol(l2);
+        const char* l3 = getenv("MT_FS_LATE3");     /* test: a third in a row from this lateness (us) */
+        if (l3) fs_late3 = atol(l3);
 #else
         fs_mode = 1;
 #endif
         if (fs_mode) LOGI(LOG_GFX, "frames left undrawn when the game runs late (%s)", fs_mode == 2 ? "every other one that may go: test" :
-                          fs_mode == 3 ? "two of every three that may go: test" : "once it is a VI late, at most two in a row");
+                          fs_mode == 3 ? "two of every three that may go: test" : "once it is a VI late, at most two in a row (three while still a VI late)");
     }
-    if (!fs_mode || fs_nprev < 0 || fs_prev_full || frame_open || fs_run >= 2) return 0;
+    fs_why = 'm';
+    if (!fs_mode || fs_nprev < 0 || fs_prev_full || (frame_open && !fs_open_alone)) { fs_why = 'o'; return 0; }
+    if (fs_run >= 2) {
+        fs_why = '2';
+        if (fs_run >= 3 || fs_mode != 1 || !fs_late3 || sched_late_us() < fs_late3) return 0;   /* a third in a row only that late */
+    }
     if (fs_mode == 1) {
+        fs_why = 'q';
         if (fs_last_us < 12000) return 0;            /* a quick frame: little to gain */
         int64_t late = sched_late_us();
+        fs_why = 'l';
         if (late < 16667) return 0;                  /* less than a VI late: drawn */
         if (fs_run >= 1 && late < fs_late2) return 0;   /* the second in a row */
     } else if (fs_run >= fs_mode - 1) return 0;
-    return fs_safe(dl);
+    int ok = fs_safe(dl);
+#ifdef MT_HOST
+    static int alone_off = -1;                       /* host MT_FS_ALONE=0: such tasks drawn whole, as before (to compare) */
+    if (alone_off < 0) { const char* e = getenv("MT_FS_ALONE"); alone_off = e && *e == '0'; }
+    if (ok == 2 && alone_off) ok = 0;
+#endif
+    fs_why = ok == 1 ? 's' : ok == 2 ? 'p' : 'n';
+    return ok;
 }
-static void fs_drawn(uint64_t us) {
+static void fs_drawn(uint64_t us, int alone) {   /* alone: only its new images drawn (undrawn, as to the screen) */
     memcpy(fs_prev, fs_cur, sizeof(fs_prev));
     fs_nprev = fs_ncur; fs_prev_full = fs_cur_full;
-    fs_ncur = 0; fs_cur_full = 0; fs_run = 0; fs_last_us = us;
+    fs_ncur = 0; fs_cur_full = 0;
+    if (alone) fs_run++;
+    else { fs_run = 0; fs_last_us = us; }
 }
 
 #ifdef MT_HOST
@@ -4538,13 +4689,20 @@ void gfx_run_task(uint32_t task) {
     uint64_t t0 = plat_time_us();
     g_gfx_phase = GPH_SKIP;
     uint32_t dl = (uint32_t)mt_xlat(A(rd32(task + 0x30))) & 0x1FFFFFFFu;
-    if (fs_skip(dl)) {
+    int fs_s = fs_skip(dl);
+#ifdef MT_HOST
+    static int fs_tr = -1;
+    if (fs_tr < 0) fs_tr = getenv("MT_FS_TRACE") != NULL;
+    if (fs_tr) fprintf(stderr, "FS vi %u late %lld %c %08X %c %06X %06X\n", (unsigned)g_vi_count, (long long)sched_late_us(), fs_why, fs_why == 'n' ? fs_fail : 0, fs_awhy ? fs_awhy : '-', (unsigned)fs_bad_ti, (unsigned)fs_bad_in);
+#endif
+    if (fs_s == 1) {
         fs_run++; st.skipped++;
         if (fs_run == 2) st.skipped2++;
         st.skip_us += plat_time_us() - t0;
         g_gfx_phase = GPH_NONE;
         return;
     }
+    fs_partial = fs_mute = fs_s == 2;                 /* its new images alone (fs_safe): the rest left undrawn */
     g_gfx_phase = GPH_TASK;
     aspect_update();
     if (!frame_open) {
@@ -4632,7 +4790,15 @@ void gfx_run_task(uint32_t task) {
     g_gfx_phase = GPH_TASK;
     tmem_sync_all();
     tl_n = 0;                                        /* and what TMEM holds is known by its bytes only */
-    if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
+    int alone = fs_partial;
+    if (alone) {                                     /* not shown: the frame stays open, a later task is drawn on it */
+        fs_partial = fs_mute = 0;
+        st.skipped++; st.skipped_alone++;
+        fs_open_alone = 1;
+    } else {
+        fs_open_alone = 0;
+        if (st.tris != tris0 || st.rects != rects0) drew_screen = 1;
+    }
 #ifdef MT_HOST
     if (slow_draw_now && slow_model) {
         int64_t us = (int64_t)psp_cost_us(&w0) + slow_jitter;
@@ -4657,7 +4823,12 @@ void gfx_run_task(uint32_t task) {
     }
     st.tasks++;
     st.us += plat_time_us() - t0;
-    fs_drawn(plat_time_us() - t0);
+#ifdef MT_HOST
+    if (fs_tr) { PspWork w1 = psp_work();
+        fprintf(stderr, "FS drawn %llu us psp %llu tris %u rects %u batches %u tmemrec %u dec %u mix %u gi %u\n", (unsigned long long)(plat_time_us() - t0), (unsigned long long)slow_draw_now,
+                w1.tris - w0.tris, w1.rects - w0.rects, w1.batches - w0.batches, w1.tmem_rec - w0.tmem_rec, (unsigned)((w1.dec - w0.dec) / 1024), w1.mix - w0.mix, w1.gi_tris - w0.gi_tris); }
+#endif
+    fs_drawn(plat_time_us() - t0, alone);
     g_gfx_phase = GPH_NONE;
 }
 
@@ -4745,8 +4916,8 @@ void gfx_report(void) {
         LOGI(LOG_PERF, "GFX work left out: %u rectangles into images nothing reads, %u vertices of 3D drawn into images (not transformed), %u screen triangles that used one of those vertices; %u partial depth fills, %u full-width pictures carried to the wide screen's edges",
              (unsigned)st.off_idle_rects, (unsigned)st.vtx_hidden, (unsigned)st.stale_tris, (unsigned)st.depth_fills, (unsigned)st.wide_rects);
     if (st.past_end) LOGI(LOG_PERF, "GFX texture bytes loaded from past the end of the 4 MB of RAM (read as zeros, as on the console): %u", (unsigned)st.past_end);
-    if (st.skipped) LOGI(LOG_PERF, "GFX frames left undrawn to keep the game at its speed: %u, %u of them right after another (the TV kept the frame before; %u.%u ms to decide)",
-                         (unsigned)st.skipped, (unsigned)st.skipped2, (unsigned)(st.skip_us / 1000), (unsigned)(st.skip_us / 100 % 10));
+    if (st.skipped) LOGI(LOG_PERF, "GFX frames left undrawn to keep the game at its speed: %u, %u of them right after another, %u with only the images the game draws now and then (the TV kept the frame before; %u.%u ms to decide)",
+                         (unsigned)st.skipped, (unsigned)st.skipped2, (unsigned)st.skipped_alone, (unsigned)(st.skip_us / 1000), (unsigned)(st.skip_us / 100 % 10));
 #ifdef __psp__
     LOGI(LOG_PERF, "GFX GE: waited %u.%u ms per frame for it to finish; display list peak %u KB, restarts %u, triangles dropped %u",
          (unsigned)(st.frames ? gb_sync_us / st.frames / 1000 : 0), (unsigned)(st.frames ? gb_sync_us / st.frames / 100 % 10 : 0),

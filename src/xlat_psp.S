@@ -5,8 +5,22 @@
 # C call, this preserves every register except $at (and $ra, set by the jal), so the compiler can keep
 # values in caller-saved registers across memory accesses instead of spilling them to the stack.
 #
-# Same logic and counter as mt_xlat_slow in src/tlb.c: KSEG1 -> KSEG0, mapped KUSEG pages through
-# mt_page_table (0x80000000 | physical page, or 0xFFFFFFFF), anything else to mt_xlat_rare (C).
+# Same logic and counter as mt_xlat_slow in src/tlb.c: KSEG1 -> KSEG0 (inside the game's RAM), mapped
+# KUSEG pages through mt_page_table (0x80000000 | physical page, or 0xFFFFFFFF), anything else to
+# mt_xlat_rare (C) with the caller's $ra.
+
+# The game's RAM: 4 MiB (MT_RDRAM_KB, as in include/recomp.h and src/rt.h); KSEG0 past it goes to the
+# rare path, which keeps the port's area after it and sends the rest to the trash page.
+#ifndef MT_RDRAM_KB
+#define MT_RDRAM_KB 4096
+#endif
+#if MT_RDRAM_KB == 4096
+#define RAM_SHIFT 22
+#elif MT_RDRAM_KB == 8192
+#define RAM_SHIFT 23
+#else
+#error "xlat_psp.S: MT_RDRAM_KB must be 4096 or 8192"
+#endif
 
     .set    noreorder
     .set    noat
@@ -25,9 +39,14 @@ mt_xlat_stub:
     xori    $at, $at, 5                 # KSEG1: 0xA0000000-0xBFFFFFFF
     bnez    $at, 1f
     lui     $a0, 0x2000                 # (delay slot)
-    b       9f
-    subu    $v1, $v1, $a0               # (delay slot) KSEG1 -> KSEG0
-1:  bltz    $v1, 8f                     # 0xC0000000 and up: rare path
+    subu    $v1, $v1, $a0               # KSEG1 -> KSEG0
+    srl     $at, $v1, RAM_SHIFT
+    xori    $at, $at, (0x80000000 >> RAM_SHIFT)
+    beqz    $at, 9f                     # in the game's RAM
+    nop
+    b       8f                          # past it: the rare path decides (tlb.c)
+    nop
+1:  bltz    $v1, 8f                     # KSEG0 past the game's RAM, 0xC0000000 and up: rare path
     srl     $at, $v1, 12                # (delay slot) page number
     sll     $at, $at, 2
     lui     $a0, %hi(mt_page_table)
@@ -84,6 +103,7 @@ mt_xlat_stub:
     swc1    $f19, 148($sp)
     cfc1    $at, $31
     sw      $at, 152($sp)
+    move    $a1, $ra                    # the game code that made the access (logged)
     jal     mt_xlat_rare
     move    $a0, $v1                    # (delay slot)
     move    $v1, $v0

@@ -53,7 +53,7 @@
 #define RESEND_US    33000u              /* while waiting for an input: ours again once a poll, never more than in play
                                           * (MK64 Portable: 50 ms, "a flood only slows the peer down") */
 #define NOTICE_US    1000000u            /* a wait this long shows "Waiting for the other PSP" */
-#define LOST_US      10000000u           /* this long without a word: the session is over */
+#define LOST_US      20000000u           /* this long without a word: the session is over (room for two rejoins: plat_psp.c) */
 #define START_SILENT_US 8000000u         /* the same while the game is copied */
 #define MATCH_VIS    600u                /* the joiner looks this many VIs for a point matching the host's */
 
@@ -1054,6 +1054,7 @@ void session_vi(void) {
     snap_file_test_vi();
 #endif
     if (to_menu) to_menu_vi();
+    plat_net_seek(phase == NP_WAIT && role == 2 && !host_known);
     if (phase == NP_OFF || phase == NP_FAIL) return;
     if (!net_up) {
         int r = plat_net_ready(self_mac);

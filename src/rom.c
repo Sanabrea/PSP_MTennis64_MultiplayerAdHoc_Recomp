@@ -50,6 +50,12 @@ static int psar_find(const char* eboot, const char* tag, uint32_t* off, uint32_t
     return ok;
 }
 
+/* An entry of this EBOOT's DATA.PSAR (MEK1: mt_me.prx, src/plat_psp.c). */
+int rom_psar_entry(const char* tag, uint32_t* off, uint32_t* size) {
+    const char* eboot = plat_eboot_path();
+    return eboot && psar_find(eboot, tag, off, size);
+}
+
 static int has_rom_ext(const char* name) {
     const char* dot = strrchr(name, '.');
     return dot && (!strcasecmp(dot, ".z64") || !strcasecmp(dot, ".n64") || !strcasecmp(dot, ".v64"));

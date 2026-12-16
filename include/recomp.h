@@ -77,13 +77,22 @@ gpr mt_xlat_slow(gpr address);
 #ifdef __cplusplus
 }
 #endif
+/* The fast path is the game's own RAM (4 MiB at 0x80000000) and nothing else: the rest of KSEG0 (the
+ * port's area after it, and addresses past both, which only a bug of the game makes) takes the slow
+ * path, where tlb.c sends what lies past the port's area to the TLB trash page and logs it. Before,
+ * all of KSEG0 was fast: on the PSP such an access reached whatever memory follows the N64 RAM, and a
+ * write there can stop the console. Same instructions as the old test, only the mask differs. */
+#ifndef MT_RDRAM_KB
+#define MT_RDRAM_KB 4096
+#endif
+#define MT_RAM_MASK (~((uint32_t)MT_RDRAM_KB * 1024u - 1u))
 #if defined(__psp__) && !defined(MT_XLAT_C)
 /* PSP: the slow path is src/xlat_psp.S, reached with the address in $v1. It preserves every other
  * register, so a memory access is not a call for the register allocator (with a C call, GCC spilled
  * a third of the instructions of the hot functions to the stack). "memory": it reads the page table. */
 static inline __attribute__((always_inline)) gpr mt_xlat(gpr address) {
     uint32_t a = (uint32_t)address;
-    if (__builtin_expect((a & 0xE0000000u) == 0x80000000u, 1)) {
+    if (__builtin_expect((a & MT_RAM_MASK) == 0x80000000u, 1)) {
         return address;
     }
     register uint32_t v __asm__("$3") = a;
@@ -91,10 +100,23 @@ static inline __attribute__((always_inline)) gpr mt_xlat(gpr address) {
                          : "+r"(v) : : "$31", "memory");
     return v;
 }
+#elif defined(MT_MEMCHECK)
+/* Host diagnostic build (make host-memck): a KSEG0 access past the N64's RAM and the port's area
+ * after it (4 MB + 64 KB) is logged with the game function that made it and sent to the TLB trash
+ * page instead (on the N64 such reads give 0; on the PSP they read or write whatever is there). */
+gpr mt_memck_hit(gpr address);
+static inline gpr mt_xlat(gpr address) {
+    uint32_t a = (uint32_t)address;
+    if (__builtin_expect((a & MT_RAM_MASK) == 0x80000000u, 1)) {
+        return address;
+    }
+    if (a - 0x80000000u < 0x20000000u && a - 0x80000000u >= 0x410000u) return mt_memck_hit(address);
+    return mt_xlat_slow(address);
+}
 #else
 static inline gpr mt_xlat(gpr address) {
     uint32_t a = (uint32_t)address;
-    if (__builtin_expect((a & 0xE0000000u) == 0x80000000u, 1)) {
+    if (__builtin_expect((a & MT_RAM_MASK) == 0x80000000u, 1)) {
         return address;
     }
     return mt_xlat_slow(address);

@@ -175,6 +175,20 @@ static int64_t vi_late;
 int64_t sched_late_us(void) { return plat_unpaced() ? 0 : vi_late; }
 uint64_t sched_vi_time_us(uint32_t vi) { return plat_unpaced() ? 0 : real_base + (uint64_t)vi * 1000000ull / 60; }
 
+/* Past this lateness the game stops trying to catch up: the time is let go (the game slows). */
+#ifndef MT_GIVEUP_US
+#define MT_GIVEUP_US 100000u
+#endif
+static uint64_t giveup_us(void) {
+#ifdef MT_HOST
+    static int64_t g = -1;               /* host MT_GIVEUP_US=n: another limit (experiments) */
+    if (g < 0) { const char* e = getenv("MT_GIVEUP_US"); g = e ? atol(e) : MT_GIVEUP_US; }
+    return (uint64_t)g;
+#else
+    return MT_GIVEUP_US;
+#endif
+}
+
 static void advance_time(void) {
     uint64_t next = vi_next;
     for (int i = 0; i < MAX_TIMERS; i++) if (timers[i].active && timers[i].fire < next) next = timers[i].fire;
@@ -201,10 +215,14 @@ static void advance_time(void) {
                 uint64_t d = plat_time_us() - now;
                 g_perf.sleep_us += d;
                 slice_start += d;      /* pacing sleep is not the current thread's CPU time */
-            } else if (now > target + 100000) {
+            } else if (now > target + giveup_us()) {
                 real_base = now - (uint64_t)g_vi_count * 1000000ull / 60;   /* far behind: stop trying to catch up */
                 vi_late = 0;
                 g_perf.late_vis++;
+                g_perf.gave_up++; g_perf.gave_up_us += now - target;
+#ifdef MT_HOST
+                if (getenv("MT_FS_TRACE")) fprintf(stderr, "FS GAVE UP vi %u late %llu\n", (unsigned)g_vi_count, (unsigned long long)(now - target));
+#endif
             } else {
                 g_perf.late_vis++;
             }

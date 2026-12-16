@@ -22,7 +22,7 @@ has run on a PSP yet.
    wireless switch", "Wireless play is not available", "Could not connect", "The other PSP left".
 6. During play, if one PSP has to wait more than 1 s for the other's input, its picture stays still
    under the window's box: "Connection interrupted / Waiting for player 2..." (the dots come and
-   go), and goes away when the input comes. After 10 s without a word (or at once if the other PSP
+   go), and goes away when the input comes. After 20 s without a word (or at once if the other PSP
    says goodbye) both PSPs show "Connection lost / Player 2 left the game." (or "is not answering.")
    / "Back to the main menu." / OK; after OK each goes back to the game's main menu (as MK64
    Portable's "host gone"), from a match or from any menu screen, and is controller 1 again there.
@@ -128,7 +128,16 @@ every RDRAM hash afterwards identical (17 of 17), pictures identical.
 - PSP: group "MTENNIS", PDP port 0x4D54, a thread brings the network up and down (seconds) while
   the window animates; joining the group is tried 3 times for 10 s (one try in the first test stayed
   out for 15 s, the next joined in 4 s). While up, the thread reads the group's state every 200 ms;
-  out of the group for 1 s, it joins again with a new socket (the game shows "waiting" meanwhile).
+  out of the group for 1 s, it joins again with a new socket (the game shows "waiting" meanwhile):
+  it leaves and waits until the PSP says it is out (1.5 s at most), connects, waits 7 s at most for
+  the group; from the second try the ad hoc control is restarted first (Term/Init). The session
+  waits 20 s for a silent PSP, room for two tries (PSP test of 82702ad: one PSP left the group in a
+  match and two plain rejoins, 200 ms after the Disconnect, failed; the session ended at 10 s).
+- Two groups of the same name: in the same test the two PSPs connected 1 s apart, each made its own
+  "MTENNIS" and they never merged (53 s, window closed with no session). While net.c looks for a host
+  it has not heard (`plat_net_seek`), the PSP reads the group's peer list every 200 ms; alone in it
+  for 4 s (plus up to 2 s from its address), it leaves and connects again, which joins the other's
+  group. The NET lines count it ("connected again alone N").
   Network stack threads at 0x18 (above the game: FrogGBA); every step logs the free memory; every
   NET line ends with the group's state and the radio's send/receive errors. The watchdog does not
   count a wait for the other PSP as a frozen game.
@@ -192,6 +201,58 @@ silent (`MT_NET_VANISH`) in a match (VI 6000), in Player Select (4400) and 6 VIs
 code loaded (5182): both say "Connection lost" and are in the main menu 7-11 VIs after OK. Again
 on 2026-12-15 with the game at 0x31 (the host or the joiner silent at 4400, 5182, 6000, 6600): both
 in the main menu 0.1-0.2 s after OK.
+
+## The PSP test of 82702ad (2026-12-15) and what changed after it
+
+- Both PSPs stopped and switched themselves off together in a 2P Ring Shot doubles match, nothing
+  in either log (same RAM hash at the last window). The recompiled code's fast path took all of
+  KSEG0 to the PSP's copy of the N64 RAM without a bound, so a game access past the 4 MiB (the doubles
+  bug in recomp/hooks.toml was one: 35 MB past it) reached whatever PSP memory follows. Now only the
+  game's 4 MiB is the fast path (the same instructions: only the mask changed; the PSP code got 360
+  bytes smaller); the rest goes to the slow path (src/tlb.c, src/xlat_psp.S, KSEG1 too), which keeps
+  the port's area after the RAM and sends anything past it to the TLB trash page, logged once a call
+  site with the game code that made it (`TLB !W the game touched 0x... past its RAM ... (code at ...)`,
+  and a PERF line in the window it happens). `MT_XLAT_TEST=1` on the Mac checks it. With
+  `make host-memck` the Mac played 2P Ring Shot and Bowser Stage, singles and doubles, 4 minutes each
+  (paced, checked with shots: the first such runs, before 2026-12-16, played Exhibition by mistake,
+  see below): no access past the RAM, no DESYNC; the PSP's match could not be replayed (its inputs
+  are not in the log).
+- `!E no room for a 512x128 texture (cache 503 KB in use by this frame)` on both PSPs at a 2P
+  screen: the 2 MiB texture cache had no free block that big while the frame's small textures were
+  spread over it. Now such a texture is drawn from the frame's own area (decoded again each frame
+  it is drawn); a Mac build with a 256 KB cache (`-DPOOL_ORDER=18`) gave identical pictures.
+- The HOME exit waited 500 ms for an audio job the parked Media Engine would not do, and logged six
+  warnings: now jobs are dropped once the exit has parked it.
+- mt_me.prx is inside EBOOT.PBP (DATA.PSAR entry MEK1): the EBOOT is the only file to copy. It is
+  loaded from the open EBOOT at the entry's offset (sceKernelLoadModuleByID), else from a copy in
+  memory (sceKernelLoadModuleBufferUsbWlan), else from a file next to the EBOOT written from the
+  entry when missing or different; the BOOT line says which.
+- `tools/adhoc-sim/run.sh` MODE=ringshot|ringshotd|bowser|bowserd: 2P Ring Shot and Bowser Stage,
+  singles and doubles, through the window, both players pressing A and moving every 45 VIs.
+
+## 2026-12-16: the gate's real modes, and Ring Shot's cost
+
+- The ring and Bowser gates played Exhibition singles: paced, the joiner was still on Player Select
+  when the host pressed for Play Mode. Every menu now has its own press (shots checked: Ring Shot
+  singles and doubles with rings, Bowser Stage singles and doubles on its court), and in singles the
+  characters of the one-PSP scene judged against (Ring Shot Wario vs Toad, Bowser Stage Wario vs
+  Mario). `MT_SHOTS=vi,...` takes shots on both PSPs of both runs.
+- Ad hoc costs nothing measurable in any mode: the radio run stays within 0.5% of the same content on
+  a perfect network (ref) in all six.
+- Ring Shot is the heaviest content, on one PSP as on two: both players swinging, the game's own work
+  is 1.36M instructions a frame (doubles 1.78M, four players) against 1.08M in the one-PSP scene,
+  and every drawn frame copies 128 strips of the screen into a 32x32 image (128 rectangles,
+  13-21% of the renderer's time in the PSP logs of Ring Shot). Simulated: the one-PSP scene with its
+  player swinging as in the gate runs at 94% of the game's speed, 2P singles at 96%, 2P doubles at
+  78% (5218 and 6383 ms per 300 VIs; 5578 and 7629 before the third undrawn frame below).
+- Frames drawn for their new images alone (`GFX frames left undrawn ... with only the images`, docs/
+  LOG.md): such a task was always drawn whole, late already, and the scheduler then gave up the time.
+- A third undrawn frame in a row while the game is still a VI late after two: Ring Shot doubles 68%
+  -> 78-81% of the game's speed with more frames at its pace (70% -> 82-85%); every one-PSP scene
+  the same or better (doubles 5218 -> 5084 ms). Gates on the final build: psp-sim, mac-check,
+  psp-mem, the vertex loop as 82702ad's, ad hoc exhibition, doubles, Bowser, Bowser doubles at the
+  standard; Ring Shot singles and doubles below the one-PSP scene's standard by their content (same
+  numbers with a perfect network); one PSP vanishing in a match, either way: lost notice, main menu.
 
 ## Next
 

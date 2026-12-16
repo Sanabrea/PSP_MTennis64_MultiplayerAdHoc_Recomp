@@ -81,7 +81,8 @@ PSP_LIBS := -lpspnet_adhocctl -lpspnet_adhoc -lpspnet -lpspwlan -lpspgu -lpspdeb
 all: psp
 psp: $(PSP_OUT)/EBOOT.PBP $(PSP_OUT)/mt_me.prx
 
-# mt_me.prx: the kernel module that starts the Media Engine (tools/me). Goes next to EBOOT.PBP.
+# mt_me.prx: the kernel module that starts the Media Engine (tools/me). Packed inside EBOOT.PBP
+# (DATA.PSAR entry MEK1): the EBOOT is the only file to copy.
 # Linked without crt0 (its start-up makes user-mode syscalls, which fail in kernel mode).
 ME_CFLAGS := -O2 -G0 -Wall -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
 $(PSP_OUT)/me/%.o: tools/me/% src/me_share.h
@@ -133,16 +134,16 @@ $(PSP_OUT)/PARAM.SFO:
 	@mkdir -p $(dir $@)
 	$(PSPDEV)/bin/mksfoex -d MEMSIZE=1 "$(TITLE)" $@
 
-$(PSP_OUT)/data.psar: tools/make_psar.py
-	python3 tools/make_psar.py -o $@
+$(PSP_OUT)/data.psar: tools/make_psar.py $(PSP_OUT)/mt_me.prx
+	python3 tools/make_psar.py --mek $(PSP_OUT)/mt_me.prx -o $@
 
 $(PSP_OUT)/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data.psar
 	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO NULL NULL NULL NULL NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data.psar
 	@ls -lh $@
 
 # Same program, the ROM packed as DATA.PSAR entry ROM1. Contains Nintendo's game: personal use only.
-$(PSP_OUT)/data-rom.psar: tools/make_psar.py
-	python3 tools/make_psar.py --rom "$(ROM)" -o $@
+$(PSP_OUT)/data-rom.psar: tools/make_psar.py $(PSP_OUT)/mt_me.prx
+	python3 tools/make_psar.py --rom "$(ROM)" --mek $(PSP_OUT)/mt_me.prx -o $@
 $(PSP_OUT)/with-rom/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data-rom.psar
 	@mkdir -p $(dir $@)
 	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO $(ART_ICON0) NULL NULL $(ART_PIC1) NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data-rom.psar
@@ -164,14 +165,14 @@ HOST_RT_OBJS  := $(patsubst src/%.c,$(HOST_OUT)/rt/%.o,$(RT_SRCS) src/plat_host.
 
 $(HOST_OUT)/gen/%.o: $(GEN_IN)/%.c include/*.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
+	$(HOST_CC) -O1 $(GEN_FLAGS) $(HOST_MEMCK) $(HOST_PROF_FLAGS) $(INCS) -c $< -o $@
 
 $(HOST_OUT)/rt/game.o $(HOST_OUT)/rt/prof.o $(HOST_OUT)/rt/net.o: $(BUILD_ID_FILE)
 # Native float routines: no fused multiply-add (the N64 rounds after every operation).
 $(HOST_OUT)/rt/native_math.o $(PSP_OUT)/rt/native_math.o: RT_FLAGS += -ffp-contract=off -DMT_NATIVE=$(NATIVE)
 $(HOST_OUT)/rt/%.o: src/%.c src/*.h include/*.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -O1 -g -DMT_HOST $(HOST_SAN) $(RT_FLAGS) $(INCS) -c $< -o $@
+	$(HOST_CC) -O1 -g -DMT_HOST $(HOST_SAN) $(HOST_MEMCK) $(RT_FLAGS) $(INCS) -c $< -o $@
 
 HOST_ASP_OBJS := $(HOST_OUT)/rt/audio_rsp.o $(HOST_OUT)/rt/aspMain.o
 $(HOST_OUT)/rt/audio_rsp.o: src/audio_rsp.cpp src/audio_rsp.h src/rsp/librecomp/rsp.hpp
@@ -190,6 +191,11 @@ host: $(HOST_OUT)/mt_host
 host-asan:
 	$(MAKE) host HOST_OUT=build/host-asan HOST_SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize=alignment"
 .PHONY: host-asan
+# The game's own accesses past its RAM (include/recomp.h MT_MEMCHECK): each place logged once
+# ("MEMCK" lines), the access sent to the TLB trash page. The N64 forgives them; the PSP may not.
+host-memck:
+	$(MAKE) host HOST_OUT=build/host-memck HOST_MEMCK=-DMT_MEMCHECK
+.PHONY: host-memck
 
 # Trace builds: every game function logs its first call and feeds a per-thread ring of recent calls
 # (src/trace.c). Needs the traced code: cd ../MarioTennisRecomp && python tools/make_trace_config.py

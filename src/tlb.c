@@ -3,6 +3,7 @@
  * Mario Tennis maps data (segment 2 at 0x02000000) and code (0x10000000 windows, 0x50000000)
  * through the CPU TLB and dereferences those addresses. Every memory access in the recompiled
  * code goes through mt_xlat (include/recomp.h); KSEG0 stays a single compare, the rest lands here. */
+#include <stdint.h>
 #include <string.h>
 #include "rt.h"
 #include "snap.h"
@@ -44,8 +45,22 @@ void mt_bad_sp(uint32_t sp) {
              (unsigned)sp, __builtin_return_address(0));
 }
 
-gpr mt_xlat_rare(gpr address) {
+/* KSEG0 past the game's RAM comes here too (include/recomp.h). The port's area after it (cartridge
+ * handle, lobby display list) is used as it is. Past that there is no RAM on the N64 and only a bug of
+ * the game goes there (recomp/hooks.toml has one): the access goes to the trash page and is logged with
+ * the game code that made it. Before, on the PSP, it reached whatever memory follows the N64 RAM
+ * (2026-12-15: both PSPs stopped and switched off together in a 2P Ring Shot doubles match, nothing
+ * logged). `from`: the return address into the game function (xlat_psp.S passes the caller's $ra). */
+uint32_t mt_past_ram;                          /* such accesses (PERF line) */
+gpr mt_xlat_rare(gpr address, uintptr_t from) {
     uint32_t a = (uint32_t)address;
+    if (a - 0x80000000u < RDRAM_SIZE + RDRAM_EXTRA) return address;
+    if (a - 0x80000000u < 0x20000000u) {
+        mt_past_ram++;
+        LOG_N(12, LV_WARN, LOG_TLB, "the game touched 0x%08X, past its RAM, at VI %u (code at %p, mt_xlat_rare%+ld): sent to a spare page",
+              (unsigned)a, (unsigned)g_vi_count, (void*)from, (long)((intptr_t)from - (intptr_t)(uintptr_t)mt_xlat_rare));
+        return A(0x80000000u | TRASH_PHYS | (a & ((1u << PAGE_SHIFT) - 1)));
+    }
     LOG_N(32, LV_ERROR, LOG_TLB, "access to unmapped address 0x%08X (redirected to a spare page)", (unsigned)a);
     return A(0x80000000u | TRASH_PHYS | (a & ((1u << PAGE_SHIFT) - 1)));
 }
@@ -53,12 +68,16 @@ gpr mt_xlat_rare(gpr address) {
 gpr mt_xlat_slow(gpr address) {
     uint32_t a = (uint32_t)address;
     mt_xlat_count++;
-    if ((a & 0xE0000000u) == 0xA0000000u) return A(a - 0x20000000u);        /* KSEG1 -> KSEG0 */
+    if ((a & 0xE0000000u) == 0xA0000000u) {                                  /* KSEG1 -> KSEG0 */
+        a -= 0x20000000u;
+        if ((a & MT_RAM_MASK) == 0x80000000u) return A(a);
+        return mt_xlat_rare(A(a), (uintptr_t)__builtin_return_address(0));
+    }
     if (a < 0x80000000u) {
         uint32_t p = mt_page_table[a >> PAGE_SHIFT];
         if (p != UNMAPPED) return A(p | (a & ((1u << PAGE_SHIFT) - 1)));
     }
-    return mt_xlat_rare(address);
+    return mt_xlat_rare(address, (uintptr_t)__builtin_return_address(0));
 }
 
 gpr mt_xlat_func_slow(gpr address) {

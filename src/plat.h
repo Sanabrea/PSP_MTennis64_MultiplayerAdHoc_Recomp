@@ -60,6 +60,7 @@ int  plat_net_ready(uint8_t self[6]);        /* 1 ready (self: this PSP's addres
 int  plat_net_send(const uint8_t* to, const void* p, int n);   /* to NULL: everyone in the group */
 int  plat_net_recv(uint8_t from[6], void* p, int cap);         /* one datagram, never waits: its size, 0 if none */
 void plat_net_stop(void);                    /* leave the group */
+void plat_net_seek(int on);                  /* looking for a host not heard yet: the PSP regroups when alone */
 const char* plat_net_status(void);          /* the link, for the log: group state, radio errors */
 uint32_t plat_net_stack_us(void);           /* CPU time of the system's network threads so far (PSP; 0 on the Mac) */
 /* A block for a while (the start of a session), apart from the small C heap; freed after. */

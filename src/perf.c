@@ -119,9 +119,9 @@ static void report(void) {
     uint64_t real = plat_time_us() - w_real0, slept = g_perf.sleep_us - w0.sleep_us;
     uint64_t cpu = real > slept ? real - slept : 0;
     uint64_t avg = w_frames ? f_sum / w_frames : 0;
-    LOGI(LOG_PERF, "window VI %u-%u: %u game frames (graphics tasks %llu, audio tasks %llu, swaps %llu), real %u.%u ms, CPU %u.%u ms (%u%%), slept %u.%u ms, late VIs %llu",
+    LOGI(LOG_PERF, "window VI %u-%u: %u game frames (graphics tasks %llu, audio tasks %llu, swaps %llu), real %u.%u ms, CPU %u.%u ms (%u%%), slept %u.%u ms, late VIs %llu (%llu so late their time was let go: %llu ms)",
          (unsigned)w_vi0, (unsigned)g_vi_count, (unsigned)w_frames, D(gfx_tasks), D(audio_tasks), D(swaps), MS(real), MS(cpu),
-         (unsigned)(real ? cpu * 100 / real : 0), MS(slept), D(late_vis));
+         (unsigned)(real ? cpu * 100 / real : 0), MS(slept), D(late_vis), D(gave_up), D(gave_up_us) / 1000);
     if (w_frames) {
         LOGI(LOG_PERF, "CPU per game frame: avg %u.%u ms, min %u.%u, max %u.%u (budget 33.3 at 30 fps); frames <16.7 ms %llu, <33.3 %llu, <50 %llu, >=50 %llu",
              MS(avg), MS(f_min), MS(f_max), (unsigned long long)f_hist[0], (unsigned long long)f_hist[1], (unsigned long long)f_hist[2], (unsigned long long)f_hist[3]);
@@ -151,6 +151,12 @@ static void report(void) {
     LOGI(LOG_PERF, "switches %llu, spin yields %llu, TLB slow path %llu, DMA %llu (%llu KB, %llu ms), segment loads %llu (code %llu, %llu ms), dropped events %llu, AI %llu KB, EEPROM r/w %llu/%llu",
          D(switches), D(spins), D(xlat_slow), D(dma_count), D(dma_bytes) / 1024, D(dma_us) / 1000, D(loads), D(code_loads),
          D(load_us) / 1000, D(irq_dropped), D(ai_bytes) / 1024, D(eep_reads), D(eep_writes));
+    static uint32_t past_seen;
+    if (mt_past_ram != past_seen) {
+        LOGW(LOG_PERF, "the game touched memory past its RAM %u times in this window, %u since the start (each sent to a spare page: tlb.c)",
+             (unsigned)(mt_past_ram - past_seen), (unsigned)mt_past_ram);
+        past_seen = mt_past_ram;
+    }
     audio_report();
     gfx_report();
     if (D(rom_hits) + D(rom_misses))

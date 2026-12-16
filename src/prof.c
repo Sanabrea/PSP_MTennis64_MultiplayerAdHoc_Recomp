@@ -24,8 +24,7 @@
 #define MAX_TID   32
 #define MAX_DEPTH 256
 #define TABLE     8192                    /* power of two, > number of functions */
-#define WIN_LO    1500                    /* VI range of the second table */
-#define WIN_HI    2100
+static uint32_t WIN_LO = 1500, WIN_HI = 2100;   /* VI range of the second table (host MT_PROF_WIN=lo-hi) */
 
 volatile int g_prof_tid = -1;            /* game thread running now (sched.c) */
 volatile int g_prof_sleeping;            /* pacing sleep (sched.c) */
@@ -38,10 +37,59 @@ static uint32_t n_samples, n_sleep, n_outside, n_thread[MAX_TID];
 static uint32_t w_samples, w_sleep, w_outside, w_thread[MAX_TID];
 static volatile int stop;
 
+#ifdef MT_HOST
+/* Host MT_PROF_INSTR=tid,tid,...: in the window, each game function's own instructions on those
+ * threads (the Mac's counter of the running thread, read at every entry and exit), for comparing
+ * where the game's work goes between two scenes (the samples are too coarse on the Mac). */
+uint64_t plat_thread_instr(void);
+static int instr_on = -1;
+static uint32_t instr_tids;
+static uint64_t instr_last[MAX_TID];
+static struct { uintptr_t addr; uint64_t instr; uint32_t calls, segs; } itab[TABLE];
+static uint64_t instr_outside, instr_ovh;
+NOI static void instr_note(int t, int entering, uint32_t fn) {
+    if (instr_on < 0) {
+        const char* e = getenv("MT_PROF_INSTR");
+        instr_on = e != NULL;
+        for (const char* q = e; q && *q; ) { int v = atoi(q); if (v > 0 && v < 32) instr_tids |= 1u << v; q = strchr(q, ','); if (q) q++; }
+        if (instr_on) {                          /* what one reading costs between two others: taken off every segment */
+            uint64_t best = ~0ull;
+            for (int i = 0; i < 2000; i++) { uint64_t a = plat_thread_instr(), b = plat_thread_instr(); if (b - a < best) best = b - a; }
+            instr_ovh = best;
+        }
+    }
+    if (!instr_on || !(instr_tids >> t & 1)) return;
+    uint64_t now = plat_thread_instr();
+    if (g_vi_count - WIN_LO < WIN_HI - WIN_LO && instr_last[t]) {
+        uint64_t d = now - instr_last[t];
+        int dp = stk[t].depth;
+        if (dp > 0 && dp <= MAX_DEPTH) {
+            uint32_t a = stk[t].fn[dp - 1], h = ((a >> 2) * 2654435761u) & (TABLE - 1);
+            for (int i = 0; i < TABLE; i++, h = (h + 1) & (TABLE - 1)) {
+                if (itab[h].addr == (uintptr_t)a) { itab[h].instr += d; itab[h].segs++; break; }
+                if (!itab[h].addr) { itab[h].addr = a; itab[h].instr = d; itab[h].segs = 1; break; }
+            }
+        } else instr_outside += d;
+        if (entering) {
+            uint32_t h = ((fn >> 2) * 2654435761u) & (TABLE - 1);
+            for (int i = 0; i < TABLE; i++, h = (h + 1) & (TABLE - 1)) {
+                if (itab[h].addr == (uintptr_t)fn) { itab[h].calls++; break; }
+                if (!itab[h].addr) { itab[h].addr = fn; itab[h].calls = 1; break; }
+            }
+        }
+    }
+    instr_last[t] = plat_thread_instr();         /* the counting itself left out */
+}
+#define INSTR_NOTE(t, e, f) instr_note(t, e, f)
+#else
+#define INSTR_NOTE(t, e, f) ((void)0)
+#endif
+
 NOI void __cyg_profile_func_enter(void* fn, void* site) {
     (void)site;
     int t = g_prof_tid;
     if ((unsigned)t >= MAX_TID) return;
+    INSTR_NOTE(t, 1, (uint32_t)(uintptr_t)fn);
     int d = stk[t].depth;
     if (d < MAX_DEPTH) stk[t].fn[d] = (uint32_t)(uintptr_t)fn;
     stk[t].depth = d + 1;
@@ -58,6 +106,7 @@ NOI void __cyg_profile_func_exit(void* fn, void* site) {
     (void)fn; (void)site;
     int t = g_prof_tid;
     if ((unsigned)t >= MAX_TID) return;
+    INSTR_NOTE(t, 0, 0);
     if (stk[t].depth > 0) stk[t].depth--;
 }
 
@@ -107,6 +156,11 @@ NOI static void sampler(void* arg) {
 
 void prof_start(void) {
     high = (uintptr_t)(void*)&prof_start & ~(uintptr_t)0xFFFFFFFFu;
+#ifdef MT_HOST
+    const char* w = getenv("MT_PROF_WIN");
+    unsigned lo, hi;
+    if (w && sscanf(w, "%u-%u", &lo, &hi) == 2 && hi > lo) { WIN_LO = lo; WIN_HI = hi; }
+#endif
     plat_sampler_start(sampler);
     LOGI(LOG_PERF, "profiling build: sampling the running game function every 1 ms, prof.txt at exit");
 }
@@ -142,6 +196,17 @@ void prof_write(void) {
     fprintf(f, "# section window VI %u-%u: samples %u: game %u, pacing sleep %u, outside game code %u\n# window threads:",
             WIN_LO, WIN_HI, (unsigned)w_samples, (unsigned)(w_samples - w_sleep - w_outside), (unsigned)w_sleep, (unsigned)w_outside);
     for (int i = 0; i < MAX_TID; i++) if (w_thread[i]) fprintf(f, " T%d %u", i, (unsigned)w_thread[i]);
+#ifdef MT_HOST
+    if (instr_on > 0) {
+        fprintf(f, "# section instr (threads mask %08X, outside game functions %llu, %llu a reading)\n# addr instructions calls\n", (unsigned)instr_tids,
+                (unsigned long long)instr_outside, (unsigned long long)instr_ovh);
+        for (int i = 0; i < TABLE; i++)
+            if (itab[i].addr) {
+                uint64_t o = (uint64_t)itab[i].segs * instr_ovh;
+                fprintf(f, "%p %llu %u\n", (void*)(high | itab[i].addr), (unsigned long long)(itab[i].instr > o ? itab[i].instr - o : 0), (unsigned)itab[i].calls);
+            }
+    }
+#endif
     fprintf(f, "\n# addr self incl calls\n");
     for (int i = 0; i < TABLE; i++)
         if (wtab[i].addr) fprintf(f, "%p %u %u %u\n", (void*)wtab[i].addr, (unsigned)wtab[i].self, (unsigned)wtab[i].incl, (unsigned)wtab[i].calls);

@@ -14,6 +14,7 @@
 #include <pspnet_adhoc.h>
 #include <pspnet_adhocctl.h>
 #include <pspwlan.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -232,9 +233,13 @@ static uint32_t me_queue(void (*fn)(void*), void* arg, uint32_t size) {
     return seq;
 }
 /* us waited; 0 if done already. Then arg's lines are fresh in the CPU's cache. */
+static volatile int me_parking;          /* the EBOOT is ending: me_park */
 static uint32_t me_finish(uint32_t seq) {
     uint64_t t0 = 0;
     uint32_t waited = 0;
+    /* Exiting: the ME has left (or is leaving) its jobs; a job still queued is dropped, nothing will be
+     * heard any more (the PSP test of 82702ad waited 500 ms for one and logged six warnings). */
+    if (me_parking) return 0;
     if (me_ok && (int32_t)(me->done - seq) < 0) {
         t0 = plat_time_us();
         int polls = 0;
@@ -401,6 +406,59 @@ static void me_bench(void) {
 int plat_me_async(void) { return me_ok; }
 const char* plat_me_name(void) { return me_ok ? "Media Engine" : "main CPU"; }
 
+/* mt_me.prx is inside EBOOT.PBP (DATA.PSAR entry MEK1, tools/make_psar.py): the EBOOT is the only
+ * file to copy. Loaded from the open EBOOT at the entry's offset; if the firmware refuses that, from a
+ * copy in memory; if that is refused too, from a file next to the EBOOT, written from the entry only
+ * when it is missing or different (one Memory Stick write, the first time). Called with the I/O lock. */
+static SceUID me_load_module(const char** how) {
+    uint32_t off = 0, size = 0;
+    char path[300];
+    snprintf(path, sizeof(path), "%s/mt_me.prx", dir);
+    if (!rom_psar_entry("MEK1", &off, &size) || size == 0 || size > 256 * 1024) {
+        *how = "from the file next to EBOOT.PBP (none inside it)";
+        return sceKernelLoadModule(path, 0, NULL);
+    }
+    SceUID mod = -1;
+    SceUID fd = sceIoOpen(eboot, PSP_O_RDONLY, 0);
+    if (fd >= 0) {
+        if (sceIoLseek(fd, off, PSP_SEEK_SET) == (SceOff)off) mod = sceKernelLoadModuleByID(fd, 0, NULL);
+        sceIoClose(fd);
+    }
+    *how = "from inside EBOOT.PBP";
+    if (mod >= 0) return mod;
+    LOGI(LOG_BOOT, "Media Engine: mt_me.prx from inside EBOOT.PBP (offset 0x%X, %u bytes) refused (%08X): from memory",
+         (unsigned)off, (unsigned)size, (unsigned)mod);
+    uint8_t* buf = (uint8_t*)memalign(64, size);
+    int got = -1;
+    if (buf && (fd = sceIoOpen(eboot, PSP_O_RDONLY, 0)) >= 0) {
+        if (sceIoLseek(fd, off, PSP_SEEK_SET) == (SceOff)off) got = sceIoRead(fd, buf, size);
+        sceIoClose(fd);
+    }
+    if (got == (int)size) {
+        mod = sceKernelLoadModuleBufferUsbWlan(size, buf, 0, NULL);
+        *how = "from inside EBOOT.PBP, through memory";
+        if (mod < 0) {
+            LOGI(LOG_BOOT, "Media Engine: mt_me.prx from memory refused (%08X): from a file next to EBOOT.PBP", (unsigned)mod);
+            uint8_t* old = (uint8_t*)memalign(64, size + 1);
+            int same = 0;
+            if (old && (fd = sceIoOpen(path, PSP_O_RDONLY, 0)) >= 0) {
+                same = sceIoRead(fd, old, size + 1) == (int)size && memcmp(old, buf, size) == 0;
+                sceIoClose(fd);
+            }
+            free(old);
+            if (!same && (fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777)) >= 0) {
+                int w = sceIoWrite(fd, buf, size);
+                sceIoClose(fd);
+                LOGI(LOG_BOOT, "Media Engine: %s written from inside EBOOT.PBP (%d of %u bytes)", path, w, (unsigned)size);
+            }
+            mod = sceKernelLoadModule(path, 0, NULL);
+            *how = same ? "from the file next to EBOOT.PBP (the same as inside it)" : "from the file next to EBOOT.PBP, written from inside it";
+        }
+    }
+    free(buf);
+    return mod;
+}
+
 void plat_me_init(void) {
     sceKernelDcacheWritebackInvalidateAll();           /* no cached copy of the line, ever */
     me = (volatile struct MeCtl*)((uint32_t)&me_ctl_mem | 0x40000000u);
@@ -420,25 +478,24 @@ void plat_me_init(void) {
         LOGI(LOG_BOOT, "Media Engine: none in an emulator: audio tasks on the main CPU");
         return;
     }
-    char path[300];
-    snprintf(path, sizeof(path), "%s/mt_me.prx", dir);
     plat_io_lock();
-    SceUID mod = sceKernelLoadModule(path, 0, NULL);
+    const char* how = NULL;
+    SceUID mod = me_load_module(&how);
     int status = 0, r = mod;
     if (mod >= 0) r = sceKernelStartModule(mod, 0, NULL, &status, NULL);
     plat_io_unlock();
     if (mod < 0 || r < 0) {
         me_why = "mt_me.prx not loaded";
-        LOGW(LOG_BOOT, "Media Engine: %s not loaded (%08X, start %08X): audio tasks on the main CPU (put mt_me.prx next to EBOOT.PBP)",
-             path, (unsigned)mod, (unsigned)r);
+        LOGW(LOG_BOOT, "Media Engine: mt_me.prx not loaded (%08X, start %08X): audio tasks on the main CPU", (unsigned)mod, (unsigned)r);
         return;
     }
     if (me->boot_status != ME_PRX_VERSION) {
         me_why = me->boot_status ? "mt_me.prx from another build" : "mt_me.prx did not start it";
-        LOGW(LOG_BOOT, "Media Engine: %s (status %u, this EBOOT needs %u): audio tasks on the main CPU (copy the mt_me.prx of this zip next to EBOOT.PBP)",
-             me_why, (unsigned)me->boot_status, (unsigned)ME_PRX_VERSION);
+        LOGW(LOG_BOOT, "Media Engine: %s (%s; status %u, this EBOOT needs %u): audio tasks on the main CPU",
+             me_why, how, (unsigned)me->boot_status, (unsigned)ME_PRX_VERSION);
         return;
     }
+    LOGI(LOG_BOOT, "Media Engine: mt_me.prx loaded %s", how);
     me_ok = 1;
     uint64_t t0 = plat_time_us();
     me_ping_word[0] = 0;
@@ -459,6 +516,7 @@ static void me_resumed(void) { if (me && me_ok) me->reboot_req = me->reboot_req 
  * memory. Exiting while it still ran the EBOOT's code froze the whole PSP after the HOME menu. */
 static void me_park(void) {
     if (!me) return;
+    me_parking = 1;
     me->init = 0;
     __asm__ volatile ("sync");
     if (!me_ok && me->boot_status == 0) return;
@@ -815,6 +873,11 @@ static SceUID net_sema = -1;
 static uint32_t net_tx_err, net_rx_err, net_last_err, net_rejoins;
 static volatile int ctl_state = -1;      /* sceNetAdhocctlGetState, as the net thread last read it (1: in the group) */
 static uint64_t link_bad_since;
+static int rejoin_try;                   /* tries since this PSP left the group (link_check) */
+static volatile int net_seek;            /* net.c: looking for a host that has not been heard (plat_net_seek) */
+static uint64_t alone_since;
+static uint32_t net_regroups;
+static struct productStruct adhoc_product;
 
 static void net_mem(const char* when) {
     LOGI(LOG_NET, "PSP: %s: free memory %u KB, largest block %u KB", when, (unsigned)(sceKernelTotalFreeMemSize() / 1024),
@@ -882,26 +945,83 @@ static int ctl_join(int ms) {            /* 1 once in the group */
     }
     return 0;
 }
-/* While up, every 200 ms: still in the group? Out of it for 1 s: join again with a new socket
- * (net.c shows "waiting" meanwhile, and ends the session after 10 s without a word). */
+/* Leaves the group and waits until the PSP says so (the state is not 1 at once after a Disconnect:
+ * a Connect too early may find the old group half closed). */
+static void ctl_leave(int ms) {
+    sceNetAdhocctlDisconnect();
+    for (int i = 0; i < ms / 50; i++) {
+        int st = 0;
+        if (sceNetAdhocctlGetState(&st) < 0 || st == 0) break;
+        sceKernelDelayThread(50000);
+    }
+    sceKernelDelayThread(100000);
+}
+/* Into the group again with a new socket: leave and connect; from the second try, the ad hoc control
+ * itself is restarted first (Term/Init, as at the start). 8.5 s at most per try. */
+static int rejoin(void) {
+    if (pdp >= 0) { sceNetAdhocPdpDelete(pdp, 0); pdp = -1; }
+    ctl_leave(1500);
+    if (rejoin_try >= 2 && ok_ctl) {
+        sceNetAdhocctlTerm();
+        int rc = sceNetAdhocctlInit(0x2000, NET_PRIO, &adhoc_product);
+        LOGI(LOG_NET, "PSP: ad hoc control restarted (%08X)", (unsigned)rc);
+        if (rc < 0) { ok_ctl = 0; return 0; }
+    }
+    if (!ok_ctl) return 0;
+    int ok = sceNetAdhocctlConnect(ADHOC_GROUP) >= 0 && ctl_join(7000);
+    if (ok) pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
+    if (ok && pdp >= 0) net_threads();
+    return ok && pdp >= 0;
+}
+/* While up, every 200 ms: still in the group? Out of it for 1 s: join again (net.c shows "waiting"
+ * meanwhile, and ends the session after 20 s without a word: room for two tries). In the PSP test of
+ * 82702ad one PSP left the group in a match and two plain rejoins (Disconnect, 200 ms, Connect) failed;
+ * another time one worked in 4.5 s. */
 static void link_check(void) {
     int st = 0;
     if (sceNetAdhocctlGetState(&st) < 0) st = -1;
     ctl_state = st;
-    if (st == 1) { link_bad_since = 0; return; }
+    if (st == 1 && pdp >= 0) { link_bad_since = 0; rejoin_try = 0; return; }
     uint64_t t = plat_time_us();
     if (!link_bad_since) { link_bad_since = t; LOGW(LOG_NET, "PSP: out of the ad hoc group (state %d)", st); return; }
     if (t - link_bad_since < 1000000) return;
     net_rejoins++;
-    if (pdp >= 0) { sceNetAdhocPdpDelete(pdp, 0); pdp = -1; }
-    sceNetAdhocctlDisconnect();
-    sceKernelDelayThread(200000);
-    int ok = sceNetAdhocctlConnect(ADHOC_GROUP) >= 0 && ctl_join(6000);
-    if (ok) pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
-    LOGW(LOG_NET, "PSP: joining the ad hoc group again (%u): %s", (unsigned)net_rejoins, ok && pdp >= 0 ? "in it" : "failed");
-    if (ok && pdp >= 0) net_threads();
-    link_bad_since = ok && pdp >= 0 ? 0 : plat_time_us();
+    rejoin_try++;
+    int ok = rejoin();
+    LOGW(LOG_NET, "PSP: joining the ad hoc group again (%u, try %d): %s, %u ms after leaving it", (unsigned)net_rejoins, rejoin_try,
+         ok ? "in it" : "failed", (unsigned)((plat_time_us() - link_bad_since) / 1000));
+    if (ok) { link_bad_since = 0; rejoin_try = 0; ctl_state = 1; }
 }
+/* The other PSPs in this one's group (-1: not readable). */
+static int ctl_peers(void) {
+    static SceNetAdhocctlPeerInfo pl[8];
+    int len = (int)sizeof pl;
+    if (sceNetAdhocctlGetPeerList(&len, pl) < 0) return -1;
+    return len / (int)sizeof(SceNetAdhocctlPeerInfo);
+}
+/* While net.c looks for a host it has not heard: two PSPs that connect at the same moment can each
+ * make a group of the same name, and those never merged (PSP test of 82702ad: 53 s apart, the window
+ * closed with no session). Alone in the group for 4 s (plus up to 2 s from this PSP's address, so two
+ * that look at once do not leave together), this one leaves and connects again, which joins the
+ * other's group when there is one. */
+static void seek_check(void) {
+    if (!net_seek || ctl_state != 1 || pdp < 0) { alone_since = 0; return; }
+    int n = ctl_peers();
+    uint64_t t = plat_time_us();
+    if (n > 0) { alone_since = 0; return; }
+    if (!alone_since) { alone_since = t; return; }
+    if (t - alone_since < 4000000u + (uint64_t)(self_mac[5] % 9u) * 250000u) return;
+    net_regroups++;
+    LOGW(LOG_NET, "PSP: looking for a host, alone in the ad hoc group for %u ms (peer list %d): connecting again (%u)",
+         (unsigned)((t - alone_since) / 1000), n, (unsigned)net_regroups);
+    rejoin_try = 0;
+    int ok = rejoin();
+    LOGI(LOG_NET, "PSP: connected again: %s, %d other PSPs in the group, %u ms", ok ? "in a group" : "failed", ok ? ctl_peers() : -1,
+         (unsigned)((plat_time_us() - t) / 1000));
+    if (!ok) link_bad_since = plat_time_us();     /* link_check tries again */
+    alone_since = 0;
+}
+void plat_net_seek(int on) { net_seek = on; }
 static int adhoc_up(void) {
     uint64_t t0 = plat_time_us();
     net_mem("before the network");
@@ -918,10 +1038,9 @@ static int adhoc_up(void) {
     rc = sceNetAdhocInit();
     if (rc < 0) return adhoc_fail("sceNetAdhocInit", rc);
     ok_adhocinit = 1;
-    struct productStruct product;
-    memset(&product, 0, sizeof product);
-    memcpy(product.product, "MTENNIS64", 9);
-    rc = sceNetAdhocctlInit(0x2000, NET_PRIO, &product);
+    memset(&adhoc_product, 0, sizeof adhoc_product);
+    memcpy(adhoc_product.product, "MTENNIS64", 9);
+    rc = sceNetAdhocctlInit(0x2000, NET_PRIO, &adhoc_product);
     if (rc < 0) return adhoc_fail("sceNetAdhocctlInit", rc);
     ok_ctl = 1;
     /* The first PSP test: one try stayed out of the group for 15 s, the next joined in 4 s. */
@@ -937,7 +1056,7 @@ static int adhoc_up(void) {
         joined = ctl_join(10000);
     }
     if (!joined) return adhoc_fail(net_want ? "joining the ad hoc group (3 tries of 10 s)" : "joining the ad hoc group (cancelled)", ctl_state);
-    link_bad_since = 0;
+    link_bad_since = 0; rejoin_try = 0; alone_since = 0;
     sceWlanGetEtherAddr(self_mac);
     pdp = sceNetAdhocPdpCreate(self_mac, ADHOC_PORT, 0x8000, 0);
     if (pdp < 0) return adhoc_fail("sceNetAdhocPdpCreate", pdp);
@@ -974,6 +1093,7 @@ static void net_thread(void* arg) {
             SceUInt to = 200000;
             sceKernelWaitSema(net_sema, 1, &to);
             if (net_want && net_st == 2) link_check();
+            if (net_want && net_st == 2) seek_check();
             continue;
         }
         sceKernelWaitSema(net_sema, 1, NULL);
@@ -984,7 +1104,7 @@ int plat_net_start(void) {
         net_sema = sceKernelCreateSema("mt_net", 0, 0, 100, NULL);
         if (net_sema < 0 || start_thread("mt_net", net_thread, NULL, 16, NET_PRIO) < 0) return -1;
     }
-    net_tx_err = net_rx_err = net_rejoins = 0; net_last_err = 0; ctl_state = -1;
+    net_tx_err = net_rx_err = net_rejoins = net_regroups = 0; net_last_err = 0; ctl_state = -1; net_seek = 0;
     net_want = 1;
     sceKernelSignalSema(net_sema, 1);
     return 0;
@@ -1025,11 +1145,11 @@ int plat_net_recv(uint8_t from[6], void* p, int cap) {
     return len;
 }
 const char* plat_net_status(void) {
-    static char b[120];
+    static char b[160];
     char st[16];
     if (ctl_state == 1) snprintf(st, sizeof st, "joined"); else snprintf(st, sizeof st, "state %d", ctl_state);
-    snprintf(b, sizeof b, "group %s, radio send errors %u (last %08X), receive errors %u, joined again %u",
-             st, (unsigned)net_tx_err, (unsigned)net_last_err, (unsigned)net_rx_err, (unsigned)net_rejoins);
+    snprintf(b, sizeof b, "group %s, radio send errors %u (last %08X), receive errors %u, joined again %u, connected again alone %u",
+             st, (unsigned)net_tx_err, (unsigned)net_last_err, (unsigned)net_rx_err, (unsigned)net_rejoins, (unsigned)net_regroups);
     return b;
 }
 void plat_net_stop(void) {

@@ -44,6 +44,7 @@ extern uint32_t g_rom_size;
 int  rom_load(const char* dir);
 void rom_to_rdram(uint32_t vaddr, uint32_t rom_off, uint32_t len);
 void rom_close(void);                     /* exit path, with plat_io_lock held */
+int  rom_psar_entry(const char* tag, uint32_t* off, uint32_t* size);   /* in this EBOOT.PBP */
 
 /* overlays.c */
 void overlays_init(void);
@@ -105,7 +106,7 @@ typedef struct {
     uint64_t loads, load_us, code_loads;
     uint64_t gfx_tasks, audio_tasks, other_tasks, swaps, ai_bytes;
     uint64_t audio_run, audio_us, audio_write_bytes;   /* audio tasks run (audio.c), their time, bytes they wrote */
-    uint64_t sleep_us, late_vis;
+    uint64_t sleep_us, late_vis, gave_up, gave_up_us;   /* gave_up: times the game was so late its lost time was let go */
     uint64_t eep_reads, eep_writes;
     uint64_t rom_hits, rom_misses, rom_miss_us;   /* ROM cache (when the ROM is not kept in memory) */
 } Perf;
@@ -114,6 +115,7 @@ void perf_start(void);
 void perf_gfx_task(void);
 uint64_t perf_vi(void);                  /* returns the time it spent (not game CPU time) */
 extern uint32_t mt_xlat_count;
+extern uint32_t mt_past_ram;                   /* game accesses past its RAM (tlb.c) */
 void perf_final(const char* why);
 void perf_thread_cpu(int id, uint64_t us);
 uint64_t perf_cpu_except(int a, int b);

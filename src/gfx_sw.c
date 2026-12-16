@@ -45,7 +45,7 @@ int gb_init(void) {
         while (*s == ',' || *s == ' ') s++;
     }
     if (getenv("MT_SHOT_EVERY")) shot_every = (uint32_t)atoi(getenv("MT_SHOT_EVERY"));
-    shot_next = shot_every;
+    shot_next = getenv("MT_SHOT_FROM") ? (uint32_t)atoi(getenv("MT_SHOT_FROM")) : shot_every;   /* MT_SHOT_FROM=vi: the first one */
     null_raster = getenv("MT_GFX_NULL") != NULL;
     return 0;
 }

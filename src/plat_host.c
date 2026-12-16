@@ -11,6 +11,7 @@
  *   MT_SNAP_LOAD "vi:file" load such a state at this run's VI vi: from then on this run is the other
  *   MT_WATCH     "addr,addr,..." game RAM bytes logged (EVT) whenever they change, read at each
  *                controller read (e.g. the score: 8015344A..80153450)
+ *   MT_XLAT_TEST at the first controller read, writes and reads past the game's RAM (the tlb.c guard)
  *   MT_POKE      "vi-vi:addr=val,..." game RAM bytes written at each controller read between those
  *                VIs, as a GameShark does (whole matches in a test: the score held near the end) */
 #include <pthread.h>
@@ -155,6 +156,12 @@ static void ram_hooks(void) {
     static uint8_t last[16];
     if (!init) {
         init = 1;
+        if (getenv("MT_XLAT_TEST")) {   /* the guard for accesses past the game's RAM (tlb.c): they land on the trash page */
+            wr32(0x82160D74u, 0x12345678u);
+            uint32_t back = rd32(0x82160D74u), k1 = rd32(0xA2160D74u), trash = rd32(0x80400D74u), cart = rd32(CART_HANDLE);
+            LOGI(LOG_EVT, "xlat test: past-RAM write read back %08X, through KSEG1 %08X, trash page %08X, cartridge handle word %08X, game RAM 80153424 %08X",
+                 (unsigned)back, (unsigned)k1, (unsigned)trash, (unsigned)cart, (unsigned)rd32(0x80153424u));
+        }
         const char* w = getenv("MT_WATCH");
         while (w && *w && nwatch < 16) {
             watch[nwatch] = (uint32_t)strtoul(w, NULL, 16) & 0x3FFFFF;
@@ -370,6 +377,7 @@ const char* plat_net_status(void) {
              net_starve ? ", stack runs only while the game sleeps" : "");
     return b;
 }
+void plat_net_seek(int on) { (void)on; }     /* one network here: no groups to merge */
 void plat_net_stop(void) {
     if (net_fd >= 0) { net_stack_run(); held_flush(); close(net_fd); }
     net_fd = -1; held_n = 0; tx_n = rx_n = 0;
@@ -399,6 +407,27 @@ void plat_sampler_start(void (*fn)(void*)) {
 void plat_wait_exit(const char* msg) { fprintf(stderr, "FATAL: %s\n", msg); exit(1); }
 
 void rt_main(const char* dir);
+
+#ifdef MT_MEMCHECK
+#include <dlfcn.h>
+/* include/recomp.h: a game access past RAM. Each calling place once (its function and offset). */
+gpr mt_memck_hit(gpr address) {
+    static void* seen[256];
+    static unsigned n_seen, hits;
+    void* where = __builtin_return_address(0);
+    hits++;
+    unsigned i;
+    for (i = 0; i < n_seen && seen[i] != where; i++) { }
+    if (i == n_seen && n_seen < 256) {
+        seen[n_seen++] = where;
+        Dl_info di;
+        const char* fn = dladdr(where, &di) && di.dli_sname ? di.dli_sname : "?";
+        LOGW(LOG_MEM, "MEMCK %s+0x%lx: the game touched %08X (past its RAM) at VI %u (hit %u)", fn,
+             (unsigned long)((uintptr_t)where - (uintptr_t)di.dli_saddr), (unsigned)address, (unsigned)g_vi_count, hits);
+    }
+    return 0x80000000u + RDRAM_SIZE;    /* the TLB trash page */
+}
+#endif
 
 /* A crash in the game's code (a load outside RDRAM the bounds check let through): the MIPS
  * registers (recompiled code keeps its context in x19) and the VI, to stderr. */

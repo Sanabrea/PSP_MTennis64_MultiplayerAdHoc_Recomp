@@ -5,13 +5,16 @@
   ROM1 = the ROM, any byte order (personal builds only: never distribute the result)
   CRC1 = u32 CRC32 of the ROM in .z64 order, computed here so the PSP does not have to read
          all 16 MiB from the Memory Stick at every start to check it
+  MEK1 = mt_me.prx, the kernel module that starts the Media Engine (src/plat_psp.c loads it from
+         here: the EBOOT is the only file to copy)
 
-usage: make_psar.py [--rom game.z64] -o data.psar
+usage: make_psar.py [--rom game.z64] [--mek mt_me.prx] -o data.psar
 """
 import argparse, struct, zlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--rom')
+ap.add_argument('--mek')
 ap.add_argument('-o', required=True)
 a = ap.parse_args()
 entries = []
@@ -29,6 +32,8 @@ if a.rom:
     crc = zlib.crc32(bytes(z)) & 0xFFFFFFFF
     entries.append((b'CRC1', struct.pack('<I', crc)))
     print('ROM CRC32 %08X' % crc)
+if a.mek:
+    entries.append((b'MEK1', open(a.mek, 'rb').read()))
 hdr_len = 8 + 4 + 12 * len(entries)
 off = (hdr_len + 15) & ~15
 table = b''

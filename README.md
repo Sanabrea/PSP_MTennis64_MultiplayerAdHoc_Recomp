@@ -109,6 +109,7 @@ The full story, with the problems met and how each was solved, is in the documen
 | [docs/PORTING-OTHER-GAMES.md](docs/PORTING-OTHER-GAMES.md) | Using this project as a template for another N64 game on the PSP. |
 | [docs/LOG.md](docs/LOG.md) | The development build's `log.txt`: every category and what it tells. |
 | [NOTES.md](NOTES.md) | The development journal, in order, with every measurement and decision. |
+| [docs/BUILD-IDS.md](docs/BUILD-IDS.md) | The build ids the notes use, mapped to the commits of this repository. |
 
 In short:
 

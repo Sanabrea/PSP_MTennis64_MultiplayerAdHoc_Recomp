@@ -9,7 +9,7 @@ format is in [`docs/LOG.md`](LOG.md); building step by step is in [`docs/BUILDIN
 this project as a template for another game, see [`docs/PORTING-OTHER-GAMES.md`](PORTING-OTHER-GAMES.md).
 
 Builds are named by the commit ids of the development history (for example `a5b0b63`, `f3e0df0`, `cc58348`), as
-the notes name them. The public history may carry different ids.
+the notes name them. The published history carries them under new ids: see [BUILD-IDS.md](BUILD-IDS.md).
 
 Nothing from the game (code, data, assets, generated C) is in this repository. Everything generated from the ROM
 lives outside it, and every player brings their own ROM.

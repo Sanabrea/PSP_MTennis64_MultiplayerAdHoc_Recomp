@@ -19,6 +19,8 @@
 #   - per 300-VI window: pixels copied from the screen, textures evicted, rectangles not emulated
 #     (printed; over the limits below = failure). Triangles the game draws into images the CPU
 #     holds (none: the players' shadows are drawn by the GE): printed, not a failure.
+#   - a run that ends as the PSP's HOME exit (audio jobs left, last report between two windows)
+#     ends within 60 s with no errors ("exit": 2d00cb9 hung there on the PSP).
 # Then tools/psp-sim/run.sh, which holds the speed and smoothness the user approved on the PSP.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -89,5 +91,21 @@ for s in attract exhibition doubles cup cupdoubles bowser piranha ringshot quit;
     if [ ${#bad[@]} = 0 ]; then echo "ok"; else echo "FAIL: ${bad[*]}"; fail=1; fi
     grep -h "!W\|!E\|no memory\|wrote its RAM there\|left to the game's RAM" "$log" | grep -v "draws 3D into it" | sed -E 's/^ +[0-9.]+ //' | cut -c1-150 | sort | uniq -c | head -5 | sed 's/^/      /'
 done
+# The PSP's HOME exit (2d00cb9 left both PSPs on "Please wait..."): the Media Engine leaves its jobs
+# and the last report (RAM hash) comes between two windows, audio tasks still in flight: the run must
+# end, with no errors, within 60 s (MT_EXIT_HOME, src/sched.c).
+mkdir -p "$out/exit"
+MT_DIR="$out/exit" MT_SECONDS=41 MT_EXIT_HOME=1 MT_ROM="$rom" "$bin" >"$out/exit/stdout.txt" 2>&1 &
+ep=$!
+for i in $(seq 1 120); do kill -0 $ep 2>/dev/null || break; sleep 0.5; done
+if kill -0 $ep 2>/dev/null; then
+    kill -9 $ep; wait $ep 2>/dev/null
+    echo "exit        FAIL: the HOME exit hung (last line: $(tail -1 "$out/exit/log.txt" | sed -E 's/^ +[0-9.]+ //' | cut -c1-90))"; fail=1
+else
+    wait $ep; rc=$?
+    e=$(grep -c "!W\|!E" "$out/exit/log.txt")
+    if [ $rc = 0 ] && [ "$e" = 0 ] && grep -q "HOME exit" "$out/exit/log.txt"; then echo "exit        as the PSP's HOME exit, audio in flight: ended  ok"
+    else echo "exit        FAIL: exit code $rc, $e warnings/errors"; fail=1; fi
+fi
 [ $fail = 0 ] && echo "MAC CHECK PASSED" || echo "MAC CHECK FAILED"
 exit $fail

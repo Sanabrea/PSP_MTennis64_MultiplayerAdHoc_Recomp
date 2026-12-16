@@ -43,6 +43,7 @@ void plat_me_start(void (*fn)(void*), void* arg, uint32_t size);
 uint32_t plat_me_wait(void* arg, uint32_t size);   /* waits for it; then arg's lines are fresh; us waited */
 int plat_me_poll(void* arg, uint32_t size);   /* 1 if done (then as after plat_me_wait), 0 if still running: never waits */
 int plat_me_leaving(void);                 /* the EBOOT is ending: jobs are left as they are */
+void plat_me_leave(void);                  /* Mac only (MT_EXIT_HOME): from now on as plat_me_leaving on the PSP's exit */
 uint32_t plat_me_last_us(void);              /* the last job's time on the main CPU (0: it ran on the Media Engine) */
 uint32_t plat_me_ticks_per_ms(void);         /* the Media Engine's CP0 Count per ms (0: unknown, or no ME) */
 int plat_me_async(void);                     /* 1: jobs run beside the main CPU (0: in plat_me_start) */

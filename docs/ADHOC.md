@@ -287,6 +287,22 @@ in the main menu 0.1-0.2 s after OK.
   (sceKernelLoadModuleByID 80020146, from memory 80020149), so the EBOOT writes it next to itself
   the first time and loads it from there: still one file to copy.
 
+## The PSP test of 2d00cb9 (2026-12-16): the cause confirmed; the HOME exit hung
+
+- Both PSPs boot with `FPU: threads start with FCR31 00000E00 (exception traps on: invalid
+  divide-by-zero overflow)`, and both logged `THR FPE game T4 at VI 16802: divide-by-zero` (5 times
+  to VI 16824) in the same game moment, then played on to VI 25322 with the same RAM hashes: before
+  2d00cb9 both would have stopped there, as in every silent freeze.
+- HOME -> quit left both on "Please wait..." until the battery came out; no line after the last
+  window. 2d00cb9's skip of a job the Media Engine had left (apply_one) did not count it done, and
+  the exit's last RAM hash (perf_final -> rdram_hash32 -> audio_sync) waited for it forever in the
+  exit thread, at priority 0x11 (the power switch went unanswered too). The f3e0df0 exits worked
+  because the job was applied (and logged an error). Fixed: such a job counts as done, and
+  apply_upto leaves (with an error line) a job that a collect did not advance.
+- The Mac did not see it: every run ended at a 300-VI report, all jobs collected. `MT_EXIT_HOME=1`
+  ends a run as the PSP's exit (jobs left as they are), and mac-check now ends one at VI 2460 (between
+  reports): 2d00cb9's code hung there, the fix ends in 8 s with no errors.
+
 ## Next
 
 1. Two PSPs: the network up, the start, a few points of a 2P match, the NET lines of both logs side

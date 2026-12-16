@@ -267,6 +267,9 @@ static void advance_time(void) {
         if (cur) TCPU_MARK(cur);
         if (g_stop_vi && g_vi_count >= g_stop_vi) {
             net_bye();
+#ifdef MT_HOST
+            if (getenv("MT_EXIT_HOME")) { plat_me_leave(); LOGI(LOG_THR, "exit as the PSP's HOME exit: the audio jobs in flight are left"); }
+#endif
             perf_final("test length reached");
             log_close("test finished");
             plat_exit(log_errors() ? 2 : 0);

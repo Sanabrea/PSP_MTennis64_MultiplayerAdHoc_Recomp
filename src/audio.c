@@ -459,8 +459,11 @@ static void apply_one(uint32_t seq) {
     if (sim > 0) spin_until(jinfo[seq % NJOB].sim_done);
     uint32_t waited = plat_me_wait(j, sizeof(*j));
     /* The EBOOT is ending (HOME): the Media Engine has left its jobs, this one may be half done;
-     * nothing of it is used any more (the PSP test of f3e0df0 logged an error per PSP at the exit). */
-    if (plat_me_leaving()) return;
+     * nothing of it is used any more (the PSP test of f3e0df0 logged an error per PSP at the exit).
+     * Counted as done: 2d00cb9 returned without it, and the exit's last RAM hash (audio_sync) then
+     * waited for it forever, at the exit thread's priority: HOME left both PSPs on "Please wait..."
+     * with even the power switch unanswered (the Mac: tools/mac-check, MT_EXIT_HOME). */
+    if (plat_me_leaving()) { applied_seq = seq; return; }
     uint64_t t1 = plat_time_us();
     if (sim > 0) waited = (uint32_t)(t1 - t0);
     if (waited) { win.wait_us += waited; win.waits++; }
@@ -519,7 +522,13 @@ static void apply_one(uint32_t seq) {
     win.cpu_us += plat_time_us() - t1;
     win.cpu_apply += plat_time_us() - t1;
 }
-static void apply_upto(uint32_t seq) { while (applied_seq < seq && applied_seq + 1 < next_seq) apply_one(applied_seq + 1); }
+static void apply_upto(uint32_t seq) {
+    while (applied_seq < seq && applied_seq + 1 < next_seq) {
+        uint32_t a = applied_seq;
+        apply_one(a + 1);
+        if (applied_seq == a) { LOG_N(3, LV_ERROR, LOG_SP, "audio task %u not collected: left (the loop waiting for it would never end)", (unsigned)(a + 1)); break; }
+    }
+}
 
 /* osSpTaskStartGo with an M_AUDTASK: 1 when run (its completion is raised by the caller). */
 int audio_task(uint32_t task) {

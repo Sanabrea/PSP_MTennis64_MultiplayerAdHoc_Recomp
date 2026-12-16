@@ -878,6 +878,11 @@ the PSP started with, and `THR FPE` lines show each such operation. 64-bit divis
 without `make host-divchk` or MT_FPE=1: ASan, UBSan, alignment, memck and lossy-network 2P runs were
 clean. Details: docs/ADHOC.md.
 
+The PSP test of 2d00cb9 confirmed it (FCR31 00000E00 at boot; both PSPs logged the division at VI
+16802 and played on), and its HOME exit hung: a Media Engine job left at the exit was skipped without
+counting it done, and the exit thread's last RAM hash waited for it forever. Fixed; mac-check now ends a
+run as the PSP's HOME exit (MT_EXIT_HOME) between two reports, where the bad build hung.
+
 ## Next steps
 
 -1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with

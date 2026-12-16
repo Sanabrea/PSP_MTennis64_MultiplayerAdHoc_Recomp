@@ -1,8 +1,9 @@
 # Ad hoc play (2 PSPs, one player on each)
 
-Status (2026-12-15): window, session start, lockstep and the PSP's ad hoc transport are written;
-two instances on the Mac play a whole session (into a 2P match) with identical RAM. Nothing of this
-has run on a PSP yet.
+Status (2026-12-16, release 1.0): done and played on two PSP-3000s: singles and doubles matches, the
+Ring Shot and the Bowser Stage, disconnections, and the HOME exit on both PSPs, with identical RAM
+hashes on both to the end. This document keeps the design and every PSP test in order, the failures
+included; the last tests are at the end.
 
 ## What the players see
 
@@ -303,9 +304,26 @@ in the main menu 0.1-0.2 s after OK.
   ends a run as the PSP's exit (jobs left as they are), and mac-check now ends one at VI 2460 (between
   reports): 2d00cb9's code hung there, the fix ends in 8 s with no errors.
 
-## Next
+## The PSP test of cc58348 (2026-12-16): the release
 
-1. Two PSPs: the network up, the start, a few points of a 2P match, the NET lines of both logs side
-   by side (round trip, waits, no DESYNC), free memory with the network modules loaded.
-2. 3P/4P: the window already opens for them ("Play with 2/3 other PSPs"); the host waits for 2 or
-   3 joiners and joiners talk to each other directly for inputs. Not tested yet.
+- Two PSP-3000s, doubles, four sessions (two per PSP, `log.txt` and `log_prev.txt` of each): every
+  session ends with "the player quit from the HOME menu" (the exit hang is gone), and both PSPs
+  logged the same RAM hashes to the end (VI 15150/15152). The FPU fix held: the division by zero came
+  20 times logged plus 331 suppressed on each PSP, and the game played on.
+- A join closed while it was still joining logged `joining the ad hoc group (cancelled) failed`; the
+  Join chosen 2.2 s later got that cancelled try's result ("the network did not start") and the next
+  try joined. Known issue in 1.0 (choose Join again); a fix (a request counter in `plat_psp.c`) was
+  written but left out, because only a PSP can run it.
+- One PSP stalled ~950 ms on three Memory Stick reads (48 KB) mid-match; the other waited for it in
+  lockstep, as designed. A one-off of the Memory Stick.
+- The session's first window (VI 1967-2267) has one 1.5 s frame on both PSPs: the session start.
+
+The released EBOOT (`make release`) writes no log; its RAM hash still runs during a session, as the
+desync check. Two Mac instances of the no-log build kept identical game RAM at every in-session
+check point.
+
+## Not done
+
+- 3 and 4 PSPs: the window already offers them ("Play with 2/3 other PSPs"; the host waits for 2 or 3
+  joiners, and joiners send each other their inputs directly), but it was never tried with more than
+  two PSPs.

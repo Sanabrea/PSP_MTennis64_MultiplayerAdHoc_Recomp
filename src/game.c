@@ -91,7 +91,7 @@ void rt_main(const char* dir) {
     plat_audio_init();
     /* RDRAM first: the ROM can fall back to reading from the Memory Stick, RDRAM cannot. */
     g_rdram = (uint8_t*)plat_alloc_big(RDRAM_SIZE + RDRAM_EXTRA, "N64 RAM");
-    if (!g_rdram) rt_fatal("no memory for the N64 RAM (8 MiB)");
+    if (!g_rdram) rt_fatal("no memory for the N64 RAM");
     if (!rom_load(dir)) rt_fatal("Mario Tennis (USA) ROM not found or not valid");
     plat_mem_log("after loading");
     LOGI(LOG_MEM, "RDRAM %u KB at %p, ROM %s", (unsigned)((RDRAM_SIZE + RDRAM_EXTRA) / 1024), (void*)g_rdram, g_rom ? "in memory" : "read from the Memory Stick");

@@ -1,6 +1,6 @@
 /* Mario Tennis PSP runtime: shared declarations.
  *
- * The recompiled game (RecompiledFuncs/funcs_N.c) runs on an emulated 8 MiB RDRAM. N64Recomp stores it
+ * The recompiled game (RecompiledFuncs/funcs_N.c) runs on an emulated RDRAM (4 MiB here, see below). N64Recomp stores it
  * as little-endian 32-bit words, so byte address a lives at g_rdram[a ^ 3] (MEM_B in recomp.h)
  * and aligned words can be copied as is. The ROM is kept in the same layout (rom.c). */
 #ifndef RT_H

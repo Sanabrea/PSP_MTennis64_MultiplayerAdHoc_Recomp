@@ -164,7 +164,15 @@ static void report(void) {
              D(rom_misses) * 16, D(rom_miss_us) / 1000);
 
     uint64_t th = plat_time_us();
+#ifdef MT_NOLOG
+    /* No log to write it to: hashed only for an ad hoc session's check (about 40 ms on the PSP). The
+     * audio writes are applied as the hash does (audio_sync), so the game's RAM goes exactly as in
+     * the builds the gates and the PSP tests ran. */
+    uint32_t h32 = 0;
+    if (net_in_session()) h32 = rdram_hash32(); else audio_sync();
+#else
     uint32_t h32 = rdram_hash32();
+#endif
     net_ram_hash(g_vi_count, h32);         /* ad hoc: every PSP of a session compares it */
 #ifdef MT_HOST
     { const char* e = getenv("MT_DUMP_RAM_AT"); if (e && vi_listed(e)) { char p[600]; snprintf(p, sizeof p, "%s/ram-%u.bin", plat_dir(), (unsigned)g_vi_count); FILE* f = fopen(p, "wb"); if (f) { fwrite(g_rdram, 1, 0x400000, f); fclose(f); } } }

@@ -1,6 +1,6 @@
 /* Desktop test build (macOS/Linux): same runtime and game code, no screen. Environment:
  *   MT_DIR       folder for log.txt and eeprom.bin (default: run-host)
- *   MT_ROM       ROM file (default: the first .z64/.n64/.v64 in MT_DIR)
+ *   MT_ROM       ROM file (default: the file in MT_DIR that is the ROM, whatever its name)
  *   MT_SECONDS   stop after this many emulated seconds (default 30)
  *   MT_PACED     pace to 60 Hz like the PSP (default: as fast as possible)
  *   MT_PRESS     "vi:buttons,vi:buttons,..." scripted controller 1 input, e.g. "600:1000,610:0";

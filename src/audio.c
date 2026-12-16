@@ -661,7 +661,7 @@ void audio_set_freq(uint32_t hz) { if (hz) plat_audio_rate(hz); }
 
 void audio_ai_buffer(uint32_t vaddr, uint32_t len) {
     if (mode() == M_OFF) return;
-    if (aiq_n == 8) { LOG_N(5, LV_WARN, LOG_AI, "AI buffer dropped (8 waiting for their audio tasks)"); return; }
+    if (aiq_n == 8) { if (!plat_me_leaving()) LOG_N(5, LV_WARN, LOG_AI, "AI buffer dropped (8 waiting for their audio tasks)"); return; }   /* (at the HOME exit the tasks are left: nothing to tell) */
     aiq[aiq_n].phys = phys(vaddr); aiq[aiq_n].len = len & ~3u; aiq[aiq_n].after = next_seq - 1; aiq[aiq_n].sent = 0; aiq_n++;
     {   /* never a skipped write over it (apply_one): the last 8 different buffers */
         static uint32_t ai_next;

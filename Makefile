@@ -47,6 +47,12 @@ INCS     := -Iinclude -I$(GEN) -I$(RECOMP)/src/game -Isrc
 # removes the recompiler's per-instruction float-register asserts.
 GEN_FLAGS := -fno-strict-aliasing -DNDEBUG -w -include include/mt_decls.h -DMT_XFORM=$(XFORM)
 RT_FLAGS  := -fno-strict-aliasing -Wall -Wno-unused-function -DMT_BUILD_ID='"$(BUILD_ID)"' $(EXTRA)
+# LOG=0: no log.txt (the released EBOOTs: make release). Lines are not even formatted; an error's
+# text still reaches the error screen. Development keeps LOG=1: every gate reads the log (docs/LOG.md).
+LOG ?= 1
+ifeq ($(LOG),0)
+RT_FLAGS  += -DMT_NOLOG=1
+endif
 # PROF=1: profiling build (src/prof.c). Only the game's functions get entry/exit hooks.
 PROF      ?= 0
 ifeq ($(PROF),1)
@@ -138,7 +144,7 @@ $(PSP_OUT)/data.psar: tools/make_psar.py $(PSP_OUT)/mt_me.prx
 	python3 tools/make_psar.py --mek $(PSP_OUT)/mt_me.prx -o $@
 
 $(PSP_OUT)/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)/data.psar
-	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO NULL NULL NULL NULL NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data.psar
+	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO art/ICON0.PNG NULL NULL art/PIC1.PNG NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data.psar
 	@ls -lh $@
 
 # Same program, the ROM packed as DATA.PSAR entry ROM1. Contains Nintendo's game: personal use only.
@@ -148,11 +154,18 @@ $(PSP_OUT)/with-rom/EBOOT.PBP: $(PSP_OUT)/mt.prx $(PSP_OUT)/PARAM.SFO $(PSP_OUT)
 	@mkdir -p $(dir $@)
 	$(PSPDEV)/bin/pack-pbp $@ $(PSP_OUT)/PARAM.SFO $(ART_ICON0) NULL NULL $(ART_PIC1) NULL $(PSP_OUT)/mt.prx $(PSP_OUT)/data-rom.psar
 	@ls -lh $@
-# XMB icon (144x80) and background (480x272) for the personal build only, from local-art/ (not in git).
-ART_ICON0 := $(if $(wildcard local-art/ICON0.PNG),local-art/ICON0.PNG,NULL)
-ART_PIC1  := $(if $(wildcard local-art/PIC1.PNG),local-art/PIC1.PNG,NULL)
+# XMB icon (144x80) and background (480x272). The shareable EBOOT: the original art in art/ (tools/
+# make_art.sh draws it from the SVGs). The personal build: local-art/ (not in git) when it is there.
+ART_ICON0 := $(if $(wildcard local-art/ICON0.PNG),local-art/ICON0.PNG,art/ICON0.PNG)
+ART_PIC1  := $(if $(wildcard local-art/PIC1.PNG),local-art/PIC1.PNG,art/PIC1.PNG)
 
 eboot-rom: $(PSP_OUT)/with-rom/EBOOT.PBP
+
+# The released EBOOTs, no log (LOG=0), apart from the development build: build/release/EBOOT.PBP (asks
+# for the ROM; the one to share) and build/release/with-rom/EBOOT.PBP (the ROM inside: personal use).
+release:
+	$(MAKE) psp eboot-rom LOG=0 PSP_OUT=build/release
+.PHONY: release
 
 size: $(PSP_OUT)/mt.elf
 	$(PSPDEV)/bin/psp-size $<

@@ -799,7 +799,11 @@ void plat_wait_exit(const char* msg) {
     const char* why = log_last_error();
     if (why[0] && !strstr(why, msg)) pspDebugScreenPrintf("%.130s\n", why);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
+#ifdef MT_NOLOG
+    pspDebugScreenPrintf("Press X to quit.");
+#else
     pspDebugScreenPrintf("Details in log.txt. Press X to quit.");
+#endif
     SceCtrlData c;
     do { sceKernelDelayThread(50000); sceCtrlPeekBufferPositive(&c, 1); } while (!(c.Buttons & PSP_CTRL_CROSS));
     plat_exit(1);

@@ -4,8 +4,13 @@
 #include <string.h>
 #include "rt.h"
 
+#ifdef MT_NOLOG
+#define RING_SIZE 16                     /* no log.txt: the 320 KB of buffers are left free */
+#define IO_CHUNK  16
+#else
 #define RING_SIZE (256 * 1024)
 #define IO_CHUNK  (64 * 1024)
+#endif
 
 static char ring[RING_SIZE];
 static volatile uint32_t head, tail;     /* producer advances head, writer advances tail */
@@ -31,6 +36,11 @@ void log_suppressed(const char* where, const uint32_t* count, uint32_t limit) {
 }
 
 void log_init(const char* dir) {
+#ifdef MT_NOLOG
+    (void)dir;                     /* the released build: no log.txt (make release, LOG=0) */
+    t0 = plat_time_us();
+    return;
+#endif
     char prev[256];
     snprintf(path, sizeof(path), "%s/log.txt", dir);
     snprintf(prev, sizeof(prev), "%s/log_prev.txt", dir);
@@ -50,6 +60,12 @@ static void ring_put(const char* s, uint32_t n) {
 }
 
 void log_write(int cat, int level, const char* fmt, ...) {
+#ifdef MT_NOLOG
+    /* The released build writes no log: nothing is formatted, but an error's text is still kept for
+     * the error screen (plat_wait_exit). */
+    if (level == LV_WARN) n_warnings++;
+    if (level != LV_ERROR) return;
+#endif
     char line[1024];
     uint64_t us = plat_time_us() - t0;
     int tid = sched_current_id();
@@ -72,6 +88,9 @@ void log_write(int cat, int level, const char* fmt, ...) {
         for (int q = 0; q < n && sp < 5; q++) { if (line[q] != ' ' && (q == 0 || line[q - 1] == ' ')) sp++; k = q; }
         snprintf(last_error, sizeof(last_error), "%.*s", n - 1 - k > 0 ? n - 1 - k : 0, line + k);
     }
+#ifdef MT_NOLOG
+    return;
+#endif
     if (level == LV_WARN) n_warnings++;
     if (!ready) { fwrite(line, 1, n, stderr); return; }
 #ifdef MT_HOST

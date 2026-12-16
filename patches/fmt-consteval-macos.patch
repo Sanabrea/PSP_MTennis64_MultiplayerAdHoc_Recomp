@@ -1,0 +1,15 @@
+diff --git a/include/fmt/base.h b/include/fmt/base.h
+index f6bbde7e..1a2cba8f 100644
+--- a/include/fmt/base.h
++++ b/include/fmt/base.h
+@@ -109,7 +109,9 @@ import std;
+ #endif
+ 
+ // Detect consteval, C++20 constexpr extensions and std::is_constant_evaluated.
+-#if !defined(__cpp_lib_is_constant_evaluated)
++#if defined(FMT_USE_CONSTEVAL)
++/* set on the command line (macOS build fix) */
++#elif !defined(__cpp_lib_is_constant_evaluated)
+ #  define FMT_USE_CONSTEVAL 0
+ #elif FMT_CPLUSPLUS < 201709L
+ #  define FMT_USE_CONSTEVAL 0

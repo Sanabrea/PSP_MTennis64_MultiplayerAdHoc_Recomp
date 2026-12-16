@@ -7,7 +7,8 @@
  *
  * On the ME: no OS. The loop and the functions it calls must never touch the kernel. The ME's data
  * cache is written back and invalidated around every job: it sees what the CPU wrote back, and its
- * results reach RAM. Shipped in the zip next to EBOOT.PBP (never written by the EBOOT). */
+ * results reach RAM. Packed inside EBOOT.PBP (DATA.PSAR entry MEK1, tools/make_psar.py) and written
+ * next to it on first start: the firmware loads a kernel module only from a file of its own. */
 #include <pspkernel.h>
 #include <pspsysreg.h>
 #include <pspexception.h>

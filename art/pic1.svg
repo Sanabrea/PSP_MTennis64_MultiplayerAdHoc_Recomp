@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="272" viewBox="0 0 480 272">
+  <!-- XMB background (480x272), original art: a sunny cartoon tennis court among striped green
+       hills. Rendered to PIC1.PNG by tools/make_art.sh. -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f6fe0"/>
+      <stop offset="0.55" stop-color="#5fb4ff"/>
+      <stop offset="1" stop-color="#bfe6ff"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.82" cy="0.12" r="0.35">
+      <stop offset="0" stop-color="#fffbe0" stop-opacity="0.95"/>
+      <stop offset="0.25" stop-color="#fff2a0" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="stripesA" width="18" height="40" patternUnits="userSpaceOnUse" patternTransform="rotate(8)">
+      <rect width="18" height="40" fill="#3fbf3a"/>
+      <rect width="9" height="40" fill="#53d24a"/>
+    </pattern>
+    <pattern id="stripesB" width="16" height="40" patternUnits="userSpaceOnUse" patternTransform="rotate(-6)">
+      <rect width="16" height="40" fill="#2fa83a"/>
+      <rect width="8" height="40" fill="#45c04c"/>
+    </pattern>
+    <linearGradient id="grass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5ed24a"/>
+      <stop offset="1" stop-color="#2e9a2c"/>
+    </linearGradient>
+    <linearGradient id="court" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f9c6a"/>
+      <stop offset="1" stop-color="#1f8a5a"/>
+    </linearGradient>
+    <linearGradient id="apron" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a78d8"/>
+      <stop offset="1" stop-color="#2459b8"/>
+    </linearGradient>
+    <radialGradient id="ball" cx="0.38" cy="0.32" r="0.75">
+      <stop offset="0" stop-color="#f6ff9a"/>
+      <stop offset="0.55" stop-color="#d7f03a"/>
+      <stop offset="1" stop-color="#9dbb14"/>
+    </radialGradient>
+    <pattern id="mesh" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#20262e" fill-opacity="0.35"/>
+      <path d="M0 0H4M0 0V4" stroke="#0e1318" stroke-width="0.8"/>
+    </pattern>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="1.2"/>
+    </filter>
+  </defs>
+
+  <rect width="480" height="272" fill="url(#sky)"/>
+  <rect width="480" height="272" fill="url(#sun)"/>
+
+  <!-- clouds -->
+  <g fill="#ffffff">
+    <g opacity="0.96"><ellipse cx="78" cy="40" rx="30" ry="14"/><ellipse cx="100" cy="32" rx="20" ry="16"/><ellipse cx="58" cy="44" rx="18" ry="10"/><ellipse cx="118" cy="44" rx="16" ry="9"/></g>
+    <g opacity="0.92"><ellipse cx="300" cy="56" rx="26" ry="11"/><ellipse cx="318" cy="48" rx="17" ry="13"/><ellipse cx="282" cy="60" rx="15" ry="8"/></g>
+    <g opacity="0.9"><ellipse cx="200" cy="26" rx="18" ry="8"/><ellipse cx="212" cy="21" rx="11" ry="9"/></g>
+    <g opacity="0.95"><ellipse cx="430" cy="78" rx="28" ry="12"/><ellipse cx="448" cy="70" rx="18" ry="13"/><ellipse cx="412" cy="82" rx="14" ry="7"/></g>
+  </g>
+
+  <!-- far hills, striped, and round trees -->
+  <path d="M-10 150 C 30 92, 90 90, 130 150 Z" fill="url(#stripesB)"/>
+  <path d="M100 150 C 150 70, 240 70, 290 150 Z" fill="url(#stripesA)"/>
+  <path d="M260 150 C 300 100, 360 98, 400 150 Z" fill="url(#stripesB)"/>
+  <path d="M370 150 C 410 84, 470 86, 500 150 Z" fill="url(#stripesA)"/>
+  <g>
+    <rect x="44" y="128" width="3" height="14" fill="#7a4a22"/><circle cx="45.5" cy="124" r="10" fill="#2f9a33"/><circle cx="42" cy="121" r="5" fill="#49b84a"/>
+    <rect x="338" y="124" width="3" height="16" fill="#7a4a22"/><circle cx="339.5" cy="119" r="11" fill="#2a8f30"/><circle cx="336" cy="115" r="5" fill="#46b247"/>
+    <rect x="452" y="126" width="3" height="14" fill="#7a4a22"/><circle cx="453.5" cy="122" r="9" fill="#2f9a33"/><circle cx="450" cy="119" r="4" fill="#49b84a"/>
+  </g>
+
+  <!-- ground -->
+  <path d="M0 146 C 120 136, 360 136, 480 146 L480 272 L0 272 Z" fill="url(#grass)"/>
+
+  <!-- the court's blue apron and green playing surface, in perspective -->
+  <path d="M150 150 L330 150 L452 272 L28 272 Z" fill="url(#apron)"/>
+  <path d="M168 156 L312 156 L410 262 L70 262 Z" fill="url(#court)"/>
+  <!-- lines -->
+  <g stroke="#ffffff" stroke-width="2" fill="none" stroke-linejoin="round">
+    <path d="M168 156 L312 156 L410 262 L70 262 Z"/>
+    <path d="M186 156 L106 262 M294 156 L374 262"/>
+    <path d="M150.5 214 L329.5 214" stroke-width="1.6"/>
+    <path d="M240 186 L240 242" stroke-width="1.6"/>
+    <path d="M128 242 L352 242" stroke-width="1.8"/>
+    <path d="M207 186 L273 186" stroke-width="1.4" opacity="0"/>
+  </g>
+  <path d="M159 186 L321 186" stroke="#ffffff" stroke-width="1.4"/>
+
+  <!-- the net -->
+  <rect x="120" y="196" width="240" height="18" fill="url(#mesh)"/>
+  <rect x="118" y="194" width="244" height="4" rx="1.5" fill="#ffffff"/>
+  <rect x="114" y="192" width="5" height="24" rx="1.5" fill="#d8dde3"/>
+  <rect x="361" y="192" width="5" height="24" rx="1.5" fill="#d8dde3"/>
+
+  <!-- colourful boards around the court -->
+  <g>
+    <rect x="0" y="236" width="20" height="10" fill="#e8322a"/><rect x="20" y="236" width="20" height="10" fill="#ffd21f"/>
+    <rect x="0" y="246" width="20" height="10" fill="#2b6fe0"/><rect x="20" y="246" width="20" height="10" fill="#36b34a"/>
+    <rect x="440" y="236" width="20" height="10" fill="#36b34a"/><rect x="460" y="236" width="20" height="10" fill="#e8322a"/>
+    <rect x="440" y="246" width="20" height="10" fill="#ffd21f"/><rect x="460" y="246" width="20" height="10" fill="#2b6fe0"/>
+  </g>
+  <g>
+    <rect x="96" y="146" width="16" height="7" fill="#e8322a"/><rect x="112" y="146" width="16" height="7" fill="#ffd21f"/><rect x="128" y="146" width="16" height="7" fill="#2b6fe0"/>
+    <rect x="336" y="146" width="16" height="7" fill="#36b34a"/><rect x="352" y="146" width="16" height="7" fill="#e8322a"/><rect x="368" y="146" width="16" height="7" fill="#ffd21f"/>
+  </g>
+
+  <!-- flowers -->
+  <g>
+    <circle cx="12" cy="200" r="2.2" fill="#ffffff"/><circle cx="12" cy="200" r="0.9" fill="#ffd21f"/>
+    <circle cx="30" cy="214" r="2.2" fill="#ff7fb0"/><circle cx="30" cy="214" r="0.9" fill="#fff3a0"/>
+    <circle cx="456" cy="204" r="2.2" fill="#ffffff"/><circle cx="456" cy="204" r="0.9" fill="#ffd21f"/>
+    <circle cx="470" cy="222" r="2.2" fill="#ffd21f"/><circle cx="470" cy="222" r="0.9" fill="#ff8a2a"/>
+    <circle cx="440" cy="184" r="2" fill="#ff7fb0"/><circle cx="440" cy="184" r="0.8" fill="#fff3a0"/>
+    <circle cx="48" cy="180" r="2" fill="#ffffff"/><circle cx="48" cy="180" r="0.8" fill="#ffd21f"/>
+  </g>
+
+  <!-- the ball, flying over the net, its trail and its shadow -->
+  <ellipse cx="300" cy="236" rx="16" ry="4.5" fill="#0b3d24" opacity="0.35" filter="url(#soft)"/>
+  <path d="M180 120 Q 240 96 286 112" stroke="#ffffff" stroke-width="7" stroke-linecap="round" fill="none" opacity="0.35"/>
+  <path d="M206 114 Q 246 100 284 110" stroke="#ffffff" stroke-width="4" stroke-linecap="round" fill="none" opacity="0.55"/>
+  <circle cx="306" cy="120" r="21" fill="url(#ball)"/>
+  <path d="M290 106 C 302 114, 302 128, 290 136" stroke="#ffffff" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M322 104 C 310 112, 310 128, 322 136" stroke="#ffffff" stroke-width="3" fill="none" stroke-linecap="round"/>
+</svg>

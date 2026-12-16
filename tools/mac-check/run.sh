@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate before any PSP build: plays five scenes on the Mac build (build/host/mt_host) and fails on
+# Gate before any PSP build: plays nine scenes, then a HOME-exit run, on the Mac build (build/host/mt_host) and fails on
 # anything the PSP would show as a fault.
 #   tools/mac-check/run.sh OUT_DIR [--write-shots]
 # Scenes: attract (demo), exhibition (scripted match), doubles (exhibition doubles), cup and

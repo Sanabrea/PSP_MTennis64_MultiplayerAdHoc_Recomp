@@ -883,21 +883,40 @@ The PSP test of 2d00cb9 confirmed it (FCR31 00000E00 at boot; both PSPs logged t
 counting it done, and the exit thread's last RAM hash waited for it forever. Fixed; mac-check now ends a
 run as the PSP's HOME exit (MT_EXIT_HOME) between two reports, where the bad build hung.
 
-## Next steps
+## Release 1.0 (2026-12-16)
 
--1. The next PSP log after a stop: its `CRASH:` lines (map the address with psp-addr2line), or, with
-   none, the 30 s memory/battery lines (a leak, the power, the temperature). Normal courts toward
-   Bowser's fluidity: the seven characters around the court and the objects wholly off the screen
-   (a vertex load wholly outside the frame before: test its bounding box first), the audio copies,
-   the TLB slow path.
-0. Margin for ad hoc before ad hoc (asleep 0-4% of the time in every mode on the calibrated
-   simulation; doubles at ~70% speed on the PSP): the renderer's cost per batch (49 us) and per
-   triangle (8.25 us), the shadows (8.6 ms a drawn doubles task), the audio copies (the 16-byte map
-   costs ~0.3 us a piece on the PSP: price copying all against it), the TLB slow path (1.29 M a
-   window), memory (the 2 MB page table). Every step: all 9 mac-check scenes (pictures identical
-   or looked at), psp-sim at the a5b0b63 standard or better, psp-mem; one EBOOT to the user.
-1. Graphics G2 after the PSP test: render-to-texture images (0x0D7C10, 0x229CC0), fog, the match HUD (edge pinning?), speed (textures in VRAM, combiner cost per vertex), a screen-shape option on the PSP.
-2. Renderer speed from the next PSP profile (split by function now): the per-command and per-load bookkeeping, the texture lookup, lighting on the VFPU; the 128 screen-row loads a frame into the idle 32x32 thumbnail. Measure the native float routines (`prof_report.py --compare` against the 1a7c2e5 profile).
-3. Later speed work: the table scan in 802ED7E0, the entry loads of the context in big functions (CB470 loads ~50 registers and spills them), the 2 MiB page table in `tlb.c`.
-4. Audio: refit the Media Engine's cost per kind of work (`audio.c`: ME_K, ME_US_*, me_new) from the next PSP log's Count lines and bench; tune the stretch on PSP logs.
-5. Controls, then ad hoc (lockstep, NET log lines as planned in `docs/LOG.md`).
+The PSP test of cc58348 (two PSPs, doubles, then HOME exit on both) was the last one: every session
+ended with "the player quit from the HOME menu", both PSPs logged the same RAM hashes to the end
+(VI 15150), and the FPU fix held (the division by zero happened 350+ times and the game played on).
+What that log still showed, and what was done about it:
+
+- **Rejoin right after a cancelled join**: closing the window while joining and choosing Join again
+  within ~3 s got the cancelled try's result ("Wireless play is not available"); the next try joined.
+  A fix was written (a request counter in `plat_psp.c`) but not shipped: it is PSP-only, the Mac
+  cannot run it, and an untested exit-path change is what hung 2d00cb9. Documented as a known issue.
+- **"AI buffer dropped" at exit**: the Media Engine stops taking audio while the exit parks it; the
+  warning is now silent while leaving (`plat_me_leaving()`).
+- **One Memory Stick stall** of ~950 ms mid-match (3 reads, 48 KB) on one PSP, the other waiting for it
+  in lockstep: the Memory Stick itself; nothing in the port changed around it. Documented.
+
+**The released build writes no log** (`make release` = `LOG=0`, `-DMT_NOLOG`): `log_write` returns
+before formatting (warnings are counted, an error's text is kept for the error screen), no file is
+created, the 320 KB of log buffers are not allocated, and the 4 MiB RAM hash of each 5-second report
+(40-45 ms on the PSP, measured on the cc58348 log) runs only during an ad hoc session, where it is the
+desync check; outside one only its `audio_sync()` runs, so the game's RAM goes exactly as in the
+tested builds. Checked on the Mac: the 9 mac-check scenes give the approved pictures and sound, game
+RAM dumped at VIs 6000/9000/12000 (Ring Shot) and 9000/15000/19800 (quit) is byte-identical with and
+without the log, the HOME-exit run ends, and in a two-instance ad hoc session the RAM is identical on
+both instances at every in-session check point. The development build (`make psp`) keeps the log:
+every gate reads it.
+
+**XMB art**: the shareable EBOOT now has an original icon and background (`art/`, drawn from SVG by
+`tools/make_art.sh`: a sunny cartoon court, "MT64" and an "AD HOC" badge; nothing from the game).
+
+## Possible future work
+
+- Speed in the heavy scenes (doubles, Ring Shot doubles at ~80%): the renderer's per-batch and
+  per-triangle cost, the shadows, the audio copies, the TLB slow path, the 2 MiB page table.
+- Graphics: render-to-texture images (0x0D7C10, 0x229CC0), fog, a screen-shape option.
+- Ad hoc: 3-4 players (the protocol has room for four), and the rejoin-after-cancel fix above once it
+  can be tried on two PSPs.

@@ -1,6 +1,7 @@
-/* ROM: found inside EBOOT.PBP (personal builds, DATA.PSAR entry ROM1) or as a file next to it.
- * Any byte order (.z64 / .v64 / .n64) is accepted; it is stored word-swapped like RDRAM so PI DMA
- * can copy aligned words with memcpy. */
+/* ROM: found inside EBOOT.PBP (personal builds, DATA.PSAR entry ROM1) or as a file next to it,
+ * recognised by its contents whatever its name and extension (.z64, .n64, .v64, .rom, .bin, .u64,
+ * none...). Any byte order is accepted; it is stored word-swapped like RDRAM so PI DMA can copy
+ * aligned words with memcpy. */
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,9 +57,24 @@ int rom_psar_entry(const char* tag, uint32_t* off, uint32_t* size) {
     return eboot && psar_find(eboot, tag, off, size);
 }
 
-static int has_rom_ext(const char* name) {
-    const char* dot = strrchr(name, '.');
-    return dot && (!strcasecmp(dot, ".z64") || !strcasecmp(dot, ".n64") || !strcasecmp(dot, ".v64"));
+/* Is this file Mario Tennis (USA)? 16 MiB and an N64 header with the game code NM8E, in any of the
+ * three byte orders (z64 big-endian, v64 byte-swapped, n64 little-endian words). Names don't count:
+ * dumps come as .z64, .n64, .v64, .rom, .bin, .u64 or with no extension, and the other files in the
+ * folder (EBOOT.PBP, mt_me.prx, eeprom.bin, macOS "._" files, other games) are passed over. */
+static int is_mt_rom(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t h[0x40];
+    int ok = fseek(f, 0, SEEK_END) == 0 && ftell(f) == (long)ROM_SIZE && fseek(f, 0, SEEK_SET) == 0 &&
+             fread(h, 1, sizeof h, f) == sizeof h;
+    fclose(f);
+    if (!ok) return 0;
+    uint32_t w = ((uint32_t)h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3];
+    int x = w == 0x80371240u ? 0 : w == 0x37804012u ? 1 : w == 0x40123780u ? 3 : -1;   /* z64 byte i is at i ^ x */
+    if (x < 0) return 0;
+    static const char code[4] = { 'N', 'M', '8', 'E' };
+    for (int i = 0; i < 4; i++) if (h[(0x3B + i) ^ x] != (uint8_t)code[i]) return 0;
+    return 1;
 }
 
 /* The ROM is kept in memory when 16 MiB are free; otherwise it is read from the Memory Stick on each
@@ -118,12 +134,15 @@ int rom_load(const char* dir) {
         if (!env && !d) LOGE(LOG_ROM, "cannot list the folder %s", dir);
         if (d) {
             struct dirent* e;
+            char cand[512];
             while ((e = readdir(d)) != NULL) {
-                if (has_rom_ext(e->d_name)) { snprintf(file, sizeof(file), "%s/%s", dir, e->d_name); break; }
+                if (e->d_name[0] == '.') continue;
+                snprintf(cand, sizeof(cand), "%s/%s", dir, e->d_name);
+                if (is_mt_rom(cand)) { snprintf(file, sizeof(file), "%s", cand); break; }
             }
             closedir(d);
         }
-        if (!file[0]) { LOGE(LOG_ROM, "no ROM: put Mario Tennis (USA) (.z64/.n64/.v64) in %s", dir); return 0; }
+        if (!file[0]) { LOGE(LOG_ROM, "no ROM: put your Mario Tennis (USA) ROM file (any name or extension) in %s", dir); return 0; }
         FILE* f = fopen(file, "rb");
         if (f) { fseek(f, 0, SEEK_END); size = (uint32_t)ftell(f); fclose(f); }
         LOGI(LOG_ROM, "source: file %s (%u bytes)", file, (unsigned)size);

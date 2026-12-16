@@ -1,5 +1,7 @@
 # log.txt: what it records and how to read it
 
+**Only the development build writes it** (`make psp`, `make eboot-rom`). The released EBOOTs (`make release`, `LOG=0`) write no log at all; see [BUILDING.md](BUILDING.md#7-build).
+
 The game writes `log.txt` next to its EBOOT (`ms0:/PSP/GAME/MarioTennis/log.txt`). The previous run's log is kept as `log_prev.txt`, so a crash followed by a restart doesn't lose the log that matters. On the Mac test build it goes to `run-host/log.txt`.
 
 ## Line format
